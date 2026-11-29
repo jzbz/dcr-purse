@@ -133,6 +133,18 @@ var RepoTable = Table{
 			Note:       "the header names \"54b85b336077\" in prose; tests/frozen.rs checks counts and answers only",
 		},
 		{
+			Crate: "purse-txauthor", Files: []string{"mempool_cases.txt"},
+			Kind: KindGoGenerated, Commands: []string{"txauthor"},
+			Regenerate: "PURSE_TXAUTHOR_REGEN=1 cargo test -p purse-txauthor --test mempool -- --ignored regenerate_mempool_cases, then regenerate mempool_verdicts.txt",
+			Note:       "built and signed by the crate from the sign entries of txauthor_vectors.txt, so it moves when that file does; tests/mempool.rs `mempool_cases_sign_as_go` runs the txauthor command over every rebuilt case and `mempool_cases_are_the_seed` fails until it is regenerated",
+		},
+		{
+			Crate: "purse-txauthor", Files: []string{"mempool_verdicts.txt"},
+			Kind: KindGoGenerated, Commands: []string{"txauthor"},
+			Regenerate: "tools/mempoolgen/run.sh <dcrd tree at 46e9df48109a> crates/purse-txauthor/tests/data/mempool_cases.txt crates/purse-txauthor/tests/data/mempool_verdicts.txt, after mempool_cases.txt",
+			Note:       "dcrd's mempool verdicts at dcrd commit 46e9df48109a, written through tools/mempoolgen rather than by the oracle; listed with the txauthor command because they move whenever mempool_cases.txt does, and they also move with that dcrd revision, which pinmove does not track",
+		},
+		{
 			Crate: "purse-udb", Files: []string{"addrmgr_opvectors.txt"},
 			Kind: KindGoGenerated, Commands: []string{"oprunner"},
 			Regenerate: "PURSE_UDB_REGEN=1 PURSE_REQUIRE_ORACLE=1 cargo test -p purse-udb --test frozen -- --ignored regenerate_frozen_vectors",

@@ -53,6 +53,11 @@
 //!   scripts shaped like dcrwallet's `processTransactionRecord`
 //!   (`tests/support/ptrgen.rs`, `generate_ptr`: address manager members
 //!   in the transaction store's `update` groups).
+//! - `tests/data/shape_sweepvectors.txt`: each wallet shape of the corpus
+//!   (`tests/support/sweep.rs`, `SHAPES`) followed by its `udb`-level sweep,
+//!   with Go's records and the digest of what the export comparison
+//!   compares; the swept script is kept as the SHA-256 of its JSON, and the
+//!   replay derives it again from the shape.
 //!
 //! A Go record of kind `Panic` is matched by any Rust error
 //! (`check_record`; ADR-0002 section 3, ADR-0012 Rule 2).
@@ -81,6 +86,7 @@ use support::generator::{
     generate_watching_as,
 };
 use support::ptrgen::generate_ptr;
+use support::sweep::{SHAPES, check_run, entities, sweep};
 use support::txgen::{
     generate_txstore, generate_txstore_cms, generate_txstore_credits, generate_txstore_select,
 };
@@ -88,7 +94,7 @@ use support::{data_dir, runner, scratch};
 
 const VECTORS: &str = "addrmgr_opvectors.txt";
 /// The pinned number of result lines.
-const ENTRIES: usize = 2551;
+const ENTRIES: usize = 5329;
 const GEN_VECTORS: &str = "addrmgr_genvectors.txt";
 /// The pinned number of generated scripts and of their result lines.
 const GEN_SCRIPTS: usize = 48;
@@ -1233,4 +1239,233 @@ fn ptr_vectors_are_the_seeded_set() {
 #[ignore = "regenerates tests/data from the Go oracle"]
 fn regenerate_ptr_vectors() {
     regenerate_generated(PTR_VECTORS, &ptr_set(), PTR_SEED, "ptr_set");
+}
+
+// The shape corpus with its udb-level sweep (Phase 3 audit, WB9;
+// `tests/support/sweep.rs`). The shapes alone are hand-written scripts and
+// are frozen with the corpus (`addrmgr_opvectors.txt`); each shape followed
+// by its sweep is frozen here as the generated sets are, with Go's records
+// and the digest of what the export comparison compares.
+
+const SHAPE_VECTORS: &str = "shape_sweepvectors.txt";
+/// The pinned number of swept shapes and of their result lines.
+const SHAPE_SCRIPTS: usize = 18;
+const SHAPE_ENTRIES: usize = 16082;
+
+/// Each shape of `sweep::SHAPES` followed by its sweep over the entities
+/// of the Rust runner's final export of the shape: its name, the shape's
+/// file stem and the swept script. Each shape's store must hold what its
+/// kind says, and its run must show the rollback and the double spend its
+/// kind needs (`sweep::check_run`: the ticket states, the xpub and voting
+/// accounts, the multisig spend a rollback undid, the unmined chain a
+/// double spend removed and the rest), so the replay checks the shapes'
+/// states without the oracle, and a regeneration refuses a shape that lost
+/// one.
+fn shape_sweep_set() -> Vec<(String, &'static str, Value)> {
+    let corpus: BTreeMap<String, Value> = corpus().into_iter().collect();
+    SHAPES
+        .iter()
+        .map(|shape| {
+            let script = &corpus[shape.script];
+            let dir = scratch("shape-set");
+            let rust =
+                runner::run(script, &dir).unwrap_or_else(|e| panic!("{}: {e}", shape.script));
+            let _ = std::fs::remove_dir_all(&dir);
+            check_run(shape, script, &rust.results, &entities(&rust.export));
+            (
+                format!("{} swept", shape.script),
+                shape.script,
+                sweep(script, &rust.export),
+            )
+        })
+        .collect()
+}
+
+/// The SHA-256 (hex) of a script's compact JSON.
+fn script_sha256(script: &Value) -> String {
+    Sha256::digest(serde_json::to_string(script).expect("json").as_bytes())
+        .iter()
+        .fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+/// One frozen swept shape: its name, its shape, the digest of the swept
+/// script, Go's records and the covered digest of Go's final export.
+struct ShapeVector {
+    name: String,
+    shape: String,
+    script_sha256: String,
+    results: Vec<Value>,
+    covered: String,
+}
+
+/// Reads `shape_sweepvectors.txt`, checking its body digest and counts.
+/// The swept scripts are not stored, only their digests: each is the
+/// shape of the corpus with the sweep `sweep::sweep` appends, which the
+/// replay derives again.
+fn read_shape_vectors() -> Vec<ShapeVector> {
+    let text = std::fs::read_to_string(data_dir().join(SHAPE_VECTORS)).expect("read vectors");
+    assert_eq!(
+        body_sha256(&text),
+        header(&text, "# body-sha256:"),
+        "body hash"
+    );
+    assert!(
+        text.lines()
+            .take_while(|l| l.starts_with('#'))
+            .any(|l| l.contains(DCRWALLET_PARITY_COMMIT)),
+        "the header names dcrwallet {DCRWALLET_PARITY_COMMIT}"
+    );
+    let mut out: Vec<ShapeVector> = Vec::new();
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let (kind, rest) = line.split_once(' ').expect("tagged line");
+        if kind == "name" {
+            out.push(ShapeVector {
+                name: rest.to_owned(),
+                shape: String::new(),
+                script_sha256: String::new(),
+                results: Vec::new(),
+                covered: String::new(),
+            });
+            continue;
+        }
+        let v = out.last_mut().expect("name first");
+        match kind {
+            "shape" => rest.clone_into(&mut v.shape),
+            "script-sha256" => rest.clone_into(&mut v.script_sha256),
+            "result" => v
+                .results
+                .push(serde_json::from_str(rest).expect("result JSON")),
+            "covered" => rest.clone_into(&mut v.covered),
+            other => panic!("{SHAPE_VECTORS}: unexpected line kind {other:?}"),
+        }
+    }
+    let entries: usize = out.iter().map(|v| v.results.len()).sum();
+    assert_eq!(
+        entries,
+        header(&text, "# entries:").parse::<usize>().expect("count")
+    );
+    assert_eq!(
+        entries, SHAPE_ENTRIES,
+        "{SHAPE_VECTORS}: pinned entry count"
+    );
+    assert_eq!(
+        header(&text, "# scripts:").parse::<usize>().expect("count"),
+        out.len(),
+        "script count"
+    );
+    assert_eq!(
+        out.len(),
+        SHAPE_SCRIPTS,
+        "{SHAPE_VECTORS}: pinned script count"
+    );
+    out
+}
+
+/// The frozen swept shapes replay: each is the shape of the corpus with
+/// the sweep `sweep::sweep` appends today (the digest of the swept script),
+/// and every record and the covered digest of the final export equal
+/// Go's.
+#[test]
+fn replay_shape_sweep_vectors() {
+    let vectors = read_shape_vectors();
+    let set = shape_sweep_set();
+    assert_eq!(vectors.len(), set.len(), "one vector per shape");
+    for (v, (name, shape, script)) in vectors.iter().zip(&set) {
+        assert_eq!(&v.name, name);
+        assert_eq!(&v.shape, shape);
+        assert_eq!(
+            v.script_sha256,
+            script_sha256(script),
+            "{name}: the shape or the sweep changed; regenerate"
+        );
+        let dir = scratch("frozen-shape");
+        let rust = runner::run(script, &dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(rust.results.len(), v.results.len(), "{name}: record count");
+        for (g, r) in v.results.iter().zip(&rust.results) {
+            check_record(name, g, r);
+        }
+        assert!(rust.checkpoints.is_empty(), "{name}: a checkpoint");
+        let ex = purse_export_check::parse(&rust.export).expect("Rust export parses");
+        check_privcheck(&ex).unwrap_or_else(|e| panic!("{name}: Rust export: {e}"));
+        check_rust_uncompared(&ex).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(covered_digest(&rust.export), v.covered, "{name}: export");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Regenerates the swept shape vectors from the oracle, checking that the
+/// Rust runner agrees with every record and export before writing.
+#[test]
+#[ignore = "regenerates tests/data from the Go oracle"]
+fn regenerate_shape_sweep_vectors() {
+    if std::env::var_os("PURSE_UDB_REGEN").is_none() {
+        eprintln!("set PURSE_UDB_REGEN=1 to regenerate");
+        return;
+    }
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let set = shape_sweep_set();
+    let mut body = String::new();
+    let mut entries = 0usize;
+    for (name, shape, script) in &set {
+        let dir = scratch("regen-shape");
+        let (results, pe) = go_run(&mut o, script, &dir.join("go"));
+        let rust = runner::run(script, &dir.join("rust")).expect("Rust runner");
+        assert!(rust.checkpoints.is_empty(), "{name}: a checkpoint");
+        assert_eq!(results.len(), rust.results.len(), "{name}: record count");
+        for (g, r) in results.iter().zip(&rust.results) {
+            check_record(name, g, r);
+        }
+        compare_exports(name, &pe, &rust.export);
+        let _ = writeln!(body, "name {name}");
+        let _ = writeln!(body, "shape {shape}");
+        let _ = writeln!(body, "script-sha256 {}", script_sha256(script));
+        for r in &results {
+            let _ = writeln!(body, "result {}", serde_json::to_string(r).expect("json"));
+        }
+        let _ = writeln!(body, "covered {}", covered_digest(&pe));
+        entries += results.len();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let mut text = String::new();
+    for l in [
+        "# The shape corpus of purse-udb with its udb-level sweep (records in the".to_owned(),
+        "# format of docs/adr/0002-operation-script-format.md).".to_owned(),
+        "#".to_owned(),
+        "# Each script is a shape of tests/data/opscripts (tests/support/sweep.rs, SHAPES)"
+            .to_owned(),
+        "# followed by the reads tests/support/sweep.rs appends over the entities of the"
+            .to_owned(),
+        "# shape's final export (crates/purse-udb/tests/frozen.rs, shape_sweep_set). The"
+            .to_owned(),
+        "# swept script is not stored: its line holds the SHA-256 of its compact JSON, and"
+            .to_owned(),
+        "# the replay derives the script again from the shape.".to_owned(),
+        format!(
+            "# Every result line is a line of the results.jsonl that tools/oracle/cmd/oprunner, built with {REFERENCE_GO},"
+        ),
+        format!(
+            "# wrote for the script line above it, running dcrwallet {DCRWALLET_PARITY_COMMIT}'s wallet/udb;"
+        ),
+        "# each covered line is the SHA-256 of what the export comparison compares in Go's"
+            .to_owned(),
+        "# final export (tests/support/compare.rs, covered_digest). Regenerate with:".to_owned(),
+        "#   PURSE_UDB_REGEN=1 PURSE_REQUIRE_ORACLE=1 cargo test -p purse-udb --test frozen \\"
+            .to_owned(),
+        "#       -- --ignored regenerate_shape_sweep_vectors".to_owned(),
+        "# which also checks that the Rust runner agrees. Do not edit by hand.".to_owned(),
+        format!("# scripts: {}", set.len()),
+        format!("# entries: {entries}"),
+    ] {
+        text.push_str(&l);
+        text.push('\n');
+    }
+    let _ = writeln!(text, "# body-sha256: {}", body_sha256(&body));
+    text.push_str(&body);
+    std::fs::write(data_dir().join(SHAPE_VECTORS), text).expect("write vectors");
+    eprintln!("wrote {} scripts, {entries} result lines", set.len());
 }

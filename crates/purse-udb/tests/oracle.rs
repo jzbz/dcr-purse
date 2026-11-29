@@ -111,6 +111,35 @@
 //! checks, as a diagnostic no comparison depends on, that the creation,
 //! the opening and the flow's operations draw Go's bytes in Go's order
 //! when both read Go's stream (ADR-0002 open item 2).
+//!
+//! The wallet shapes (Phase 3 audit, WB9) add the hand-written scripts
+//! `42` to `59` (`tests/support/sweep.rs`, `SHAPES`: accounts, imported
+//! keys and scripts, a watching-only wallet's imported public keys,
+//! voting accounts, tickets in every state, multisig across a rollback,
+//! auxiliary records, unmined and unpublished transactions, and one
+//! wallet holding all of them but the watching-only imports, each on
+//! simnet and testnet3), which run with the corpus;
+//! `shape_sweep_matches_go` runs each followed by its `udb`-level sweep
+//! (reads over the accounts, addresses, transactions, outpoints, tickets
+//! and auxiliary records of the shape's export), and
+//! `shape_corpus_is_complete` checks that each named shape's script exists
+//! and runs its defining operations, as many times as the script does,
+//! with the few arguments that can be read from the script alone: an
+//! imported xpub account's rename, enough extended blocks for a ticket to
+//! expire, a rollback reaching a block with a multisig output or a mined
+//! spend of one, and a mined double spend of an unmined transaction that
+//! has an unmined child (`shape_definition_check_catches_a_lost_defining_op`
+//! holds the check to scripts that lost one). The states the operations
+//! reach (a ticket's block, what the rollback undid, what the double spend
+//! removed) are checked on each run's store and records by
+//! `sweep::check_run`, in `replay_shape_sweep_vectors` and
+//! `shape_sweep_matches_go`, and
+//! `shape_run_check_catches_a_lost_rollback_or_double_spend` holds that
+//! check to runs whose rollback or double spend no longer has its effect.
+//! `extend_count_is_plain_extends`
+//! holds `store.extend_main_chain`'s `count` (ADR-0002, addendum
+//! 2026-11-27), with which the ticket shapes reach maturity and expiry, to
+//! the plain calls it stands for.
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -134,6 +163,10 @@ use support::generator::{
 use support::runner::auxops::AUX_OPS;
 use support::runner::{self, SUPPORTED};
 use support::scratch;
+use support::sweep::{
+    Entities, IMPORTED, Kind, SHAPES, check_entities, check_run, entities, mined_double_spends,
+    missing_definition, multisig_rollbacks, sweep, ticket_states,
+};
 use support::txgen::{
     CMS_OPS, CREDIT_OPS, SELECT_OPS, TX_OPS, generate_txstore, generate_txstore_cms,
     generate_txstore_credits, generate_txstore_select, group_txstore,
@@ -4509,4 +4542,493 @@ fn creation_draws_on_gos_stream() {
         assert_eq!(go_drawn.total, rust_drawn, "{what}: bytes drawn in all");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+// The shape corpus and its udb-level sweep (Phase 3 audit, WB9;
+// `tests/support/sweep.rs`).
+
+/// Every shape `sweep::SHAPES` names has its script in the hand-written
+/// corpus, on its network, with nothing of its definition missing
+/// (`sweep::missing_definition`: each defining operation as often as the
+/// script runs it, an xpub account renamed, extends long enough for a
+/// ticket to expire, a rollback reaching a multisig output or a mined
+/// spend of one, a mined double spend of an unmined transaction with an
+/// unmined child); every `-shape-` script of the corpus is a named shape;
+/// and every shape is built on simnet and on testnet3. The states the
+/// operations reach are checked on each shape's store and run records
+/// (`sweep::check_run`) without the oracle by `replay_shape_sweep_vectors`
+/// (`tests/frozen.rs`) and with it by `shape_sweep_matches_go`.
+#[test]
+fn shape_corpus_is_complete() {
+    let corpus: BTreeMap<String, Value> = corpus().into_iter().collect();
+    let named: BTreeSet<&str> = SHAPES.iter().map(|s| s.script).collect();
+    let in_corpus: BTreeSet<&str> = corpus
+        .keys()
+        .map(String::as_str)
+        .filter(|n| n.contains("-shape-"))
+        .collect();
+    assert_eq!(named, in_corpus, "the named shapes are the corpus's");
+    for shape in SHAPES {
+        let script = &corpus[shape.script];
+        assert_eq!(
+            script["setup"]["network"], shape.network,
+            "{}: network",
+            shape.script
+        );
+        let missing = missing_definition(shape, script);
+        assert!(missing.is_empty(), "{}: {missing:?}", shape.script);
+        for (op, _) in shape.defining {
+            assert!(
+                SUPPORTED.contains(op),
+                "{}: {op} is not an operation of the runner",
+                shape.script
+            );
+        }
+    }
+    // Each kind of shape on both networks.
+    for kind in SHAPES.iter().map(|s| s.kind) {
+        let nets: BTreeSet<&str> = SHAPES
+            .iter()
+            .filter(|s| s.kind == kind)
+            .map(|s| s.network)
+            .collect();
+        assert_eq!(
+            nets,
+            BTreeSet::from(["simnet", "testnet3"]),
+            "{kind:?}: networks"
+        );
+    }
+}
+
+/// `script` without its operation at `at` (an index into its `ops`).
+fn without_op(script: &Value, at: usize) -> Value {
+    let mut s = script.clone();
+    s["ops"].as_array_mut().expect("ops").remove(at);
+    s
+}
+
+/// The check of `shape_corpus_is_complete` catches a shape script that
+/// lost any one of its defining operations, the rename of its xpub
+/// account, the blocks its tickets need to expire, the reach of its
+/// rollback or its double spend: each shape's table holds the number of
+/// times its script runs each defining operation, not a lower floor, and
+/// four arguments are checked besides the operation names (the xpub
+/// rename's target, the extend block total, the rollback height and the
+/// mined double spend's inputs). Other arguments that set a state, such as
+/// the block a ticket is mined in, are checked only at run time
+/// (`sweep::check_run`, `shape_run_check_catches_a_lost_rollback_or_double_spend`).
+#[test]
+fn shape_definition_check_catches_a_lost_defining_op() {
+    let corpus: BTreeMap<String, Value> = corpus().into_iter().collect();
+    for shape in SHAPES {
+        let script = &corpus[shape.script];
+        let ops = script["ops"].as_array().expect("ops");
+        // The last call of each defining operation, removed.
+        for (op, _) in shape.defining {
+            let at = ops.iter().rposition(|o| o["op"] == *op).expect("present");
+            assert!(
+                !missing_definition(shape, &without_op(script, at)).is_empty(),
+                "{}: {op} removed once goes unnoticed",
+                shape.script
+            );
+        }
+        if matches!(shape.kind, Kind::Accounts | Kind::Combined) {
+            // The xpub account's rename pointed at a BIP0044 account: the
+            // operation count is unchanged.
+            let mut s = script.clone();
+            let rename = s["ops"]
+                .as_array_mut()
+                .expect("ops")
+                .iter_mut()
+                .find(|o| o["op"] == "mgr.rename_account" && o["account"] == 2_147_483_648u64)
+                .expect("the xpub account's rename");
+            rename["account"] = json!(1);
+            assert_eq!(
+                missing_definition(shape, &s),
+                ["no mgr.rename_account of an imported xpub account"],
+                "{}",
+                shape.script
+            );
+        }
+        if matches!(shape.kind, Kind::Tickets | Kind::Combined) {
+            // Every counted extend reduced to one block: the operation
+            // count is unchanged.
+            let mut s = script.clone();
+            for o in s["ops"].as_array_mut().expect("ops") {
+                if o["op"] == "store.extend_main_chain" && o.get("count").is_some() {
+                    o["count"] = json!(1);
+                }
+            }
+            // In the combined wallet one counted extend (three blocks)
+            // comes before the multisig section, so its rollback, at a
+            // fixed height, then reaches past the tip as well.
+            let missing = missing_definition(shape, &s);
+            assert!(
+                missing[0].starts_with("store.extend_main_chain connects")
+                    && missing[1..].iter().all(|m| shape.kind == Kind::Combined
+                        && m.starts_with("no store.rollback reaching")),
+                "{}: {missing:?}",
+                shape.script
+            );
+            // The long run to expiry removed (the reviewed mutation of
+            // the ticket shapes).
+            let (at, _) = ops
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| o["op"] == "store.extend_main_chain")
+                .max_by_key(|(_, o)| o["count"].as_u64().unwrap_or(1))
+                .expect("an extend");
+            assert!(
+                !missing_definition(shape, &without_op(script, at)).is_empty(),
+                "{}: the long extend removed goes unnoticed",
+                shape.script
+            );
+        }
+        if matches!(shape.kind, Kind::Multisig | Kind::Combined) {
+            let missing = missing_definition(shape, &rollback_raised(script));
+            assert!(
+                missing.len() == 1 && missing[0].starts_with("no store.rollback reaching"),
+                "{}: {missing:?}",
+                shape.script
+            );
+        }
+        if matches!(shape.kind, Kind::Unmined | Kind::Combined) {
+            let missing = missing_definition(shape, &double_spend_repointed(script));
+            assert!(
+                missing.len() == 1 && missing[0].starts_with("no store.insert_mined_tx double"),
+                "{}: {missing:?}",
+                shape.script
+            );
+        }
+    }
+}
+
+/// `script` with each `store.rollback` height raised by 3: on every shape
+/// that holds multisig outputs, past the blocks holding them and their
+/// mined spends, so that the rollback takes nothing of them back (the
+/// reviewed mutation).
+fn rollback_raised(script: &Value) -> Value {
+    let mut s = script.clone();
+    let ops = s["ops"].as_array_mut().expect("ops");
+    assert!(
+        !multisig_rollbacks(ops).is_empty(),
+        "a rollback reaching a multisig block"
+    );
+    for o in ops.iter_mut().filter(|o| o["op"] == "store.rollback") {
+        o["height"] = json!(o["height"].as_i64().expect("height") + 3);
+    }
+    s
+}
+
+/// `script` with each mined double spend (`sweep::mined_double_spends`)
+/// built from outpoints no other transaction of the script spends, so
+/// that it removes nothing (the reviewed mutation).
+fn double_spend_repointed(script: &Value) -> Value {
+    let mut s = script.clone();
+    let ops = s["ops"].as_array_mut().expect("ops");
+    let labels = mined_double_spends(ops);
+    assert!(!labels.is_empty(), "a mined double spend");
+    for o in ops
+        .iter_mut()
+        .filter(|o| o["op"] == "tx.build" && labels.iter().any(|l| o["label"] == *l))
+    {
+        for (n, i) in o["inputs"]
+            .as_array_mut()
+            .expect("inputs")
+            .iter_mut()
+            .enumerate()
+        {
+            i["prev"] = json!({"tx": "dd".repeat(32), "index": n});
+        }
+    }
+    s
+}
+
+/// The run-time check of each shape (`sweep::check_run`, run by
+/// `replay_shape_sweep_vectors` and `shape_sweep_matches_go`) refuses a
+/// run whose rollback no longer takes a multisig spend and output back,
+/// or whose mined double spend no longer removes an unmined chain, though
+/// the store still passes `check_entities`: the two reviewed mutations
+/// (the rollback height raised by 3, the double spend repointed at an
+/// outpoint nothing else spends), on the simnet shapes holding multisig
+/// outputs or unmined chains, through the Rust runner. Each unmutated
+/// script passes.
+#[test]
+fn shape_run_check_catches_a_lost_rollback_or_double_spend() {
+    let corpus: BTreeMap<String, Value> = corpus().into_iter().collect();
+    let refusal = |shape, script: &Value| {
+        let dir = scratch("shape-mutant");
+        let rust = runner::run(script, &dir).unwrap_or_else(|e| panic!("{e}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let en = entities(&rust.export);
+        check_entities(shape, &en);
+        let err =
+            std::panic::catch_unwind(|| check_run(shape, script, &rust.results, &en)).err()?;
+        Some(err.downcast_ref::<String>().cloned().unwrap_or_default())
+    };
+    let mut mutants = 0;
+    for shape in SHAPES.iter().filter(|s| s.network == "simnet") {
+        let script = &corpus[shape.script];
+        let multisig = matches!(shape.kind, Kind::Multisig | Kind::Combined);
+        let unmined = matches!(shape.kind, Kind::Unmined | Kind::Combined);
+        if !multisig && !unmined {
+            continue;
+        }
+        assert_eq!(refusal(shape, script), None, "{}", shape.script);
+        if multisig {
+            let msg = refusal(shape, &rollback_raised(script))
+                .unwrap_or_else(|| panic!("{}: the raised rollback passes", shape.script));
+            assert!(msg.contains("no mined multisig spend rolled back"), "{msg}");
+            mutants += 1;
+        }
+        if unmined {
+            let msg = refusal(shape, &double_spend_repointed(script))
+                .unwrap_or_else(|| panic!("{}: the repointed double spend passes", shape.script));
+            assert!(msg.contains("removed by a mined double spend"), "{msg}");
+            mutants += 1;
+        }
+    }
+    assert_eq!(mutants, 4, "the multisig, unmined and combined mutants");
+}
+
+/// An argument that sets a ticket's state but that `missing_definition`
+/// does not read, the block the immature ticket is mined in, moved to
+/// height 2: the definition check still passes, and the store's check
+/// (`check_entities`, run by `sweep::check_run`) refuses the run, which has
+/// lost its immature ticket.
+#[test]
+fn ticket_state_check_catches_a_ticket_moved_to_another_block() {
+    let corpus: BTreeMap<String, Value> = corpus().into_iter().collect();
+    let shape = SHAPES
+        .iter()
+        .find(|s| s.script == "50-shape-tickets")
+        .expect("the simnet tickets shape");
+    let mut s = corpus[shape.script].clone();
+    let insert = s["ops"]
+        .as_array_mut()
+        .expect("ops")
+        .iter_mut()
+        .find(|o| o["op"] == "store.insert_mined_tx" && o["tx"] == "tI")
+        .expect("the immature ticket's insert");
+    insert["block"] = json!("b2");
+    assert_eq!(missing_definition(shape, &s), Vec::<String>::new());
+    let dir = scratch("shape-ticket-mutant");
+    let rust = runner::run(&s, &dir).unwrap_or_else(|e| panic!("{e}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let en = entities(&rust.export);
+    let err = std::panic::catch_unwind(|| check_run(shape, &s, &rust.results, &en))
+        .expect_err("the moved ticket passes");
+    let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(msg.contains("no ticket immature"), "{msg}");
+}
+
+/// The accounts check counts as xpub accounts only the imported accounts
+/// that are not voting accounts: a store whose accounts above the
+/// imported account are all voting accounts fails it, and the same store
+/// with them as xpub accounts passes.
+#[test]
+fn accounts_check_does_not_count_voting_accounts_as_xpub_accounts() {
+    let accounts_shape = SHAPES
+        .iter()
+        .find(|s| s.kind == Kind::Accounts)
+        .expect("an accounts shape");
+    let store = |voting: bool| {
+        let mut en = Entities::default();
+        for n in (0..100).chain([IMPORTED, 0x8000_0000, 0x8000_0001]) {
+            en.accounts.push((n, format!("account-{n}")));
+            en.branches.insert(n, BTreeSet::from([0, 1]));
+        }
+        if voting {
+            en.voting_accounts = BTreeSet::from([0x8000_0000, 0x8000_0001]);
+        }
+        en
+    };
+    check_entities(accounts_shape, &store(false));
+    let refused = std::panic::catch_unwind(|| check_entities(accounts_shape, &store(true)));
+    let msg = refused.expect_err("two voting accounts pass as xpub accounts");
+    let msg = msg
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .unwrap_or_default();
+    assert!(msg.contains("imported xpub accounts"), "{msg}");
+}
+
+/// Every shape followed by its sweep (`sweep::sweep`, reads over the
+/// entities of the shape's final export, read from the Rust runner's run of
+/// the shape) through the live differential: every record and every export
+/// equal to Go's, the Rust runner checking its store after every
+/// operation. The record counts are asserted, and the sweep's reads of what
+/// the store holds must find it (every address, account and transaction the
+/// export names answers without an error).
+#[test]
+fn shape_sweep_matches_go() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let corpus: BTreeMap<String, Value> = corpus().into_iter().collect();
+    let (mut shape_ops, mut sweep_ops) = (0usize, 0usize);
+    for shape in SHAPES {
+        let script = &corpus[shape.script];
+        let n = script["ops"].as_array().expect("ops").len();
+        let dir = scratch("shape");
+        let rust = runner::run(script, &dir).unwrap_or_else(|e| panic!("{}: {e}", shape.script));
+        let _ = std::fs::remove_dir_all(&dir);
+        let en = entities(&rust.export);
+        check_run(shape, script, &rust.results, &en);
+        let swept = sweep(script, &rust.export);
+        let total = swept["ops"].as_array().expect("ops").len();
+        let go = differential(&mut o, &format!("{} swept", shape.script), &swept);
+        assert_eq!(go.len(), total, "{}: Go's record count", shape.script);
+        let reads = &go[n..];
+        let errs = |op: &str| {
+            reads
+                .iter()
+                .filter(|r| r["op"] == op && r.get("err").is_some())
+                .count()
+        };
+        let count = |op: &str| reads.iter().filter(|r| r["op"] == op).count();
+        for op in [
+            "mgr.account_properties",
+            "mgr.account_name",
+            "mgr.lookup_account",
+            "mgr.for_each_account_address",
+            "mgr.address",
+            "mgr.addr_account",
+            "mgr.exists_hash160",
+            "store.tx_details",
+            "store.account_balance",
+            "store.unique_tx_details",
+            "store.ticket_details",
+            "store.tx_block_height",
+            "udb.get_vsp_ticket",
+            "udb.get_vsp_pub_key",
+            "udb.tspend_policy",
+            "udb.treasury_key_policy",
+            "udb.vsp_tspend_policy",
+            "udb.vsp_treasury_key_policy",
+            "udb.default_agenda_preference",
+            "udb.ticket_agenda_preference",
+        ] {
+            assert_eq!(errs(op), 0, "{}: {op} failed on an entity", shape.script);
+        }
+        // Every multisig output the export names is found by its outpoint.
+        assert_eq!(
+            count("store.get_multisig_output") - errs("store.get_multisig_output"),
+            en.multisig.len(),
+            "{}: multisig outputs found",
+            shape.script
+        );
+        if matches!(shape.kind, Kind::Tickets | Kind::Combined) {
+            eprintln!(
+                "{}: tickets {:?}",
+                shape.script,
+                ticket_states(shape.network, &en)
+            );
+        }
+        assert_eq!(count("mgr.address"), en.addresses.len(), "{}", shape.script);
+        assert_eq!(
+            count("store.tx_details"),
+            en.mined.len() + en.unmined.len(),
+            "{}",
+            shape.script
+        );
+        assert!(
+            reads
+                .iter()
+                .filter(|r| r["op"] == "mgr.exists_hash160")
+                .all(|r| r["ok"] == true),
+            "{}: an address the export names is not in the manager",
+            shape.script
+        );
+        eprintln!(
+            "{}: {n} shape operations and {} sweep reads equal ({} accounts, {} addresses, \
+             {} transactions, {} outpoints)",
+            shape.script,
+            total - n,
+            en.accounts.len(),
+            en.addresses.len(),
+            en.mined.len() + en.unmined.len(),
+            en.outpoints.len()
+        );
+        shape_ops += n;
+        sweep_ops += total - n;
+    }
+    eprintln!(
+        "{} shapes: {shape_ops} shape operations and {sweep_ops} sweep reads equal",
+        SHAPES.len()
+    );
+}
+
+/// `store.extend_main_chain` with `count` (ADR-0002, addendum 2026-11-27)
+/// connects the blocks that many calls without arguments connect: the Rust
+/// runner's export of a counted script equals its export of the plain
+/// one, the counted call's result is the last block's, `count` with a
+/// header argument or out of range is a script fault, and the counted
+/// script matches Go.
+#[test]
+fn extend_count_is_plain_extends() {
+    let script = |ops: Vec<Value>| {
+        json!({
+            "format": "purse-opscript 1",
+            "name": "extend count",
+            "setup": {
+                "network": "simnet",
+                "seed": "b46bc6502a30beb92f0aebc776403c3dbf11bfb68305967c36dac9ef8d641567",
+                "pubpass": "public",
+                "privpass": "private",
+                "rand": "0606060606060606060606060606060606060606060606060606060606060606",
+                "clock": 1_794_990_000_i64
+            },
+            "ops": ops
+        })
+    };
+    let extend = |args: Value| {
+        let mut op = json!({"op": "store.extend_main_chain"});
+        for (k, v) in args.as_object().expect("arguments") {
+            op[k] = v.clone();
+        }
+        op
+    };
+    let tip = json!({"op": "store.main_chain_tip"});
+    let counted = script(vec![
+        extend(json!({"count": 3})),
+        extend(json!({"label": "x"})),
+        extend(json!({"count": 1})),
+        tip.clone(),
+    ]);
+    let plain = script(vec![
+        extend(json!({})),
+        extend(json!({})),
+        extend(json!({})),
+        extend(json!({"label": "x"})),
+        extend(json!({})),
+        tip,
+    ]);
+    let run = |s: &Value| {
+        let dir = scratch("count");
+        let r = runner::run(s, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        r
+    };
+    let c = run(&counted).expect("counted run");
+    let p = run(&plain).expect("plain run");
+    assert_eq!(c.export, p.export, "count 3 and three plain calls");
+    assert_eq!(c.results[0]["ok"], p.results[2]["ok"]);
+    assert_eq!(c.results[0]["ok"]["height"], 3);
+    assert_eq!(c.results[3]["ok"], p.results[5]["ok"]);
+    for bad in [
+        json!({"count": 0}),
+        json!({"count": 100_001}),
+        json!({"count": 2, "label": "y"}),
+        json!({"count": 2, "votebits": 0}),
+    ] {
+        assert!(
+            run(&script(vec![extend(bad.clone())])).is_err(),
+            "{bad}: not a script fault"
+        );
+    }
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    differential(&mut o, "extend count", &counted);
 }

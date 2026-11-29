@@ -1258,6 +1258,11 @@ backup of it, with `txstore::verify_backup`.
   ran with the checks inside groups (PARITY.md, `purse-udb`, "Groups",
   and the transaction store's and auxiliary records' group campaigns);
   no member state was refused, and no check was changed.
+  *Dated note, 2026-11-27 (the wallet shapes):* the hand-written
+  corpus is 58 scripts since the wallet shapes `42` to `59` (Phase 3
+  audit, WB9) joined it; each passes the check, after its setup, after
+  every operation and before its export, alone and followed by its
+  `udb`-level sweep. No shape runs a group.
 - `every_state_of_go_s_reproduced_defects_passes_the_check`: each state
   above written by the store's operations alone, on a store of its own,
   with the rows that make it asserted, so that the check is held to

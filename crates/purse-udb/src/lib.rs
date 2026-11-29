@@ -604,7 +604,29 @@
 //!   of them (`ptr_genvectors.txt`); and the store's consistency checks
 //!   (ADR-0018 BK4) on a group's transaction after every member and on
 //!   the store after every group, each of the five checks shown to
-//!   refuse an edit made there.
+//!   refuse an edit made there; and `store.extend_main_chain`'s `count`
+//!   in an `update` group that commits and in one that rolls back, equal
+//!   to the plain calls it stands for and to Go
+//!   (`extend_count_in_a_group_is_plain_extends`).
+//! - The wallet shapes (Phase 3 audit, WB9): the hand-written scripts
+//!   `42-shape-accounts` to `59-shape-combined-testnet3`, one per shape and
+//!   network (at least 100 accounts with gaps, both branches synced, xpub
+//!   accounts and renames; imported private keys and scripts with credits;
+//!   a watching-only wallet's imported public keys and scripts with
+//!   credits; imported voting accounts holding credits; tickets in every
+//!   store-level and tip-relative state; multisig outputs spent and
+//!   unspent across a rollback; VSP, treasury and agenda records over the
+//!   store's tickets; unmined chains, unpublished transactions and
+//!   double-spend removal; one wallet holding all of these but the
+//!   watching-only imports; each on simnet and testnet3), run with the
+//!   corpus; `shape_sweep_matches_go` runs each
+//!   followed by the reads `tests/support/sweep.rs` appends over the
+//!   entities of its export (the `udb`-level sweep), and
+//!   `shape_corpus_is_complete` checks each named shape's script and its
+//!   defining operations; `tests/frozen.rs` replays the swept shapes from
+//!   `shape_sweepvectors.txt`, checking each shape's states on its store
+//!   without the oracle. The shape, script and test table is in
+//!   `docs/PARITY.md`, "Wallet shapes".
 //! - `tests/export.rs`: the export parses under `purse-export-check`, its
 //!   registry equals the parser's, it writes the auxiliary records in the
 //!   format's order, it refuses a store holding rows it does not export or

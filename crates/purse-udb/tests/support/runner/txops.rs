@@ -1390,9 +1390,13 @@ impl Runner {
     }
 
     /// `store.extend_main_chain`, with Go's header and filter builder
-    /// (`buildHeader`) or the stored header and filter of `again`.
+    /// (`buildHeader`), the stored header and filter of `again`, or
+    /// `count` blocks on the tip in one transaction (Go's `extendCount`).
     fn extend(&mut self, cx: &mut Cx<'_, '_>, a: &Args<'_>) -> Result<OpResult, String> {
         let store = self.txstore.clone();
+        if a.has("count") {
+            return self.extend_count(cx, a);
+        }
         if a.has("again") {
             a.check(&["again"])?;
             let b = self.arg_block(a, "again")?;
@@ -1481,31 +1485,7 @@ impl Runner {
             let h32 = explicit_height.unwrap_or(height.wrapping_add(1) as u32);
             let ts =
                 time.unwrap_or_else(|| chain_time.wrapping_add(i64::from(h32).wrapping_mul(300)));
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "Go's time.Unix(ts, 0) stored as a uint32"
-            )]
-            let header = BlockHeader {
-                version: 7,
-                prev_block: dcroxide_chainhash::Hash(parent_hash.0),
-                merkle_root: det_hash("merkle", h32, nonce),
-                stake_root: det_hash("stake", h32, nonce),
-                vote_bits: u16::try_from(vote_bits & 0xffff).unwrap_or(0),
-                final_state: [0; 6],
-                voters: 0,
-                fresh_stake: 0,
-                revocations: 0,
-                pool_size: 0,
-                bits,
-                sbits: 0,
-                height: h32,
-                size: 0,
-                timestamp: ts as u32,
-                nonce,
-                extra_data: [0; 32],
-                stake_version,
-            };
+            let header = built_header(&parent_hash, h32, ts, nonce, vote_bits, stake_version, bits);
             let refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
             let f = FilterV2::new(
                 blockcf2::B,
@@ -1525,6 +1505,104 @@ impl Runner {
             }
             json!({"hash": hs(&hash), "height": h32})
         }))
+    }
+}
+
+impl Runner {
+    /// `store.extend_main_chain` with `count`: `count` blocks on the tip,
+    /// each built as the call without arguments builds it (one nonce
+    /// each), in the operation's one transaction, as Go's `extendCount`
+    /// and `wallet.ChainSwitch` (`wallet/chainntfns.go:113-275`) do: its
+    /// own at the top level, or the transaction of the `update` group `cx`
+    /// names, which keeps the blocks connected before an error until the
+    /// group commits or rolls back (in a `view` group, a script fault). The
+    /// result is the last block's; the nonces of the blocks built before
+    /// an error, or in a group that rolls back, stay drawn, as Go's
+    /// `runner.nonce` does.
+    fn extend_count(&mut self, cx: &mut Cx<'_, '_>, a: &Args<'_>) -> Result<OpResult, String> {
+        a.check(&["count"])?;
+        let n = a.i64("count")?;
+        if !(1..=MAX_EXTEND_COUNT).contains(&n) {
+            return Err(fault(format!("{}: argument \"count\" out of range", a.op)));
+        }
+        let store = self.txstore.clone();
+        let first = self.nonce;
+        let built = std::cell::Cell::new(0u32);
+        let chain_time = self.chain_time;
+        let bits = self.params.pow_limit_bits;
+        let r = self.update(cx, |tx| {
+            let mut last = Value::Null;
+            for _ in 0..n {
+                built.set(built.get().wrapping_add(1));
+                let nonce = first.wrapping_add(built.get());
+                let (parent_hash, height) = store.main_chain_tip(tx)?;
+                #[allow(clippy::cast_sign_loss, reason = "Go's uint32(height + 1)")]
+                let h32 = height.wrapping_add(1) as u32;
+                let ts = chain_time.wrapping_add(i64::from(h32).wrapping_mul(300));
+                let header = built_header(&parent_hash, h32, ts, nonce, 1, 0, bits);
+                let f = FilterV2::new(
+                    blockcf2::B,
+                    blockcf2::M,
+                    blockcf2::key(&header.merkle_root),
+                    &[],
+                )
+                .map_err(|e| AnyError::new(e.to_string()))?;
+                let hash = Hash32(*header.block_hash().as_bytes());
+                store.extend_main_chain(
+                    tx,
+                    &HeaderBytes(header.serialize()),
+                    &hash,
+                    Some(f.bytes()),
+                )?;
+                last = json!({"hash": hs(&hash), "height": h32});
+            }
+            Ok(last)
+        });
+        self.nonce = first.wrapping_add(built.get());
+        r
+    }
+}
+
+/// The largest `count` of `store.extend_main_chain` (Go's
+/// `maxExtendCount`).
+const MAX_EXTEND_COUNT: i64 = 100_000;
+
+/// The header Go's `buildHeader` builds (ADR-0002 section 6): version 7,
+/// the parent, the deterministic merkle and stake roots of `height` and
+/// `nonce`, the network's proof-of-work limit, every other field zero.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Go's time.Unix(ts, 0) stored as a uint32"
+)]
+fn built_header(
+    parent: &Hash32,
+    height: u32,
+    time: i64,
+    nonce: u32,
+    vote_bits: u32,
+    stake_version: u32,
+    bits: u32,
+) -> BlockHeader {
+    BlockHeader {
+        version: 7,
+        prev_block: dcroxide_chainhash::Hash(parent.0),
+        merkle_root: det_hash("merkle", height, nonce),
+        stake_root: det_hash("stake", height, nonce),
+        vote_bits: u16::try_from(vote_bits & 0xffff).unwrap_or(0),
+        final_state: [0; 6],
+        voters: 0,
+        fresh_stake: 0,
+        revocations: 0,
+        pool_size: 0,
+        bits,
+        sbits: 0,
+        height,
+        size: 0,
+        timestamp: time as u32,
+        nonce,
+        extra_data: [0; 32],
+        stake_version,
     }
 }
 

@@ -56,6 +56,9 @@ var ops = map[string]opDef{
 		if _, ok := a.m["again"]; ok {
 			return r.extendAgain(c, a)
 		}
+		if _, ok := a.m["count"]; ok {
+			return r.extendCount(c, a)
+		}
 		label, err := a.optStr("label", "")
 		if err != nil {
 			return nil, err
@@ -882,6 +885,44 @@ func (r *runner) extendAgain(c *opCtx, a *opArgs) (any, error) {
 		return nil, err
 	}
 	return map[string]any{"hash": hash.String(), "height": header.Height}, nil
+}
+
+// maxExtendCount bounds the count argument of store.extend_main_chain.
+const maxExtendCount = 100000
+
+// extendCount connects count blocks on the tip in the operation's one
+// transaction, each built as the call without arguments builds it (one
+// nonce each), as wallet.ChainSwitch connects the blocks of a new chain
+// in one walletdb.Update (wallet/chainntfns.go:113-275). The result is
+// the last block's. An error ends the loop and is the result; outside a
+// group the transaction rolls back, and the nonces drawn so far stay
+// drawn, as for any extend call that fails (ADR-0002 section 6). In an
+// update group the blocks are written in the group's transaction and kept
+// or dropped with it; the nonces stay drawn either way, as r.nonce is not
+// restored when a group rolls back.
+func (r *runner) extendCount(c *opCtx, a *opArgs) (any, error) {
+	for _, k := range []string{"label", "parent", "height", "votebits", "stakeversion", "time", "filter"} {
+		if _, ok := a.m[k]; ok {
+			return nil, scriptErrorf("%s: count takes no header argument (%q)", a.op, k)
+		}
+	}
+	n, err := a.ranged("count", 1, maxExtendCount)
+	if err != nil {
+		return nil, err
+	}
+	var last map[string]any
+	for i := int64(0); i < n; i++ {
+		header, f, err := r.buildHeader(c, a)
+		if err != nil {
+			return nil, err
+		}
+		hash := header.BlockHash()
+		if err := r.store.ExtendMainChain(c.txmgrW(), header, &hash, f); err != nil {
+			return nil, err
+		}
+		last = map[string]any{"hash": hash.String(), "height": header.Height}
+	}
+	return last, nil
 }
 
 // jsonRaw lets a []json.RawMessage decode under DisallowUnknownFields.

@@ -18,6 +18,7 @@ pub mod compare;
 pub mod generator;
 pub mod ptrgen;
 pub mod runner;
+pub mod sweep;
 pub mod txgen;
 
 use std::path::PathBuf;

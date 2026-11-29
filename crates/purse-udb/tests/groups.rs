@@ -68,6 +68,10 @@
 //!   made at each point, one of a kind refused by each of the five checks
 //!   (`check_rows`, `check_chain`, `check_records`, `check_tx_tables` and
 //!   `txstore::check_decoded`), is refused there.
+//! - `extend_count_in_a_group_is_plain_extends`: `store.extend_main_chain`
+//!   with `count` in an `update` group that commits and in one that rolls
+//!   back, every record and the export those of the plain calls it stands
+//!   for in the same groups, both against Go; a script fault in a `view`.
 //! - `process_transaction_record_scripts_avoid_the_pinned_sequences`: those
 //!   scripts never count the `unspent` table in a group after a write
 //!   (QK-0003; crate `txstore`, choice 15, pending owner) and never put in
@@ -1446,4 +1450,91 @@ fn process_transaction_record_scripts_avoid_the_pinned_sequences() {
         }
     }
     assert!(with_mgr > groups / 4, "{with_mgr} of {groups} groups");
+}
+
+/// `store.extend_main_chain`'s `count` (ADR-0002, addendum of 2026-11-27,
+/// "A block count") in an `update` group runs in the group's transaction:
+/// a group that commits keeps the blocks, one that rolls back after them
+/// (an untolerated error of a later member) drops them and keeps their
+/// nonces drawn, as Go's runner does, so every record and the export equal
+/// those of the plain calls the counted ones stand for, in the same
+/// groups; both scripts match Go. In a `view` group a counted call is a
+/// script fault, as a plain one is.
+#[test]
+fn extend_count_in_a_group_is_plain_extends() {
+    let extend = |n: Option<u32>| match n {
+        Some(n) => json!({"op": "store.extend_main_chain", "count": n}),
+        None => json!({"op": "store.extend_main_chain"}),
+    };
+    let x = json!({"op": "store.extend_main_chain", "label": "x"});
+    let tip = json!({"op": "store.main_chain_tip"});
+    let counted = script(
+        "extend count",
+        "07",
+        &[
+            json!({"op": "update", "ops": [extend(Some(3)), x.clone(), tip.clone()]}),
+            json!({"op": "update", "ops": [extend(Some(2)), fail()]}),
+            extend(Some(1)),
+            tip.clone(),
+        ],
+    );
+    let plain = script(
+        "extend count",
+        "07",
+        &[
+            json!({"op": "update", "ops": [extend(None), extend(None), extend(None), x, tip.clone()]}),
+            json!({"op": "update", "ops": [extend(None), extend(None), fail()]}),
+            extend(None),
+            tip,
+        ],
+    );
+    let run = |s: &Value| {
+        let dir = scratch("group-count");
+        let r = runner::run(s, &dir).expect("Rust runner");
+        let _ = std::fs::remove_dir_all(&dir);
+        r
+    };
+    let (c, p) = (run(&counted), run(&plain));
+    assert_eq!(c.export, p.export, "counted and plain calls in groups");
+    let (cr, pr) = (&c.results, &p.results);
+    for (a, b, what) in [
+        (
+            &cr[0]["ops"][0],
+            &pr[0]["ops"][2],
+            "count 3: the third block",
+        ),
+        (
+            &cr[0]["ops"][2],
+            &pr[0]["ops"][4],
+            "the tip inside the group",
+        ),
+        (&cr[1]["ops"][0], &pr[1]["ops"][1], "count 2, rolled back"),
+        (&cr[2], &pr[2], "the block after the rollback"),
+        (&cr[3], &pr[3], "the final tip"),
+    ] {
+        assert_eq!(a["ok"], b["ok"], "{what}");
+        assert!(a["ok"].is_object(), "{what}: {a}");
+    }
+    assert!(cr[1].get("err").is_some(), "the second group rolls back");
+    assert_eq!(cr[0]["ops"][0]["ok"]["height"], 3);
+    assert_eq!(cr[3]["ok"]["height"], 5, "the rolled-back blocks dropped");
+    let view = script(
+        "extend count in a view",
+        "07",
+        &[json!({"op": "view", "ops": [extend(Some(2))]})],
+    );
+    let dir = scratch("group-count");
+    let Err(e) = runner::run(&view, &dir) else {
+        panic!("count in a view group: not refused");
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        e.contains("store.extend_main_chain needs a read-write transaction, not a view"),
+        "{e}"
+    );
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    differential(&mut o, "extend count in groups", &counted);
+    differential(&mut o, "plain extends in groups", &plain);
 }

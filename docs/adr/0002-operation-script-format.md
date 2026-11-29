@@ -212,7 +212,7 @@ arguments (`?` optional). Results are in section 4.
 | `udb.is_imported_voting` | type |
 | `tx.build` | label, version?, locktime?, expiry?, inputs?, outputs?, received? |
 | `tx.raw` | label, tx, received? |
-| `store.extend_main_chain` | label?, parent?, height?, votebits? (default 1), stakeversion?, time?, filter?; or again (alone) |
+| `store.extend_main_chain` | label?, parent?, height?, votebits? (default 1), stakeversion?, time?, filter?; or again (alone); or count (alone; addendum 2026-11-27) |
 | `store.main_chain_tip`, `processed_txs_block_marker`, `is_missing_main_chain_cfilters`, `missing_cfilters_height`, `unspent_output_count`, `unspent_outputs`, `for_each_unspent_outpoint`, `iterate_tickets`, `unmined_txs`, `unmined_tx_hashes`, `udb.birth_state` | — |
 | `store.update_processed_txs_block_marker`, `cfilter_v2`, `get_serialized_block_header`, `get_block_header_time`, `get_block_header`, `block_in_main_chain`, `get_block_meta_for_hash`, `udb.extract_block_header` | block |
 | `store.get_main_chain_cfilters`, `get_main_chain_block_hashes` | start, inclusive, count (the length of the storage the Go caller passes) |
@@ -863,3 +863,46 @@ refused groups) so that the pin also holds without Go: *pending owner*.
 Recommendation: freeze them with the next regeneration of the corpus
 vectors, with the refusal and the one divergent record asserted by the
 replay.
+
+## Addendum, 2026-11-27 — A block count for `store.extend_main_chain`
+
+`store.extend_main_chain` takes `count` (an integer from 1 to 100,000)
+as its only argument: the runner connects `count` blocks on the tip in
+the operation's one transaction, each built as the call without
+arguments builds it (section 6: the tip as parent, the height above it,
+votebits 1, stake version 0, the default time, an empty filter, and one
+nonce per block, so a counted call draws the nonces that many plain
+calls draw), and the record is the last block's `{hash, height}`.
+`count` with any header argument (`label`, `parent`, `height`,
+`votebits`, `stakeversion`, `time`, `filter`), or out of range, is a
+script fault. An error ends the loop and is the operation's result;
+outside a group the transaction rolls back, and the nonces built so far
+stay drawn, as for any extend call that fails. In an `update` group the
+blocks are written in the group's transaction (the addendum above,
+"Groups in the Rust runner as one store transaction") and kept or
+dropped with it; their nonces stay drawn either way, since neither
+runner restores its nonce count when a group rolls back (it is not part
+of the bookkeeping either runner saves). In a `view` group the call is a
+script fault, as a plain extend is. One transaction is a Go caller's
+shape: `wallet.ChainSwitch` connects every block of a new chain in one
+`walletdb.Update` (`wallet/chainntfns.go:113-275`). The Go runner's
+`extendCount` (`tools/oracle/cmd/oprunner/ops_store.go`) and the Rust
+runner's `extend_count`
+(`crates/purse-udb/tests/support/runner/txops.rs`) implement it;
+`TestExtendCountIsPlainExtends` and `extend_count_is_plain_extends` hold
+a counted call's export and record to those of the plain calls it stands
+for, and the second runs it against Go;
+`TestExtendCountInAGroupIsPlainExtends` and
+`extend_count_in_a_group_is_plain_extends`
+(`crates/purse-udb/tests/groups.rs`) do the same for counted calls in an
+`update` group that commits and in one that rolls back after them, the
+second running both scripts against Go. The wallet shapes run no group.
+
+Why: the wallet shapes of the Phase 3 audit's WB9 need tickets past
+`TicketExpiry + TicketMaturity`, 400 blocks on simnet and 6,160 on
+testnet3. As plain lines the testnet3 ticket shape would be about 6,160
+operations, each a bbolt commit in Go (about 70 seconds per Go run on an
+x86_64 Linux desktop, measured once) and a store check in the Rust
+runner, with as many result lines in each of the two frozen files that
+hold it; counted, its runs of blocks are four operations. A script without
+`count` gives the same results as before the argument existed.

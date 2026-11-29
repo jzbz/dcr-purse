@@ -28,9 +28,9 @@ to later phases. Phase 0's closing followed the project owner's
 decisions of 2026-11-22 on the last open points of D1 to D10, among them
 ADR-0019's FB1 to FB13 and ADR-0013's remaining open points, and a rule
 that questions arising later in working out ADR-0019 are settled in the
-phase that implements it. Phase 3's exit record
-([PHASE3-EXIT.md](docs/PHASE3-EXIT.md)) was written on 2026-11-29;
-closing Phase 3 is the project owner's call.
+phase that implements it. Phase 3 was closed on 2026-11-29, on the
+terms of its exit record ([PHASE3-EXIT.md](docs/PHASE3-EXIT.md)), which
+places the items it left open in Phases 4, 5 and 13.
 
 ## What "drop-in" means
 

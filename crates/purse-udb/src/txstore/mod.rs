@@ -1070,7 +1070,10 @@
 //! 3. `GetMainChainCFilters` from a detached start block (QK-0751) answers
 //!    as Go's does, with the main chain's filters from the detached
 //!    header's height; the panic QK-0751 describes is in discovery
-//!    (Phase 5).
+//!    (Phase 5). *Decided (project owner, 2026-11-29): the store keeps
+//!    reproducing Go; the missing check is decided in Phase 5 with sync,
+//!    address discovery being the only caller path (`docs/PHASE3-EXIT.md`,
+//!    "Verdict", item 1).*
 //! 4. A `birth` row pending from both a height H and a time T, which
 //!    dcrwallet resolves at whichever comes first and for which ADR-0019's
 //!    FB11 (i) and FB12 (a) state no rule (they speak of a birthday set

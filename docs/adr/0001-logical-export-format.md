@@ -1391,7 +1391,10 @@ rest"):
    split into two flags.
 3. *`walletgen` on ADR-0002's seamed copy of udb* (open item 5). Later,
    after ADR-0002's open item 2 (whether the Rust store follows Go's draw
-   order) is settled.
+   order) is settled. *(2026-11-29: that item is decided: the Rust side
+   follows Go's draw order, built and checked in Phase 4 (decided, project
+   owner, 2026-11-29; ADR-0002, open item 2's note of that date).
+   `walletgen` is not yet moved.)*
 4. *The eof digests* leave out `[residue]` only; `[unknown]`, `[bad]` and
    `[orphans]` stay inside them.
 5. *Chain data in comparisons* (open item 2). ADR-0003 answers the first

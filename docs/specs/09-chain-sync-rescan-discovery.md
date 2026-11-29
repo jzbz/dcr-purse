@@ -2549,5 +2549,7 @@ oracle.
     together with the gRPC spec.
 16. **Q-52.** Reproduce the `--watchlast` wrap (unused branches unwatched, so payments to their first
     addresses are missed until the next reload) or fix it? A fix only adds watched addresses.
+
+    *Decided, project owner, 2026-11-29 (spec 06 §13 item 3): fix it, a Rule 7 case. dcr-purse watches the gap range on a branch that has returned no address, fixed when `watchHDAddrs` is built (Phase 4), with a PARITY.md divergence row then (QK-0138, QK-0248).*
 17. **Q-51 / Q-53.** Keep the hard failure on an `account-<n>` name collision, and is the leaked
     worker set worth reproducing (it is not observable outside the process)?

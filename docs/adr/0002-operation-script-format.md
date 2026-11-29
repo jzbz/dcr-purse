@@ -11,6 +11,12 @@
   masked observable profile (its dated note); the addenda of 2026-11-27
   on the setup's bytes drawn and on `store.extend_main_chain`'s `count`
   are kept.
+- **Decided, 2026-11-29 (project owner):** open items 2, 3 and 4 are
+  placed: the address manager's draws after setup follow Go's draw order
+  exactly from Phase 4; `rt.reopen` after every write runs in a
+  generated mode in the nightly job from Phase 5; a missing-cfilters
+  state is set beside Go's in Phase 5 with the simnet harness (each
+  item's dated note; PHASE3-EXIT.md, "Verdict", items 2 to 4).
 - **Date:** 2026-11-19; revised the same day to agree with the owner's
   decisions of 2026-11-18 and 2026-11-19 recorded in [README.md](README.md) (ADR-0003's
   engine, ADR-0008, ADR-0011, ADR-0012, ADR-0013) and to correct the
@@ -770,10 +776,21 @@ the `wallet.*` operations), and those exports.
    same-seed creation is met by the masked observable profile, with the
    fact of the note above recorded beside it. The rest of this item, the
    draw order of the address manager's later draws, stays open.*
+   *Decided, project owner, 2026-11-29: the rest is placed in Phase 4.
+   The Rust side matches Go's draw order exactly for the address
+   manager's draws after setup, checked by the differential now that the
+   wallet copy draws from the seeded stream (item 1's dated note). Until
+   that is built the Rust runner's address manager keeps a stream of its
+   own and its comparisons stay masked.*
 3. Whether `rt.reopen` should also be exercised after every write in a
    generated mode (crash-consistency against Go's in-memory state).
+   *Decided, project owner, 2026-11-29: yes, in the nightly job, from
+   Phase 5, not in every CI run. Not built: the nightly job does not
+   exist yet.*
 4. Chain-backend states (revocations of real chains, tspends, a
-   missing-cfilters state) await the simnet harness.
+   missing-cfilters state) await the simnet harness. *Decided, project
+   owner, 2026-11-29, for the missing-cfilters state: Phase 5, with the
+   simnet harness it waits for.*
 5. Where the upstream findings go (QUIRKS.md and the D13 list). Already
    recorded, now confirmed by the oracle: the panics of `Store.Rollback` to
    a height more than one above the tip (`wallet/udb/txmined.go:2232-2233`)
@@ -816,7 +833,9 @@ rest"):
 
 Open items 1 to 5 above stand as open. *(2026-11-28: item 2's part on
 same-seed creation is decided, and item 5's two unrecorded findings are
-recorded; each carries a note of that date.)*
+recorded; each carries a note of that date.)* *(2026-11-29: the rest of
+item 2 and items 3 and 4 are placed in Phases 4 and 5, each with a note
+of that date.)*
 
 ## Addendum, 2026-11-19 — The bounds-panic cut in other oracle commands
 

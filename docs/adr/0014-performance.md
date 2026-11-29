@@ -58,6 +58,10 @@
   times faster and a range query 1.58 times at their lowest, and none of
   the 27 figures slower than Go, the worst Rust's time 0.819 of Go's
   (`IterateTickets`): the addendum "M3's run of record".*
+  *2026-11-29, later: what that run does not measure, beyond the terms
+  Phase 2 was closed on and the batch question, is named for Phase 13's
+  re-measurement (decided, project owner, 2026-11-29): the note under
+  section 5, item 4.*
 - **Date:** 2026-11-19
 
 ## Context
@@ -356,6 +360,15 @@ At 40,002 addresses, R3, R6 and R7 are estimated to take the rescan from
 3. **§4 principle 6,** only under Open point 2: "except header-and-filter
    batches and the rescan marker (ADR-0003 item 9, ADR-0014)".
 4. **§6:** each exit gains its criterion; Phase 13 re-measures them all.
+   *(2026-11-29, decided, project owner: Phase 13's re-measurement of the
+   row of Phases 2 and 3 also covers what M3's run of record does not
+   measure beyond the terms Phase 2 was closed on and the batch question:
+   the sequences the generator avoids, `PruneUnmined` removing anything,
+   mainnet's rates of disapprovals and reorganisations, bytes written on
+   the Rust side, more than 4 threads, and other machines and processors,
+   other architectures, operating systems and file systems
+   ([PHASE3-EXIT.md](../PHASE3-EXIT.md), "Verdict", item 5; the brief's
+   Phase 13 performance item, note of that date).)*
 5. **§7 Layer 6, §11 M5, Phase 10 exit:** where R1, R2, R6–R8 apply,
    compare "the same probe decisions and outcomes", not "the requests the
    backend saw" or "the non-bisecting probe sequence"; under S15, "the same

@@ -96,6 +96,10 @@
   ADR-0014's row of Phases 2 and 3, and the points of the addendum of
   2026-11-28 where it lists the decisions of that date. Closing Phase 3
   is the project owner's call. Nothing in this record changes.
+- **Pointer, 2026-11-29 (later):** Phase 3 is closed, on the exit
+  record's terms (decided, project owner, 2026-11-29;
+  [PHASE3-EXIT.md](../PHASE3-EXIT.md), "Verdict"). Nothing in this record
+  changes.
 - **Date:** 2026-11-19. Drafted before ADR-0013 and revised the same day
   after it, after the owner's statement that performance is a goal, and
   after an adversarial review of the spike; every measurement below is from

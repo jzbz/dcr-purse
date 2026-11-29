@@ -1921,11 +1921,15 @@ database layer, the address manager and the tx store expose the methods listed i
 
    *Triage (2026-11-29): pending owner (ADR-0012 Rule 11), OQ10, deferred to Phase 7: `walletpassphrase` is where a client sets a timeout. Phase 4's lock state reproduces Go until the ruling (QK-0137). Proposed for the owner: `Lock` cancels the armed timer, with a PARITY.md row; no client can usefully depend on being locked 60 seconds after `walletpassphrase p 60; walletlock; walletpassphrase p 0`.*
 
+   *Decided, project owner, 2026-11-29 (OQ10): `Lock` cancels an armed unlock timeout, a divergence to be recorded with a PARITY.md row when built, in Phase 7; until then the code reproduces Go (QK-0137).*
+
 3. **`--watchlast` wraparound (Q12a).** Reproduce or fix? Fixing watches more addresses than
    dcrwallet, which is safe; reproducing preserves a case where receipts to never-returned
    branches go unnoticed until restart.
 
    *Triage (2026-11-29): pending owner. Phase 4 reaches it: `watchHDAddrs`, where the wraparound is (QK-0138; QK-0248), is built with the address buffers in Phase 4, with `watch_last` in the wallet's configuration. Until the ruling the code reproduces Go (Rule 11), unless the owner rules it a Rule 7 case (an address not watched, on a branch that has returned no address); it is listed with the items found beyond the twelve in [PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md).*
+
+   *Decided, project owner, 2026-11-29: a Rule 7 case. dcr-purse watches the gap range on a branch that has returned no address, fixed when `watchHDAddrs` is built (Phase 4, slice P3), with a PARITY.md divergence row then (QK-0138, QK-0248).*
 
 4. **Account-creation races (Q12c).** UNVERIFIED by execution; a Go test that interleaves
    `NextAccount` with `watchHDAddrs(false)` under the race detector would settle whether they are

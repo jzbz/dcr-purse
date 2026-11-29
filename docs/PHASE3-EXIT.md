@@ -12,6 +12,11 @@ exit sentence. The exit's sentence that the sweep "is repeated through
 JSON-RPC at Phase 7 and gRPC at Phase 12" names later phases' work and
 gates nothing here.
 
+*Closed by the project owner on 2026-11-29, on the terms under "Verdict"
+below: every exit clause is held by tests that pass, the Verdict's items
+1 to 5 are placed in the phases its dated notes name, and what this
+record lists as left stays listed as left, carried to the phases named.*
+
 The code is `crates/purse-udb` (the address manager, the transaction
 store, the auxiliary records and creation, over `purse-store` schema
 version 1). Parity pin: dcrwallet `54b85b33`. dcroxide pin: `1587ca1`.
@@ -119,14 +124,17 @@ paths that walk missing filters are held without the oracle by
 divergence (ADR-0019 FB9 (a); PARITY.md, `purse-udb` transaction store,
 item (1); crate `txstore`, module documentation). A missing-cfilters
 state against Go waits for the simnet harness (ADR-0002, "What remains
-open", item 4; "Verdict", item 4).
+open", item 4; "Verdict", item 4). *(Placed in Phase 5, with the simnet
+harness: decided, project owner, 2026-11-29.)*
 
 **Not covered:** the address manager's draws after setup in Go's order
 (ADR-0002 open item 2, still open: the Rust runner gives the address
 manager a stream of its own, so its comparisons stay masked; section 2
 for creation); `rt.reopen` after every write in a generated mode
 (ADR-0002, "What remains open", item 3, open). Both are listed under
-"Verdict", items 2 and 3.
+"Verdict", items 2 and 3. *(2026-11-29: the first is placed in Phase 4,
+the second in the nightly job from Phase 5: decided, project owner,
+2026-11-29; "Verdict", items 2 and 3.)*
 
 ## 2. Same-seed creation
 
@@ -348,6 +356,10 @@ question numbers (Q1 to Q13) are given for reference.
 | The constant-time check's timed operation that works in place: nothing further, revisited only if the CI constant-time job fails | ADR-0012, addendum of 2026-11-26 |
 | M3's run of record: when and where (that day, on the bench ledger's machine d1, with nothing else running on it) (2026-11-29; Q10) | ADR-0003, addendum of 2026-11-28, point 5, dated note; ADR-0014, addendum "M3's run of record" |
 | `range_transactions` keeps lending its batches rather than handing them by value; the merge-walk change not made (2026-11-29) | ADR-0003, status and addendum of 2026-11-28, point 5, dated note |
+| Phase 3 closed on this record's terms (2026-11-29) | this record, the note under the opening paragraph and "Verdict"; brief, Phase 3 status, note of 2026-11-29; PARITY.md, status paragraph; README; ADR-0003, status; the ADR index |
+| The Verdict's items 1 to 5 placed (2026-11-29): QK-0751 reproduced, decided in Phase 5 with sync; the address manager's later draws in Go's order in Phase 4; `rt.reopen` after every write in the nightly job from Phase 5; a missing-cfilters state in Phase 5 with the simnet harness; M3's gaps named for Phase 13 | "Verdict", items 1 to 5, dated notes; crate `txstore`, choice 3; QUIRKS.md QK-0751; ADR-0002, "What remains open", items 2 to 4; ADR-0014, section 5, item 4; brief, Phase 13 |
+| Phase 4's questions OQ2 to OQ10 and OQ12 decided as [PHASE4-QUESTIONS.md](PHASE4-QUESTIONS.md) recommends (2026-11-29) | PHASE4-QUESTIONS.md, Summary and each question's Status line; brief, Phase 4; the records each question names |
+| The `--watchlast` wraparound decided as a Rule 7 case, fixed when `watchHDAddrs` is built (no recommendation had been made) (2026-11-29) | PHASE4-QUESTIONS.md, "Items found beyond the twelve"; brief, Phase 4; QUIRKS.md QK-0138, QK-0248; spec 06 §13 item 3 |
 
 ## Runs
 
@@ -425,7 +437,10 @@ share not separated, the batches staying lent (ADR-0003, addendum of
 the sequences the generator avoids, `PruneUnmined` removing anything,
 mainnet's rates, bytes written on the Rust side, more than 4 threads,
 and the other machines, processors, architectures, operating systems
-and file systems. No timed run was made for this record.
+and file systems. No timed run was made for this record. *(2026-11-29:
+those gaps are named in the brief's Phase 13 performance item and in
+ADR-0014's amendment that Phase 13 re-measures every exit's criterion:
+decided, project owner, 2026-11-29; "Verdict", item 5.)*
 
 ## What else the Phase 3 section lists
 
@@ -451,13 +466,22 @@ record, and item 6 is placed before Phase 4 starts:
 
 1. Crate `txstore`, choice 3 (`GetMainChainCFilters` from a detached
    start block, QK-0751): the store answers as Go's does; not decided.
+   *Placed (decided, project owner, 2026-11-29): the store keeps
+   reproducing Go; the missing check is decided in Phase 5 with sync,
+   address discovery being the only caller path.*
 2. ADR-0002 open item 2's remaining part: the draw order of the address
    manager's draws after setup. Its part on same-seed creation is
-   decided (section 2).
+   decided (section 2). *Placed (decided, project owner, 2026-11-29):
+   Phase 4; the Rust side matches Go's draw order exactly, checked by the
+   differential now that the wallet copy draws from the seeded stream.*
 3. ADR-0002 "What remains open", item 3: whether `rt.reopen` is also
-   run after every write in a generated mode (section 1).
+   run after every write in a generated mode (section 1). *Placed
+   (decided, project owner, 2026-11-29): yes, in the nightly job, from
+   Phase 5, not in every CI run.*
 4. ADR-0002 "What remains open", item 4: a missing-cfilters state set
    beside Go's, which waits for the simnet harness (section 1, N5).
+   *Placed (decided, project owner, 2026-11-29): Phase 5, with the simnet
+   harness it waits for.*
 5. The measurement's gaps M3's run of record names beyond Phase 2's
    list and the batch question: the sequences the generator avoids,
    `PruneUnmined` removing anything, mainnet's rates of disapprovals and
@@ -469,7 +493,8 @@ record, and item 6 is placed before Phase 4 starts:
    that bytes written and the other platforms are still not shown).
    Neither Phase 13's performance item (brief, section 6) nor ADR-0014's
    amendment that Phase 13 re-measures every exit's criterion (section
-   5, item 4) names them.
+   5, item 4) names them. *Placed (decided, project owner, 2026-11-29):
+   both now name them, each in a dated note of that date.*
 6. Phase 4's: spec 10's open questions 1 and 3 to 12, which Phase 4
    triages before it starts (brief, section 6). Its question 2 is
    decided (ADR-0008 Open point 2, 2026-11-19; QUIRKS.md, QK-0255) and
@@ -487,7 +512,14 @@ record, and item 6 is placed before Phase 4 starts:
    decisions of 2026-11-28 that the table of decisions above does not
    list: OQ1 (the Go oracle's wallet session gets seeded randomness and
    a fixed clock by copying the wallet package) and OQ11 (Phase 4 may
-   start while Phase 3 is open).)*
+   start while Phase 3 is open).)* *(2026-11-29, later: the ten
+   questions pending owner are decided (project owner, 2026-11-29), each
+   as PHASE4-QUESTIONS.md recommends, and the `--watchlast` wraparound
+   found beyond them is decided as a Rule 7 case (no recommendation had
+   been made for it); rejecting `--gaplimit=0` at startup is still
+   pending owner (no ruling was asked for it), deferred to Phase 8. Each
+   ruling is in PHASE4-QUESTIONS.md and in the records each question
+   names.)*
 
 Placed in later phases by the records cited: the `wallet`-level sweep
 and the wallet-level ticket statuses (Phase 5's exit, thin wrappers
@@ -506,3 +538,17 @@ Carried as not covered on the terms Phase 2 was closed on (PHASE2-EXIT.md,
 memory, and store open, backup and recovery times. Not a gap: the two
 invalid-key-type checks of `testEncryptDecryptErrors`, of the class not
 expressible (section 4).
+
+**Closed (project owner, 2026-11-29).** Phase 3 is closed on these
+terms: each of the four exit clauses is held by the tests named above,
+at the counts given, in the run of record and in CI run 46227901832;
+items 1 to 5 above are placed as their dated notes say (crate `txstore`,
+choice 3, reproduced and decided in Phase 5 with sync; the address
+manager's later draws in Go's order in Phase 4; `rt.reopen` after every
+write in the nightly job from Phase 5; a missing-cfilters state in Phase
+5 with the simnet harness; M3's gaps named in the brief's Phase 13
+performance item and ADR-0014's section 5, item 4); item 6's questions
+pending owner are decided, apart from rejecting `--gaplimit=0` at
+startup, still pending owner and deferred to Phase 8
+([PHASE4-QUESTIONS.md](PHASE4-QUESTIONS.md)); and what this record lists
+as left or placed in later phases stays so, carried to the phases named.

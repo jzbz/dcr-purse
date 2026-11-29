@@ -24,6 +24,15 @@ precondition and QK-0796's restart behaviour were checked by Go tests
 against a scratch copy of the module, not in the repository); each is to
 be confirmed by an oracle run before its disposition (Rule 12).
 
+*(2026-11-29: the other ten are decided too (project owner, 2026-11-29),
+each as recommended below, and the `--watchlast` wraparound of the items
+found beyond the twelve is decided as a Rule 7 case (no recommendation
+had been made for it); each question's Status line gives its ruling, and
+the records that hold each question carry it as a dated note of that
+date. None of the twelve is pending owner. QK-0792 and QK-0793
+are Rule 7 cases once the oracle confirms each (OQ8); neither has been
+run through the oracle yet.)*
+
 **Citations.** Go paths are relative to the root of dcrwallet's module at
 the parity pin `54b85b33` (`decred.org/dcrwallet/v5`); dcrd modules are
 named with the version dcrwallet's `go.mod` selects, or, for the mempool
@@ -37,17 +46,17 @@ recommendations (P1 to P13) are listed at the end.
 | Question | In short | Status | Recommendation |
 |---|---|---|---|
 | OQ1 | How the Go oracle feeds the wallet package seeded randomness and a fixed clock | decided (project owner, 2026-11-28): (A) | (A) copy the wallet package under the copy technique |
-| OQ2 | Whether Phase 4 records a sent transaction the way the wallet records an incoming unmined one, with notifications | pending owner | (a) yes, notifications recorded and compared from Phase 5 |
-| OQ3 | What "passes mempool acceptance on simnet" means, and against which dcrd | pending owner | (a) dcrd's in-process harness and dcroxide-mempool, standardness on |
-| OQ4 | Whether handing out an address should again be remembered across a restart | pending owner | (b) persist it in the same write transaction |
-| OQ5 | Whether sendtomultisig should record what it spent | pending owner | (b) record it before publishing; the transaction's bytes do not change |
-| OQ6 | Whether `accountsyncaddressindex` with a lower index may make the wallet issue addresses again until a restart | pending owner | (b) validate first, change memory after the commit |
-| OQ7 | Whether a failure after publishing may lose the change address's record, on a wallet whose change branch was never discovered or past the gap limit | pending owner | (c) keep the record, still return Go's error |
-| OQ8 | Whether the two new funds-class findings count as Rule 7 cases once confirmed | pending owner | yes |
-| OQ9 | How much of "split transactions" Phase 4 builds | pending owner | (a) `individualSplit` only |
-| OQ10 | Whether `walletlock` should cancel an earlier unlock's timer | pending owner, Phase 7 | fix: cancel on lock |
+| OQ2 | Whether Phase 4 records a sent transaction the way the wallet records an incoming unmined one, with notifications | decided (project owner, 2026-11-29): (a) | (a) yes, notifications recorded and compared from Phase 5 |
+| OQ3 | What "passes mempool acceptance on simnet" means, and against which dcrd | decided (project owner, 2026-11-29): (a) | (a) dcrd's in-process harness and dcroxide-mempool, standardness on |
+| OQ4 | Whether handing out an address should again be remembered across a restart | decided (project owner, 2026-11-29): (b) | (b) persist it in the same write transaction |
+| OQ5 | Whether sendtomultisig should record what it spent | decided (project owner, 2026-11-29): (b) | (b) record it before publishing; the transaction's bytes do not change |
+| OQ6 | Whether `accountsyncaddressindex` with a lower index may make the wallet issue addresses again until a restart | decided (project owner, 2026-11-29): (b) | (b) validate first, change memory after the commit |
+| OQ7 | Whether a failure after publishing may lose the change address's record, on a wallet whose change branch was never discovered or past the gap limit | decided (project owner, 2026-11-29): (c) | (c) keep the record, still return Go's error |
+| OQ8 | Whether the two new funds-class findings count as Rule 7 cases once confirmed | decided (project owner, 2026-11-29): yes | yes |
+| OQ9 | How much of "split transactions" Phase 4 builds | decided (project owner, 2026-11-29): (a) | (a) `individualSplit` only |
+| OQ10 | Whether `walletlock` should cancel an earlier unlock's timer | decided (project owner, 2026-11-29): cancel on lock, built in Phase 7 | fix: cancel on lock |
 | OQ11 | Whether Phase 4 may start while Phase 3 is still open | decided (project owner, 2026-11-28): yes | yes |
-| OQ12 | When `purse-txrules` becomes pinned, and when and where the `purse-txauthor` fuzz soak runs | pending owner | pinned now that CI history confirms the four platforms; the soak at the owner's word |
+| OQ12 | When `purse-txrules` becomes pinned, and when and where the `purse-txauthor` fuzz soak runs | decided (project owner, 2026-11-29): pinned; the soak when and where the owner names, not yet named | pinned now that CI history confirms the four platforms; the soak at the owner's word |
 
 ## OQ1. Randomness and the clock in the Go oracle's wallet session
 
@@ -105,12 +114,20 @@ wallet-level oracle work Phase 5 needs.
 
 What the decision leaves to record: ADR-0002's decision item 1 still
 reads as of 2026-11-19; the decision of 2026-11-28 is not yet written
-into ADR-0002. Work: slice P1G.
+into ADR-0002. Work: slice P1G. *(2026-11-29: now recorded in
+ADR-0002: the dated note of 2026-11-29 under "What remains open", item 1,
+the note on item 1 of its "Decision by the project owner (2026-11-19)",
+and the addendum "The wallet session runs the wallet copy".)*
 
 ## OQ2. The unmined record path and the notification sink in Phase 4
 
 *In short:* a sent transaction is recorded through the same code that
 records an incoming one, which the brief places in Phase 5.
+
+**Status: decided (project owner, 2026-11-29): option (a).** Phase 4
+builds the header-less record path in `purse-wallet`, with a notification
+sink that records notifications, compared with Go's from Phase 5 (slice
+P4). Recorded in the brief's Phase 4 note of that date and spec 08 §13.
 
 Evidence: `recordAuthoredTx` records through `processTransactionRecord`
 (`wallet/createtx.go:531`), whose header-less branch inserts the unmined
@@ -139,6 +156,13 @@ Recommendation: (a), on the precedent above. Work: slice P4.
 *In short:* the exit asks every produced transaction to pass dcrd's and
 dcroxide's mempool acceptance on simnet; a default simnet node accepts
 non-standard transactions, so the clause needs a precise reading.
+
+**Status: decided (project owner, 2026-11-29): option (a).** Mempool
+acceptance is dcrd's in-process harness at `46e9df48` and
+`dcroxide-mempool`, with standardness enforced and a minimum relay fee of
+1e4 atoms/kB, adding dcrd `release-v2.1.7` when D12 is recorded at
+acceptance. The reading is recorded in the brief's Phase 4 exit (dated
+note of 2026-11-29) and in PARITY.md, "Mempool acceptance harness".
 
 Evidence:
 
@@ -177,6 +201,13 @@ a node spawner). Work: slices P11a and P11b.
 *In short:* dcrwallet at the pin forgets, across a restart, which
 addresses it handed out but saw no payment to, and hands them out again.
 
+**Status: decided (project owner, 2026-11-29): option (b).** The
+`MarkReturnedChildIndex` write is restored inside `UpdateDB`, in the same
+write transaction; the differential checks dcr-purse's last-returned
+indexes against the larger of Go's value and the highest child Go
+returned on the branch. Recorded in QK-0253, QK-0792 and spec 10 §12
+question 1. Work: slice P3.
+
 Evidence: `UpdateDB` writes the address rows only
 (`wallet/addresses.go:468-502`, `SyncAccountToAddrIndex` at `:496`, which
 leaves the last-returned index as it is,
@@ -214,6 +245,12 @@ QK-0253, QK-0792. Work: slice P3.
 just spent as spendable and does not show the change, so the next send
 can try to spend them again.
 
+**Status: decided (project owner, 2026-11-29): option (b).**
+sendtomultisig records its transaction and credits through
+`InsertMemPoolTx` before publishing, in the same write transaction; the
+transaction's bytes are unchanged. Recorded in QK-0264 (quirk 28),
+QK-0797 and spec 10 §12 question 5. Work: slice P7.
+
 Evidence: the inputs are locked while `txToMultisigInternal` runs and
 unlocked by a deferred function when it returns
 (`wallet/createtx.go:609-618`); the transaction is published at `:700`;
@@ -235,7 +272,8 @@ Options:
   bytes are unchanged.
 
 Recommendation: (b). Records: QK-0264, QK-0797 (pending owner, the
-proposal written there). Work: slice P7, with an oracle test showing Go's
+proposal written there; *decided as proposed, project owner,
+2026-11-29*). Work: slice P7, with an oracle test showing Go's
 unrecorded state beside dcr-purse's.
 
 ## OQ6. `SyncLastReturnedAddress` moving the cursor backward (spec 10 §12 question 11)
@@ -243,6 +281,10 @@ unrecorded state beside dcr-purse's.
 *In short:* `accountsyncaddressindex` with an index lower than the last
 address handed out makes the wallet hand out addresses it has already
 given, until the wallet restarts.
+
+**Status: decided (project owner, 2026-11-29): option (b).** The rewind
+is kept; the arguments are validated first and memory changes only after
+the commit. Recorded in spec 10 §12 question 11. Work: slice P3.
 
 Evidence: the in-memory cursor is set before the database write, and only
 when the branch has a used address and `child` is past it
@@ -287,6 +329,11 @@ never been through address discovery and has no used change address
 (either path), or, for consolidate, when its change address lies beyond
 the gap limit. Otherwise the address was already recorded
 and nothing is lost.
+
+**Status: decided (project owner, 2026-11-29): option (c).** No step
+after the publish rolls back the change row: the row is committed and
+Go's error still returned. Recorded in QK-0793 and spec 10 §12 question
+5. Work: slice P7.
 
 Evidence: both paths publish inside their write transaction and keep
 working in it (sendtomultisig: the change row written in the transaction,
@@ -343,13 +390,18 @@ Options:
 
 Recommendation: (c). It keeps the error the client sees and removes the
 Rule 7 outcome. Records: QK-0793 (pending owner, the proposal written
-there). Work: slice P7, with a publish-failure script.
+there; *decided as proposed, project owner, 2026-11-29*). Work: slice P7,
+with a publish-failure script.
 
 ## OQ8. Triage of the two new Rule 7 candidates
 
 *In short:* two defects found while reading look like the kind dcr-purse
 fixes by default; this asks to confirm that reading once the oracle shows
 them. The second one arises only in the narrow cases OQ7 describes.
+
+**Status: decided (project owner, 2026-11-29): yes.** QK-0792 and
+QK-0793 are Rule 7 cases once the oracle confirms each; QK-0792 needs no
+separate fix, OQ4 being decided (b). Recorded in QK-0792 and QK-0793.
 
 Evidence: QK-0792 (addresses issued under the ignore policy go unwatched
 after a restart or a reconnect, once the next syncer run loads the
@@ -373,6 +425,10 @@ QK-0792 needs no separate fix if OQ4 is answered (b).
 *In short:* the brief lists split transactions in Phase 4; ticket
 purchase and mixing, which use them, come later.
 
+**Status: decided (project owner, 2026-11-29): option (a).**
+`individualSplit` only, through a helper operation of the wallet copy.
+Recorded in the brief's Phase 4 note of that date. Work: slice P9.
+
 Evidence: `individualSplit` (`wallet/createtx.go:1099-1150`; QK-0272)
 builds a plain split; `mixedSplit` (`:1000`) needs the mixing client
 (Phase 11); `makeTicket` (`:922-992`) and the vote builder (`:2027-2176`)
@@ -395,6 +451,11 @@ Recommendation: (a). Work: slice P9.
 leaves a wallet "unlocked without a time limit" that locks itself about
 60 seconds after the first call.
 
+**Status: decided (project owner, 2026-11-29): cancel it.** `Lock`
+cancels an armed unlock timeout, a divergence to be recorded with a
+PARITY.md row when built, in Phase 7; until then the code reproduces Go.
+Recorded in QK-0137 and spec 06 §13 item 2 (quirk Q5).
+
 Evidence: `Lock` drops the cancel channel without signalling it, so the
 earlier timer task survives and locks the wallet when it fires (spec 06
 quirk Q5; QK-0137, `wallet/wallet.go:1804-1849`). `TestLocking` does not
@@ -408,7 +469,7 @@ a PARITY.md row.
 Recommendation: cancel it. It is the evident intent, and no client can
 usefully depend on the wallet locking 60 seconds after that sequence.
 Deferred to Phase 7. Record: QK-0137 (pending owner, the proposal written
-there).
+there; *decided as proposed, project owner, 2026-11-29*).
 
 ## OQ11. Starting Phase 4 while Phase 3 is open
 
@@ -434,6 +495,9 @@ placed at Phase 5's exit, its thin wrappers optionally at Phase 4, with
 a `udb`-level sweep over every shape at Phase 3 (2026-11-28). Phase 3
 is still not closed: closing it is the project owner's call. The
 record's Verdict lists what stays open, its item 6 being this triage.)*
+*(2026-11-29, later: Phase 3 is closed, on the exit record's terms, and
+its Verdict's items 1 to 5 are placed in named phases (decided, project
+owner, 2026-11-29; PHASE3-EXIT.md, "Verdict").)*
 
 Recommendation (as put): yes; the query sweep and M3 stay owed at Phase
 3's exit.
@@ -444,6 +508,12 @@ Recommendation (as put): yes; the query sweep and M3 stay owed at Phase
 differential was recorded as run on x86-64 Linux alone, which CI history
 no longer bears out; and `purse-txauthor` waits on a fuzz soak whose time
 and place are the owner's.
+
+**Status: decided (project owner, 2026-11-29): `purse-txrules` moves to
+pinned** on the CI history recorded beside its PARITY.md row (runs
+46227901832 and 46237363530 and the 25-run history); PARITY.md's row now
+reads pinned. The `purse-txauthor` fuzz soak runs when and where the
+owner names; neither is named yet.
 
 Evidence: CI runs `cargo test --workspace --locked --no-fail-fast` with
 `PURSE_REQUIRE_ORACLE=1` on Linux x86-64 and arm64, macOS and Windows
@@ -463,7 +533,8 @@ again later the same day. The run at `4f0a392` is GitHub Actions run
 the Phase 3 exit record cites ([PHASE3-EXIT.md](PHASE3-EXIT.md),
 "Runs"); on the first of them PARITY.md's address manager and
 transaction store logic rows were pinned (decided, project owner,
-2026-11-28), while `purse-txrules`' row stays ported. PARITY.md's
+2026-11-28), while `purse-txrules`' row stays ported *(pinned since
+2026-11-29: this question's Status line)*. PARITY.md's
 status paragraph makes `purse-txauthor` (and `sntrup4591761` and
 `purse-store`) pinned only after a fuzz soak (project owner, 2026-11-19);
 `purse-txauthor`'s target, `fuzz/fuzz_targets/txauthor.rs`, exists and has
@@ -486,14 +557,23 @@ the twelve questions:
   address has none of its addresses watched on the first watch, and
   children 0 to gapLimit−2 stay unwatched afterwards. Pending owner:
   reproduce (Rule 11), or treat it as a Rule 7 case (an address not
-  watched). No recommendation was made with the triage.
+  watched). No recommendation was made with the triage. *Decided,
+  project owner, 2026-11-29: a Rule 7 case. dcr-purse watches the gap
+  range on a branch that has returned no address, fixed when
+  `watchHDAddrs` is built (slice P3), with a PARITY.md divergence row
+  then. Recorded in QK-0138, QK-0248, spec 06 §13 item 3 and spec 09 §12
+  item 16.*
 - **Rejecting `--gaplimit=0` at startup (spec 10 §12 question 6).**
   Pending owner, deferred to Phase 8 (spec 21). Phase 4 keeps the value
   representable and turns the ignore policy's division by zero into a
-  `Policy` error (QK-0270).
+  `Policy` error (QK-0270). *(2026-11-29: still deferred to Phase 8; no
+  ruling was asked for it with the others.)*
 - **ADR-0002 and OQ1.** The decision of 2026-11-28 is not yet recorded in
   ADR-0002, whose decision item 1 of 2026-11-19 reads the other way for
-  address issuance.
+  address issuance. *(2026-11-29: now recorded, with the wallet copy:
+  ADR-0002's dated note under "What remains open", item 1, the note on
+  its decision item 1 ("replaced by the wallet copy") and its addendum
+  "The wallet session runs the wallet copy".)*
 
 ## Work slices referred to above
 

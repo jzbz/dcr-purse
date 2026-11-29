@@ -1904,42 +1904,76 @@ database layer, the address manager and the tx store expose the methods listed i
 
 ## 13. Open questions
 
+*Triage for Phase 4 (2026-11-29; brief §6). The brief names this spec under Phase 5, but Phase 4 builds two of its parts: the passphrase lock state (§5.10) and signing and verification (§5.12, message signing among them); see the brief's Phase 4 note of this date. Each question below carries a dated note saying whether it is settled, answered, deferred to a named phase or pending owner; the questions put to the project owner are in [PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md).*
+
 1. **Deterministic ordering (Q1).** Should the port fix the order of tspend votes within a vote
    transaction and of policy listings (for example ascending by hash/key), accepting that it
    differs from any particular Go run? Go's order is random, so no client can depend on it, but the
    decision affects oracle tests.
+
+   *Settled (2026-11-29) by ADR-0012 Rule 3, whose Consequences list this item among the questions it closes: listings and other replies take the order of the map key, and the tspend votes inside a vote transaction keep a uniform shuffle compared as a set (Rule 3(b)). Built in Phase 5 (policy listings) and Phase 9 (vote transactions); not Phase 4.*
+
 2. **Stale timeout relock (Q5).** Reproduce (strict parity) or cancel the timer on `Lock` (the
    evident intent)? A client could in principle rely on neither; Decrediton's behaviour under the
    sequence was not examined. UNVERIFIED: whether any shipped client issues the triggering
    sequence; settling it needs a review of Decrediton's and dcrctl users' lock/unlock call
    patterns.
+
+   *Triage (2026-11-29): pending owner (ADR-0012 Rule 11), OQ10, deferred to Phase 7: `walletpassphrase` is where a client sets a timeout. Phase 4's lock state reproduces Go until the ruling (QK-0137). Proposed for the owner: `Lock` cancels the armed timer, with a PARITY.md row; no client can usefully depend on being locked 60 seconds after `walletpassphrase p 60; walletlock; walletpassphrase p 0`.*
+
 3. **`--watchlast` wraparound (Q12a).** Reproduce or fix? Fixing watches more addresses than
    dcrwallet, which is safe; reproducing preserves a case where receipts to never-returned
    branches go unnoticed until restart.
+
+   *Triage (2026-11-29): pending owner. Phase 4 reaches it: `watchHDAddrs`, where the wraparound is (QK-0138; QK-0248), is built with the address buffers in Phase 4, with `watch_last` in the wallet's configuration. Until the ruling the code reproduces Go (Rule 11), unless the owner rules it a Rule 7 case (an address not watched, on a branch that has returned no address); it is listed with the items found beyond the twelve in [PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md).*
+
 4. **Account-creation races (Q12c).** UNVERIFIED by execution; a Go test that interleaves
    `NextAccount` with `watchHDAddrs(false)` under the race detector would settle whether they are
    reachable. The port should close both windows regardless.
+
+   *Answered by the rules (2026-11-29): both outcomes depend on thread interleaving, so ADR-0012 Rule 1 does not ask for them, and one of them is a nil dereference (Rule 2). dcr-purse closes both windows: Phase 4 with the address buffers' lock order (ADR-0008) and Phase 5 with `NextAccount` and the account imports; a concurrency test checks it.*
+
 5. **Behaviour replacing Go panics** (Q3, Q4, Q11e): which error kind and message, and for
    JSON-RPC which code. UNVERIFIED: how a panic in these paths surfaces today (HTTP handler
    recovery vs. process crash for websocket and gRPC paths); settling it needs the RPC server
    specs.
+
+   *Triage (2026-11-29): ADR-0012 Rule 2, the UNVERIFIED part answered from the source (JSON-RPC websocket handlers run in a goroutine of their own, `internal/rpc/jsonrpc/server.go:444-459`, so a panic ends the process; HTTP POST runs the handler inline, `:595`, and net/http recovers it; the daemon's one `recover` re-raises, `dcrwallet.go:176-182`). Q3 is `FetchOutput`'s part of QK-0493, built with `spendoutputs` in Phase 7; Q4 (`TSpendPolicy`) and Q11e (the missing-filter loop) are Phase 5's.*
+
 6. **Op string for the cfilter fetch (Q11c).** Proposed: `wallet.FetchMissingCFilters(chain.Syncer)`
    or the bare `wallet.FetchMissingCFilters`; a decision is needed because the Go text is not
    reproducible.
+
+   *Triage (2026-11-29): not Phase 4; deferred to Phase 5 (the committed-filter fetch).*
+
 7. **Split-output fee estimate (Q9a).** Reproducing 275 bytes keeps split transactions
    amount-identical to dcrwallet for the same inputs; correcting it changes the output value by
    580 atoms at the default fee rate. Recommended: reproduce.
+
+   *Triage (2026-11-29): not Phase 4; deferred to Phase 9 (`PurchaseTickets`), whose default is the recommendation above, reproduce (ADR-0012 Rule 1).*
+
 8. **Regnet.** dcrwallet has no regnet mode; if dcr-purse adds one, the vote version (Q24) must be
    chosen deliberately rather than inherited as 1.
+
+   *Triage (2026-11-29): not Phase 4; it arises only if dcr-purse adds a regnet mode, which no phase plans.*
+
 9. **`AccountBalances` order (Q15).** Reproduce the little-endian key order (falls out naturally
    if the port iterates the same bucket) or sort numerically? JSON-RPC consumers of
    `getbalance "*"` see the order.
+
+   *Settled (2026-11-29) by ADR-0012 Rule 3: bbolt key order is reproduced exactly (QK-0175); `purse-store`'s little-endian `accounts` key keeps it (QK-0045). Built with `AccountBalances` in Phase 5.*
+
 10. **Whether `TreasuryKeyPolicy`'s missing fallback (Q21) is relied on by vspd-facing code**
     (`wallet/feepayment.go:527`, `wallet/vspticket.go:213`). UNVERIFIED here; the VSP spec should
     confirm what is sent to the VSP for a ticket without a per-ticket key policy.
+
+    *Triage (2026-11-29): not Phase 4; deferred to Phase 9 (the VSP spec, 11).*
+
 11. **Error separator.** The daemon sets `":: "`; library consumers of the Go packages see
     `":\n\t"`. dcr-purse as a daemon needs only the former; confirm no test fixture or client
     expects the multi-line form.
+
+    *Settled for dcr-purse (2026-11-29): the daemon renders with `:: `, as the oracle does today; the Go library's rendering is not a surface (ADR-0012 Rule 1: the Go library API is not one). Nothing for Phase 4.*
 
 ---
 

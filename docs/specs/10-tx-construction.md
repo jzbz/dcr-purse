@@ -2141,41 +2141,81 @@ with many behaviours (section 9) that need explicit keep-or-fix decisions and ne
 
 ## 12. Open questions
 
+*Triage for Phase 4 (2026-11-29; brief §6: a phase starts once its specs' open questions are triaged). Each question below carries a dated note saying whether it is settled, answered, deferred to a named phase or pending owner. The questions put to the project owner are laid out, with their evidence, in [PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md) (OQ1 to OQ12). Re-reading the source for this triage found six more entries for [QUIRKS.md](../QUIRKS.md), each from reading only and each to be confirmed by an oracle run (ADR-0012 Rule 12): QK-0792 (addresses issued under the ignore policy go unwatched after a restart or a reconnect), QK-0793 (a failure after the publish rolls back the change row in multisig and consolidation), QK-0794 (consolidate and sendtomultisig send no unmined-transaction notification), QK-0795 (consolidate's unchecked input count), QK-0796 (a failed send advances the in-memory change cursor) and QK-0797 (sendtomultisig releases its inputs and leaves the spend and the change unrecorded).*
+
 1. **Last-returned persistence (quirk 1).** Reproduce the pin (addresses re-issued after restart, key
    counts not advancing) or restore the `MarkReturnedChildIndex` write? Restoring it is compatible with
    the database format (the variables exist and older dcrwallet versions wrote them) but changes which
    address `getnewaddress` returns after a restart relative to dcrwallet at the pin. Needs a project
    decision and, ideally, confirmation of upstream intent.
+
+   *Triage (2026-11-29): pending owner (ADR-0012 Rule 11), OQ4. Until the ruling the code reproduces the pin. A Rule 7 part was found while re-reading: addresses issued under the ignore policy beyond the database's last-returned index plus the gap limit are not watched after a restart or a backend reconnect (`nextAddress` loads nothing when no backend is set, `wallet/addresses.go:587-590`; `watchHDAddrs` bounds the branch by the database's value, `wallet/wallet.go:931-932`; the RPC syncer removes the backend when its run ends, `chain/sync.go:610-611`): QK-0792, to be confirmed by the oracle, whose Rule 7 default is to persist the last-returned index for ignore-policy allocations. Proposed for the owner: restore the `MarkReturnedChildIndex` write in `UpdateDB`, in the same write transaction (option (b)), which covers QK-0792 too, with the differential checking dcr-purse's last-returned indexes against the larger of Go's value and the highest child Go returned on the branch (QK-0253).*
+
 2. **Lock order for address buffers vs database writes (quirk 6).** Pick one order for the port; this is
    an internal change with no compatible-behaviour cost.
+
+   *Settled (2026-11-29): decided by the project owner on 2026-11-19 (ADR-0008 Open point 2; QK-0255): the write transaction first, then the address-buffer lock, at every site. Phase 4 adds the PARITY.md row when the address buffers are built.*
+
 3. **Panics (quirk 24, 37, 39).** Decide whether the port returns errors where Go panics. For JSON-RPC
    `spendoutputs` without change, UNVERIFIED what a client observes at the pin (whether the RPC server
    recovers the panic or the process dies); settle by reading the JSON-RPC dispatch code or running the
    Go daemon.
+
+   *Settled (2026-11-29) by ADR-0012 Rule 2, the UNVERIFIED part answered from the source: JSON-RPC websocket handlers run in a goroutine of their own (`internal/rpc/jsonrpc/server.go:444-459`), so a panic there ends the process, HTTP POST runs the handler inline (`:595`), where net/http recovers the panic and drops the connection, and the daemon's one `recover` re-raises (`dcrwallet.go:176-182`). Quirk 24: `purse-txauthor` returns an `Invalid` error (QK-0263); how `spendoutputs` reports it is Phase 7's (QK-0492). A nil change source or secrets source cannot be written in Rust (Rule 4; `crates/purse-txauthor`). Quirk 37: an assertion on the wallet's own state, kept as a stop under Rule 2 (QK-0263, disposition of this date). Quirk 39: see question 6.*
+
 4. **Fee over-estimates caused by misused size constants (quirk 23).** These produce observable fees.
    Reproduce exactly (recommended for parity) or correct?
+
+   *Triage (2026-11-29): deferred to Phase 9 (`PurchaseTickets`, `wallet/wallet.go:1665`) and Phase 7 (`spendoutputs`, `internal/rpc/jsonrpc/methods.go:4270`, `:4316`); Phase 4 has no call site. The default there is ADR-0012 Rule 1, reproduce: the fee follows from the requested rate by a fixed formula and shows in the transaction.*
+
 5. **Multisig and consolidation legacy paths (quirks 26–30).** Reproduce bug for bug, including not
    recording the multisig funding transaction and publishing inside the write transaction, or tidy up
    while keeping the transaction bytes identical?
+
+   *Triage (2026-11-29): answered, apart from two cases pending owner. Reproduced under ADR-0012 Rule 1, where they reach the transaction's bytes: the multisig fee allowance chosen by network magic (`wallet/createtx.go:584-594`), the 110-byte signature-script estimate (`:625-631`), change added with no dust test (also when the input total equals the allowance), no script self-verification in multisig, and consolidation's lowest-key order, minimum confirmations of 1, the mainnet 100,000-byte cap and its dust-to-`InsufficientBalance` check (QK-0264, QK-0265). Not observable (Rule 5): `CreatedTx.ChangeAddr`, `ChangeIndex` and `Fee`, whose one caller, `sendtomultisig` (`internal/rpc/jsonrpc/methods.go:4654-4669`), reads `MsgTx` alone (QK-0264). Rule 2(a) for consolidate's input count: a negative count returns `InsufficientBalance`, Go's result for 0, and a large one bounds only the preallocation (QK-0795). Publishing inside the write transaction: timing is not a surface, so the code may be arranged differently as long as the order a failure shows is kept. Neither path sends an unmined-transaction notification (QK-0794, reproduced). Pending owner: quirk 28, the unrecorded funding transaction, with its inputs unlocked when the call returns (`:609-618`) and its change uncredited (QK-0797, OQ5; a case under Rule 7's first half, visible in `listunspent` and the balances, so the fix applies while the ruling is pending: until a ruling ADR-0012 Rule 11 reproduces Go "unless Rule 6 or 7 applies"); and a failure after the publish rolling back the change address's row in both paths, where the rolled-back transaction created that row (QK-0793, OQ7, a Rule 7 candidate to be confirmed by the oracle). That precondition narrows it. Marking an address used (`wallet/addresses.go:738-740`), address discovery (`wallet/discovery.go:874-884`, children 0 to gap limit − 1 on an unused branch) and `NextAccount` (`wallet/wallet.go:2191-2197`) commit rows up to the internal branch's last used index plus the gap limit, and a committed allocation leaves rows for every child up to its own (`wallet/udb/addressmanager.go:2028-2053`). In both paths the row is new when the change child lies on an internal branch with no used address that has never been through discovery, in an account `NextAccount` did not create, and no earlier committed allocation on the branch reached it: for sendtomultisig, whose change source runs under the `error` gap policy (`wallet/createtx.go:671-676` with `wallet/addresses.go:394-398`, `:572-576`) and so never takes a child past that bound, this is the only case; consolidate's change runs under the `ignore` policy (`wallet/createtx.go:821-822`), which takes the same children inside the bound, since the policy is consulted only once the cursor reaches the gap limit (`wallet/addresses.go:572`). For consolidate alone, the row is also new for a child past that bound that no earlier committed allocation reached. In every other case the rollback leaves the row and the change is credited when the transaction comes back. The advanced in-memory cursor remains in every case; the rollback removes sendtomultisig's multisig script only when this call imported it, since a script already recorded (by `importscript` or an earlier committed sendtomultisig) makes `ImportScript` return `Exist` before writing (`wallet/udb/addressmanager.go:1359-1363`, ignored at `wallet/createtx.go:641-646`).*
+
 6. **Gap limit 0 (quirk 39).** Nothing at the pin rejects `--gaplimit=0` (see quirk 39). Decide whether
    the port reproduces the resulting failures and divide-by-zero panic or rejects the value at startup.
+
+   *Triage (2026-11-29): answered for Phase 4 under ADR-0012 Rule 2 (QK-0270, disposition of this date): the error and wrap policies' results are reproduced, and the ignore policy's division by zero (`wallet/addresses.go:584`) returns a `Policy` error; discovery's division (`wallet/discovery.go:123`) is Phase 5's (spec 09). Rejecting `--gaplimit=0` at startup: pending owner, deferred to Phase 8 (spec 21); until then Rule 4 keeps the value representable.*
+
 7. **P2SH stake scripts.** The P2SH variants of `VotingRightsScript`, `RewardCommitmentScript` and
    `PayVoteCommitmentScript` were not re-read for this spec; the ticket/voting specs or the dcroxide
    `stdaddr` port are the reference.
+
+   *Answered (2026-11-29): dcrd `txscript/v4` v4.1.2, `stdaddr/addressv0.go:994-1097`, gives the P2SH variants, and `RewardCommitmentScript` marks a P2SH commitment with flag bit 63 (`:40`, `:1017-1034`); dcroxide's `stdaddr` (`stake_tagged_script`, `reward_commitment_script`) mirrors them. Byte vectors with P2SH voting addresses belong to Phase 9.*
+
 8. **Subsidy function.** `CalcStakeVoteSubsidyV3` was taken as given from dcroxide's port; the VSP-fee
    vectors in section 10 exercise it end to end.
+
+   *Settled (2026-11-29): `TestStakePoolTicketFee` is ported and passes, and `purse-txrules`' oracle differential and frozen vectors compare the fee, subsidy included, with Go's (PARITY.md, `wallet/txsizes`, `wallet/txrules` row; QK-0269): the proof ADR-0012 Rule 10 asks of a reproduction, so the subsidy is no longer taken as given.*
+
 9. **Concurrent double selection (quirk 11).** Keep the window between authoring and recording, or hold
    the inputs locked across it? Holding them changes only failure timing for racing sends.
+
+   *Answered (2026-11-29) under ADR-0012 Rule 1 (QK-0259, disposition of this date): the outcome depends on thread interleaving and does not repeat for the same input, so dcr-purse holds the inputs locked from authoring through recording and releases them on a recording failure or an abandon; a PARITY.md design row, outside the deterministic differential.*
+
 10. **Random selection distribution.** `randomUTXO` is not uniform over outputs (it is weighted by gaps in
     transaction-hash space). Is statistical equivalence required, or is any privacy-preserving random
     order acceptable? Nothing external can depend on the exact distribution.
+
+    *Answered (2026-11-29) by Phase 4's exit criterion ("with randomness injected identically", brief §6): the draws must be exact, not statistically equivalent. The store's part already is (`RandomUTXO`, `MakeInputSource`; ADR-0002, addendum of 2026-11-24); Phase 4 reproduces `findEligibleOutputsAmount`'s tries and shuffle (`wallet/createtx.go:1908-1957`) and the change-position draw (`:444-446`) from the same stream.*
+
 11. **`SyncLastReturnedAddress` rewind (quirk 48).** Reproduce the unconditional cursor assignment and
     the non-atomic memory/database update, or only ever advance? `accountsyncaddressindex` clients observe
     the difference only when they pass an index below the current next index.
+
+    *Triage (2026-11-29): pending owner (ADR-0012 Rule 11), OQ6. Until the ruling the code reproduces Go. Corrected from the source: the cursor assignment is not unconditional; it runs only when the branch has a used address and `child` is past it (`wallet/addresses.go:872-874`). Memory can move backward while the database cannot (`MarkReturnedChildIndex` only raises the index); a child above `MaxAddressesPerAccount` on a branch with a used address moves the cursor and then fails the database's check (`wallet/udb/addressmanager.go:2015-2019`), leaving the huge cursor, a case reachable only through the exported Go API: the one caller, `accountsyncaddressindex`, rejects an index of 2^31 or more before the call (`internal/rpc/jsonrpc/methods.go:380-383`, `:388`), and every index that passes is at most `MaxAddressesPerAccount` (`wallet/udb/addressmanager.go:41`), so through the RPC the database's check never fires. What an RPC client can reach is the rewind: an index above the branch's last used child and below the last child the branch issued moves the in-memory cursor back, so the wallet issues addresses again, while the database's last-returned index only rises (`wallet/udb/addressmanager.go:1963`), and a restart rebuilds the cursor from it (`wallet/wallet.go:5471-5480`); a branch with no used address gets no in-memory change at all (quirk 3). Proposed for the owner: keep the rewind, but validate first and change memory only after the commit (option (b)).*
+
 12. **Fee-rate validation (quirks 52–53).** Keep accepting zero and negative rates from `--txfee`,
     `fundrawtransaction` and gRPC `ConstructTransaction`, and keep `ConstructTransaction`'s independence
     from `settxfee`, or validate and unify? Any change alters fees clients can observe.
+
+    *Triage (2026-11-29): deferred: `fundrawtransaction` to Phase 7 (`internal/rpc/jsonrpc/methods.go:898-903`), gRPC `ConstructTransaction` to Phase 12 (`internal/rpc/rpcserver/server.go:1226-1229`), `--txfee` to Phase 8; the default there is ADR-0012 Rule 1, reproduce. Phase 4's part: accept any `i64` rate, which `purse-txrules` already does (`FeeForSerializeSize` maps a negative fee to `MaxAmount`, `wallet/txrules/rules.go:94-106`).*
+
 13. **`StakePoolTicketFee` on invalid inputs (quirk 57).** Settled (2026-11-19): the oracle
     `tools/oracle/cmd/txrules` gives Go's results for NaN, infinite and negative percentages and
     negative amounts, and `purse-txrules` matches them (QK-0743); a zero denominator panics in Go and
     is an error in the port (QK-0742).
+
+    *Settled (re-checked 2026-11-29): ADR-0012 Rule 1 for the big-integer results, negative in-range percentages and negative amounts included (QK-0743); Rule 9(a) for the conversion of a NaN or infinite percentage, or one whose value times 100 falls outside [-2^63, 2^63), which gives amd64's answer on every target (QK-0743; an arm64 oracle's differential excludes those percentages); and Rule 2(c) for the zero denominator (QK-0742).*

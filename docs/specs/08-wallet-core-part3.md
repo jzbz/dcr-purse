@@ -2111,41 +2111,78 @@ backend traits exist.
 
 ## 13. Open questions
 
+*Triage for Phase 4 (2026-11-29; brief §6). Phase 4 implements this spec's `SignTransaction` and `CreateSignature` (and, from spec 06 §5.12, message signing); each question below carries a dated note saying whether it is settled, answered, or deferred to a named phase. Spec 08's quirk Q7 (`SignTransaction`'s validation asymmetries, QK-0202) is a quirk, not an open question: Phase 4 reproduces it (ADR-0012 Rule 1: it shows in the reply). The questions put to the project owner for Phase 4 are in [PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md); none comes from this section.*
+
 1. **Notification delivery model.** Keep rendezvous-under-mutex semantics
    (wallet stalls on a slow gRPC client, as upstream) or buffer per client?
    Needs a project-level decision; affects hazards 1 and 2 above.
+
+   *Triage (2026-11-29): not Phase 4. Decided as D11 (ADR-0015, project owner, 2026-11-19); built in Phase 5 with the notification server.*
+
 2. **`NewBalances`.** Compute it (cost: full unspent scan per notification,
    and its failure suppresses the notification) or drop it since no consumer
    transmits it (Q13)?
+
+   *Triage (2026-11-29): not Phase 4; deferred to Phase 5 (notifications and chain processing).*
+
 3. **`RemovedTransactionNotifications`.** Keep the subscriber API for parity
    although nothing consumes it (Q17)?
+
+   *Triage (2026-11-29): not Phase 4; deferred to Phase 5 (notifications and chain processing).*
+
 4. **Q6 (WIF keys in error text).** Reproduce byte-for-byte or redact?
    Reproducing leaks caller-supplied keys back to the same caller; redacting
    changes one JSON-RPC error string.
+
+   *Settled (2026-11-29): decided by the project owner on 2026-11-18 (ADR-0012 Open point 1, Rule 6; QK-0201): the key values are redacted and the text's shape is kept. Implemented in `SignTransaction` in Phase 4, with a PARITY.md row.*
+
 5. **Q5 (nil dereference) and the other panics in §8.** Convert to errors or
    keep process-fatal behaviour?
+
+   *Triage (2026-11-29): ADR-0012 Rule 2. Phase 4's part: `SignTransaction`'s unchecked `TxOut[prevIndex]` (`wallet/wallet.go:4809`) returns an error with the kind and code of Go's nearest comparable failure (QK-0493, disposition of this date). The other panics of §8 are on chain paths: Phase 5.*
+
 6. **Q3 (short-chain ticket window) and Q2 (account row order versus
    `getreceivedbyaccount` indexing).** Both look like upstream bugs with
    externally visible results. Reproduce, or fix and record the divergence?
+
+   *Triage (2026-11-29): not Phase 4; deferred to Phase 5 (notifications and chain processing).*
+
 7. **Q4 (stale accumulation after a failed chain switch).** Reproduce or clear
    on failure?
+
+   *Triage (2026-11-29): not Phase 4; deferred to Phase 5 (notifications and chain processing).*
+
 8. UNVERIFIED: whether the syncers can call `ChainSwitch` with a chain whose
    last block is already the wallet tip (the way to reach Q5): either two
    concurrent calls for the same best chain, or an SPV initial-sync batch
    (`spv/sync.go:1796-1811`) that ends at the current tip. Settled by the sync
    specs (`chain/sync.go`, `spv/sync.go` locking around `EvaluateBestChain` +
    `ChainSwitch`, and the header-batch pipeline).
+
+   *Triage (2026-11-29): deferred to Phase 5 and the sync specs (Phases 6 and 10), as the question says.*
+
 9. UNVERIFIED: that the block-record bucket is always contiguous from the
    seek height in `ImportCFiltersV2` (Q22). Settled by the `wallet/udb`
    block-record spec.
+
+   *Triage (2026-11-29): deferred to Phase 5.*
+
 10. UNVERIFIED by execution: every byte-exact string in §5 and §8 was derived
     by reading format strings and the `errors` package, not by running the
     Go code (running was out of bounds for this study). The oracle vectors in
     §11 settle them.
+
+    *Triage (2026-11-29): Phase 4 settles the strings of `SignTransaction` and `CreateSignature` (and of message signing) by oracle vectors; the rest is Phase 5's.*
+
 11. UNVERIFIED: the result of `CreateSignature` with `idx >= len(tx.TxIn)` and
     no `SigHashAnyOneCanPay` (§8). Settled by a Go oracle vector; the callers'
     own index validation (JSON-RPC and gRPC specs) decides whether it is
     reachable.
+
+    *Answered from the source (2026-11-29): dcrd `txscript/v4` v4.1.2's `calcSignatureHash` slices `tx.TxIn[idx:idx+1]` only under `SigHashAnyOneCanPay` (`sighash.go:248-253`), which panics for an index past the inputs. Otherwise nothing bounds the index by the inputs (`SigHashSingle` checks it against the outputs only, `:236-240`): the loops compare each input's index with it (`:340-353`, `:415-420`), so the signed script is committed nowhere and a signature is returned with no error. dcroxide documents the same (`dcroxide-txscript`, `calc_signature_hash_checked`). Phase 4: without `SigHashAnyOneCanPay` the signature is reproduced (ADR-0012 Rule 1); with it, an `Invalid` error (Rule 2(a)); one oracle vector each confirms the two. The JSON-RPC and gRPC callers' own index checks are Phases 7 and 12's.*
+
 12. Whether `Wallet.Run` should, like upstream, create a new mix client on
     every syncer run, or own a single client for the wallet's lifetime; the
     mixing spec should decide.
+
+    *Triage (2026-11-29): not Phase 4; deferred to Phase 11 (mixing, spec 13).*

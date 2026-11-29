@@ -473,7 +473,21 @@ record, and item 6 is placed before Phase 4 starts:
 6. Phase 4's: spec 10's open questions 1 and 3 to 12, which Phase 4
    triages before it starts (brief, section 6). Its question 2 is
    decided (ADR-0008 Open point 2, 2026-11-19; QUIRKS.md, QK-0255) and
-   its question 13 is settled (spec 10, section 12).
+   its question 13 is settled (spec 10, section 12). *(2026-11-29: the
+   triage is recorded, as dated notes of that date in spec 10 section
+   12, and in spec 08 section 13 and spec 06 section 13 for Phase 4's
+   other parts; the questions it puts to the project owner are laid out
+   in [PHASE4-QUESTIONS.md](PHASE4-QUESTIONS.md). Of spec 10's
+   questions, 2, 3, 8 and 13 read as settled; 5, 6, 7, 9 and 10 as
+   answered, except two cases of question 5 (QK-0797, OQ5; QK-0793, OQ7)
+   and, in question 6, rejecting `--gaplimit=0` at startup (deferred to
+   Phase 8), which are pending owner; 4 and 12 as deferred to named
+   phases; and 1 and 11 as pending owner (OQ4, OQ6). No ruling on any of
+   the pending ones is recorded. PHASE4-QUESTIONS.md also records two
+   decisions of 2026-11-28 that the table of decisions above does not
+   list: OQ1 (the Go oracle's wallet session gets seeded randomness and
+   a fixed clock by copying the wallet package) and OQ11 (Phase 4 may
+   start while Phase 3 is open).)*
 
 Placed in later phases by the records cited: the `wallet`-level sweep
 and the wallet-level ticket statuses (Phase 5's exit, thin wrappers

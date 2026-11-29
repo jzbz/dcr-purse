@@ -459,7 +459,15 @@ words). Open point 6 changes as follows:
    security-relevant candidate (ADR-0017's S-list), an oracle differential
    included, is kept outside the repository and enters it, if at all, only
    after the fix is released. Other entries are confirmed by oracle runs
-   as Rule 12 says.
+   as Rule 12 says. *One exception since 2026-11-28:
+   `lock_drops_account_keys_on_a_locked_wallet` in
+   `crates/purse-udb/tests/oracle.rs`, the pinning test of S13 (QK-0160),
+   runs Go's `Lock` at the pin through the oracle and is held in the
+   repository before upstream has released a fix. The exception was
+   decided explicitly (project owner, 2026-11-28): the test stays in the
+   public repository, since QK-0160 and ADR-0017's S13 row already
+   describe its sequence (ADR-0017, Open point 6). No other reproducer of
+   an S-list candidate is known to be in the repository.*
 3. **Unchanged:** "Relation to D13" (which entries are candidates), and
    whether a defect is reproduced or diverged from in dcr-purse, which
    this policy's rules and ADR-0017 Decision item 6 decide independently

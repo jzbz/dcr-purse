@@ -157,7 +157,7 @@ disposition proposed for dcr-purse's own code (Decision item 6).
 | S10 | QK-0314 | dcrd (`mixing`) | medium | read | after a re-formation a peer's second encapsulation is blamed, so a participant who forces a re-formation can get honest peers excluded | reproduce (W3) or Rule 11 |
 | S11 | QK-0317 | dcrd (`mixing`) | medium | read | a request whose secrets were revealed can return to the next epoch with the same revealed data | Rule 11: diverge (spec 12) |
 | S12 | QK-0319 | dcrd (`wire`, `mixing`) | low to medium | read | sessions over 512 messages pass size limits but cannot encode their slot reservations, and every peer is blamed | reproduce (W3) |
-| S13 | QK-0160 | dcrwallet | low | run | `walletlock` leaves an account unlocked by `unlockaccount` while the wallet was locked | Rule 11: lock all |
+| S13 | QK-0160 | dcrwallet | low | run | `walletlock` leaves an account unlocked by `unlockaccount` while the wallet was locked | Rule 11: lock all (decided, project owner, 2026-11-28; Open point 6) |
 | S14 | QK-0565 | dcrwallet | low | read | gRPC sync with `discover_accounts` keeps the wallet unlocked for the whole stream when no rescan runs | Rule 11: lock |
 | S15 | QK-0381 | dcrwallet | low | read | `--spvconnect` host names are resolved by the system resolver even with `--proxy` | resolve through the proxy |
 | S16 | QK-0409 | dcrwallet | low | read | an unreadable dcrd CA file falls back to the system trust store and still sends credentials | refuse to connect |
@@ -619,7 +619,8 @@ fixed behaviour before the pin carries it.
   the owner made the repository public (addendum of that date, item 1).*
 - **Divergences to decide** for S2 to S5, S8, S9, S11, S13 to S16 under
   Rule 11, each a PARITY.md line when built (Phases 3, 5, 7, 8, 10, 11,
-  12).
+  12). *S13 decided on 2026-11-28 (Open point 6), its
+  PARITY.md line written with `Manager::lock`.*
 - **Specs and QUIRKS gain** the confirmations of this record (QK-0227,
   QK-0201, QK-0558, QK-0160, QK-0033) and the answer to spec 09 Q-7 from
   reading: an SPV peer can deliver such a header in reply to `getheaders`
@@ -701,6 +702,28 @@ them.
    S11 in Phase 11; S3, S4, S14 in Phase 12). S5 changes a reply (dcrwallet
    accepts the key, dcr-purse would refuse it), so it is a W5 and W6
    divergence.
+   *S13 decided, project owner, 2026-11-28 (Phase 3), as the column
+   says: "lock all". `purse-udb`'s `Manager::lock` drops every account's
+   private key on every call, a locked or watching-only wallet's included,
+   and returns Go's error (`wallet locked`, `watching only wallet`) after
+   it, so every result of `Lock` is Go's and only the accounts' lock state
+   afterwards differs (QK-0160; PARITY.md, `purse-udb`). Go's side and
+   dcr-purse's are pinned by `lock_drops_account_keys_on_a_locked_wallet`
+   in `crates/purse-udb/tests/oracle.rs`, which runs Go's `Lock` at the pin
+   through the oracle; the repository therefore holds a reproducer of S13
+   before upstream has released a fix, which the rule on reproducers
+   (Decision by the project owner, 2026-11-19; addendum of 2026-11-20,
+   item 1) otherwise keeps out. The exception is decided explicitly
+   (project owner, 2026-11-28): the decision on S13 (Phase 3 audit,
+   question Q7) calls for a pinning test of S13 in `oracle.rs`, a pinning
+   test there runs Go's side, and the test stays in the public repository
+   because QK-0160 and S13 above already describe its sequence. No other
+   reproducer of an S-list candidate is known to be in the repository
+   (no other test names one of the eighteen QUIRKS entries); ADR-0012's
+   addendum of 2026-11-19 on the route of upstream reports (item 2) and
+   the owner's decision below carry dated pointers to it. `Wallet.Lock`
+   (Phase 5) and `walletlock`'s reply (Phase 7) follow from it and are
+   checked when built.*
 7. *S10 and S12 (mixing).* **Decided as recommended (project owner,
    2026-11-19)**, "report" meaning passed on by the owner. Recommended: report both, and reproduce Go in
    dcr-purse until upstream changes, since peers that disagree blame each
@@ -752,7 +775,12 @@ In their place:
   fix (Decision item 2 and Open point 3, as recommended; afterwards one
   may become an oracle test). *Since 2026-11-20 the repository, which
   holds this record and the QUIRKS entries it cites, is public; the rule
-  on reproducers stands (addendum of that date, item 1).*
+  on reproducers stands (addendum of that date, item 1).* *One exception
+  since 2026-11-28: `lock_drops_account_keys_on_a_locked_wallet` in
+  `crates/purse-udb/tests/oracle.rs`, the pinning test of S13 (QK-0160),
+  runs Go's `Lock` at the pin through the oracle before upstream has
+  released a fix. The exception is decided explicitly (project owner,
+  2026-11-28; Phase 3 audit, question Q7, and Open point 6).*
 - Not settled by the owner's words, and the owner's to decide: whether a
   write-up must first be reproduced on dcrwallet's current master and
   latest release (Decision item 2's precondition, which followed the
@@ -844,6 +872,7 @@ added to it.
    bug bounty; and the reproducers of security-relevant candidates stay
    out of this repository until upstream has released a fix (ADR-0012,
    addendum of 2026-11-19 on the route of upstream reports, item 2).
+   *One exception since 2026-11-28: S13's pinning test (Open point 6).*
    Decision items 1, 5, 6 and 7 stand as the owner's items above state
    them.
 

@@ -711,6 +711,80 @@ pub fn generate_watching_as(
     })
 }
 
+/// What a generated passphrase or passphrase-change script may have done
+/// to the wallet's lock and to its accounts' keys, followed so that no
+/// `mgr.lock` meets QK-0160's divergence: Go's `Lock` of a locked or
+/// watching-only wallet refuses before it clears anything, so a key an
+/// account's own passphrase opened survives it, where dcr-purse's drops
+/// every account key on every lock (ADR-0012 Rule 11, "lock all";
+/// PARITY.md, `purse-udb`; pinned on both sides by
+/// `lock_drops_account_keys_on_a_locked_wallet` in `tests/oracle.rs`).
+///
+/// A `mgr.lock` drawn while the wallet may be locked (always, on a
+/// watching-only one) and an account may hold such a key becomes
+/// `mgr.is_locked`, which draws the same arguments (none), so the rest of
+/// the script is drawn as before. The model is conservative: any
+/// `SetAccountPassphrase`, `UnlockAccount` or `ImportVotingAccount` may
+/// have opened a key, kept until a lock of a wallet that is surely
+/// unlocked, an unlock with another passphrase (Go's `Unlock` then locks
+/// every account, whatever the wallet's state) or a reopen; the wallet is
+/// surely unlocked only after an unlock with the current private
+/// passphrase, until a lock, an unlock with another passphrase, a reopen
+/// or a conversion. No other operation of these scripts locks the wallet
+/// or an account in Go (Go's internal `lock` is called only by `Lock`,
+/// `Unlock`, `ConvertToWatchingOnly` and `Close`).
+#[derive(Clone, Copy, Debug)]
+struct LockModel {
+    /// The wallet may be locked.
+    maybe_locked: bool,
+    /// An account may hold a private key its own passphrase opened.
+    account_open: bool,
+}
+
+impl LockModel {
+    /// A wallet just opened: locked, no account key open.
+    fn new() -> Self {
+        LockModel {
+            maybe_locked: true,
+            account_open: false,
+        }
+    }
+
+    /// `op`, or `mgr.is_locked` in place of a `mgr.lock` that may meet
+    /// QK-0160's divergence.
+    fn filter<'a>(&self, op: &'a str, watching: bool) -> &'a str {
+        if op == "mgr.lock" && (watching || self.maybe_locked) && self.account_open {
+            "mgr.is_locked"
+        } else {
+            op
+        }
+    }
+
+    /// Follows the operation `v` on a wallet that is watching-only (or
+    /// not) and whose private passphrase is `privpass`.
+    fn follow(&mut self, v: &Value, watching: bool, privpass: &str) {
+        match v["op"].as_str().unwrap_or("") {
+            "mgr.unlock" if !watching => {
+                if v["pass"] == privpass {
+                    self.maybe_locked = false;
+                } else {
+                    self.maybe_locked = true;
+                    self.account_open = false;
+                }
+            }
+            "mgr.lock" | "rt.reopen" => {
+                self.maybe_locked = true;
+                self.account_open = false;
+            }
+            "mgr.convert_to_watching_only" => self.maybe_locked = true,
+            "mgr.set_account_passphrase" | "mgr.unlock_account" | "mgr.import_voting_account" => {
+                self.account_open = true;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// A random script of per-account passphrases and imported voting
 /// accounts: a wallet created from a seed (three scripts in four; half of
 /// them upgrade to the SLIP0044 coin type first) or from an account
@@ -725,7 +799,9 @@ pub fn generate_watching_as(
 /// `tests/oracle.rs`). No script converts a wallet: the conversions of
 /// accounts with their own passphrase that diverge (QK-0765, QK-0766) are
 /// pinned by `account_keys_after_a_conversion_answer_from_the_store`, and
-/// corpus script `23-voting-convert` covers the rest.
+/// corpus script `23-voting-convert` covers the rest. No `mgr.lock` is
+/// drawn where it may meet QK-0160's divergence ([`LockModel`]; it becomes
+/// `mgr.is_locked`).
 pub fn generate_passphrase(rng: &mut SplitMix64, id: usize, shape: Shape) -> Value {
     let network = shape.network.unwrap_or_else(|| network(rng));
     let watching = rng.below(4) == 0;
@@ -765,10 +841,13 @@ pub fn generate_passphrase_as(
         None
     };
     let mut scrypt_ops = 0;
+    let mut lock = LockModel::new();
     // Most seed wallets start unlocked, as a passphrase can be set only on
     // an unlocked account.
     if !watching && rng.below(3) != 0 {
-        ops.push(json!({"op": "mgr.unlock", "pass": privpass}));
+        let v = json!({"op": "mgr.unlock", "pass": privpass});
+        lock.follow(&v, watching, &privpass);
+        ops.push(v);
         if costly {
             scrypt_ops += 1;
         }
@@ -808,6 +887,7 @@ pub fn generate_passphrase_as(
         if (account0_recorded || account0_passphrase) && op == "mgr.upgrade_to_slip0044_coin_type" {
             op = "mgr.coin_type";
         }
+        op = lock.filter(op, watching);
         let mut v = operation(rng, op, &chain, &privpass);
         match op {
             "mgr.set_account_passphrase" => {
@@ -835,6 +915,7 @@ pub fn generate_passphrase_as(
         if op == "mgr.set_account_passphrase" && v["account"] == 0 {
             account0_passphrase = true;
         }
+        lock.follow(&v, watching, &privpass);
         ops.push(v);
     }
     let mut setup = json!({
@@ -918,7 +999,9 @@ fn change_budget(shape: Shape) -> usize {
 /// it (QK-0768; `an_empty_new_private_passphrase_is_refused` in
 /// `tests/oracle.rs`), so such a draw becomes the old passphrase again.
 /// Empty new private passphrases Go refuses (a wrong old one, a
-/// watching-only wallet) are still drawn.
+/// watching-only wallet) are still drawn. No `mgr.lock` is drawn where it
+/// may meet QK-0160's divergence ([`LockModel`]; it becomes
+/// `mgr.is_locked`).
 pub fn generate_change(rng: &mut SplitMix64, id: usize, shape: Shape) -> Value {
     let network = shape.network.unwrap_or_else(|| network(rng));
     let kind = match rng.below(4) {
@@ -971,8 +1054,11 @@ pub fn generate_change_as(
     };
     let mut watching = xpub.is_some();
     let mut scrypt_cost = 0;
+    let mut lock = LockModel::new();
     if !watching && rng.below(3) != 0 {
-        ops.push(json!({"op": "mgr.unlock", "pass": privpass}));
+        let v = json!({"op": "mgr.unlock", "pass": privpass});
+        lock.follow(&v, watching, &privpass);
+        ops.push(v);
         if costly {
             scrypt_cost += 1;
         }
@@ -991,7 +1077,9 @@ pub fn generate_change_as(
     let n = 8 + rng.below(24);
     for step in 0..n {
         if !watching && convert_at.is_some_and(|c| step >= c) {
-            ops.push(json!({"op": "mgr.convert_to_watching_only"}));
+            let v = json!({"op": "mgr.convert_to_watching_only"});
+            lock.follow(&v, watching, &privpass);
+            ops.push(v);
             watching = true;
             converted_live = true;
             continue;
@@ -1057,6 +1145,7 @@ pub fn generate_change_as(
         if op == "mgr.private_key" && converted_live {
             op = "mgr.have_private_key";
         }
+        op = lock.filter(op, watching);
         let mut v = match (op, change) {
             ("mgr.change_passphrase", Some((private, old, new))) => {
                 let current = if private { &mut privpass } else { &mut pubpass };
@@ -1090,6 +1179,7 @@ pub fn generate_change_as(
         if op == "mgr.set_account_passphrase" && v["account"] == 0 {
             account0_passphrase = true;
         }
+        lock.follow(&v, watching, &privpass);
         ops.push(v);
     }
     if !watching && kind == ChangeKind::Converted {

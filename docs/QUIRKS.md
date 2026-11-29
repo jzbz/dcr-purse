@@ -1076,6 +1076,10 @@ manager.Lock returns kind Locked before clearing keys when already locked and Wa
 
 Confirmation (2026-11-19, ADR-0017): run on a test wallet in a scratch copy of dcrwallet at the pin, not kept in the repository: an account with its own passphrase, unlocked with `UnlockAccount` while the wallet is locked, is still unlocked after `Lock`. An upstream-report candidate (ADR-0017, S13).
 
+Confirmed by the oracle (2026-11-28) through `oprunner`'s `Manager.Lock`: `lock_drops_account_keys_on_a_locked_wallet` (`crates/purse-udb/tests/oracle.rs`) unlocks a BIP0044 account with its own passphrase and an imported voting account while the wallet is locked, and Go's `Lock` returns `wallet locked` and leaves both unlocked; on a watching-only wallet, whose `Lock` returns `watching only wallet` before it clears anything, an unlocked imported voting account stays unlocked in the same way.
+
+Disposition: not reproduced (ADR-0012 Rule 11, "lock all"; ADR-0017, S13 and Open point 6; decided, project owner, 2026-11-28). `purse-udb`'s `Manager::lock` drops every account's private key on every call, a locked or watching-only wallet's included, and returns Go's error after it, so every result of `Lock` is Go's and only the accounts' lock state afterwards differs (PARITY.md, `purse-udb`; pinned on both sides by the test above). The generated passphrase and passphrase-change scripts draw no lock that may meet it, and corpus script `22-voting-watching-only` was reordered so that it does not. `Wallet.Lock` (Phase 5) and `walletlock`'s reply (Phase 7) are not built yet.
+
 ## QK-0161 — Unlock acts on a stale wasLocked flag
 
 Spec: [06](specs/06-wallet-core-part1.md). Source: wallet/wallet.go:1715-1718, :1740-1743

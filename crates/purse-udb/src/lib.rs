@@ -53,7 +53,7 @@
 //! | `HDKeysFromSeed`, `CoinTypes` | [`addrmgr::hd_keys_from_seed`], [`addrmgr::coin_types`] | ported |
 //! | `ValidateAccountName`, `IsImportedVoting` | [`addrmgr::validate_account_name`], [`addrmgr::is_imported_voting`] | ported |
 //! | `Manager.WatchingOnly`, `ChainParams`, `IsLocked` | [`Manager::watching_only`], [`Manager::chain_params`], [`Manager::is_locked`] | ported |
-//! | `Manager.Lock`, `Unlock`, `UnlockedWithPassphrase` | [`Manager::lock`], [`Manager::unlock`], [`Manager::unlocked_with_passphrase`] | ported |
+//! | `Manager.Lock`, `Unlock`, `UnlockedWithPassphrase` | [`Manager::lock`], [`Manager::unlock`], [`Manager::unlocked_with_passphrase`] | ported (`Lock` drops every account key on every call, a locked or watching-only wallet's included, and returns Go's error after it, where Go's keeps the keys `UnlockAccount` opened: QK-0160, ADR-0012 Rule 11, decided by the project owner on 2026-11-28) |
 //! | `Manager.CoinType` | [`Manager::coin_type`] | ported |
 //! | `Manager.LastAccount`, `LastImportedAccount`, `AccountName`, `ForEachAccount` | [`Manager::last_account`], [`Manager::last_imported_account`], [`Manager::account_name`], [`Manager::for_each_account`] | ported |
 //! | `Manager.AccountProperties`, `AccountHasPassphrase` | [`Manager::account_properties`], [`Manager::account_has_passphrase`] | ported |
@@ -224,7 +224,7 @@
 //! | the key derived from the old passphrase during [`Manager::change_passphrase`] (Go's temporary `secretKey`), the opened private crypto key it re-seals, and a new master key's derived key on a locked wallet | for the call only | on return, success or error |
 //! | private crypto key | while unlocked | dropped (wiped) by lock |
 //! | account extended private keys | in the cache while unlocked | dropped (wiped) by lock, every account included |
-//! | the extended private key of an account with its own passphrase | from [`Manager::unlock_account`] (or a [`Manager::set_account_passphrase`] that leaves it unlocked) until [`Manager::lock_account`], any wallet lock or a failed [`Manager::unlock`], tied to the sealed value it belongs to (never in the cache) | dropped (wiped) then, by a conversion, and on drop |
+//! | the extended private key of an account with its own passphrase | from [`Manager::unlock_account`] (or a [`Manager::set_account_passphrase`] that leaves it unlocked) until [`Manager::lock_account`], any wallet lock (a [`Manager::lock`] of a wallet already locked or watching-only included, QK-0160) or a failed [`Manager::unlock`], tied to the sealed value it belongs to (never in the cache) | dropped (wiped) then, by a conversion, and on drop |
 //! | the Argon2id-derived key of an account passphrase, and the opened key string | for the call only ([`Manager::unlock_account`], [`Manager::set_account_passphrase`], [`Manager::import_voting_account`]) | on return (`purse_snacl::AccountKey`, `SecretBytes` and the key strings wipe themselves) |
 //! | the account passphrase's keyed hash | with the unlocked account's key | with it |
 //! | passphrase hash and hasher key | hash while unlocked, key from open (a private passphrase change replaces both, as Go replaces its hasher; the account passphrases' hasher key, a copy of the key drawn at open, is kept until drop) | hash dropped by lock; both wiped on drop and when replaced |
@@ -404,9 +404,11 @@
 //!   are compared unmasked at several processor counts; a setup Go refuses
 //!   (an empty private passphrase, a short seed, an extended key that does
 //!   not parse or is another network's) fails both runs with the same
-//!   text; the recorded divergences (QK-0039, QK-0630, QK-0759, QK-0760,
-//!   QK-0761 to QK-0768) are pinned on both sides, and the generated
-//!   scripts avoid exactly their inputs; account 0's private field of a
+//!   text; the recorded divergences (QK-0039, QK-0160, QK-0630, QK-0759,
+//!   QK-0760, QK-0761 to QK-0768) are pinned on both sides, and the
+//!   generated scripts avoid exactly their inputs, but QK-0160's, a lock
+//!   avoided wherever a model of the lock state says it may meet the
+//!   divergence; account 0's private field of a
 //!   watching-only wallet is opened from both sides' exports after public
 //!   passphrase changes, with the creation's public passphrase (QK-0037;
 //!   for a wallet made from an extended private key, which only Go

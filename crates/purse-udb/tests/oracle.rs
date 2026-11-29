@@ -32,7 +32,12 @@
 //! account passphrases and imported voting accounts) and generated
 //! passphrase-change scripts run the same way (`PURSE_UDB_WO_SCRIPTS`,
 //! `PURSE_UDB_PASS_SCRIPTS`, `PURSE_UDB_CHANGE_SCRIPTS`), each family
-//! excluding exactly the inputs of the divergences its pinning tests cover.
+//! excluding exactly the inputs of the divergences its pinning tests cover,
+//! but for QK-0160 (`lock_drops_account_keys_on_a_locked_wallet`): the
+//! passphrase and passphrase-change families draw no `mgr.lock` where a
+//! conservative model of the lock state says the wallet may be locked, or
+//! is watching-only, while an account's own passphrase may have opened its
+//! key (`support::generator`, `LockModel`).
 //!
 //! The transaction store's first slice runs the same way: its hand-written
 //! scripts (`28` to `31`), generated scripts (`tests/support/txgen.rs`,
@@ -1070,6 +1075,210 @@ fn account_keys_after_a_conversion_answer_from_the_store() {
             continue;
         }
         assert_eq!(comparable(g), comparable(rr), "op {i}");
+    }
+}
+
+/// QK-0160 (ADR-0012 Rule 11, "lock all"; ADR-0017, S13; decided,
+/// project owner, 2026-11-28; PARITY.md, `purse-udb`): `Lock` of a wallet
+/// that is already locked, or watching-only, after `UnlockAccount` opened
+/// accounts with their own passphrase. Go refuses before it clears
+/// anything, so the accounts stay unlocked (and `walletlock`, which
+/// discards the error, leaves them so); dcr-purse returns Go's error and
+/// drops every account key all the same. The one recorded divergence is
+/// that state: each later read of an affected account answers on
+/// dcr-purse's side as Go answered for the account while it was locked
+/// (the same script's earlier read), and Go's side as an unlocked account
+/// (Go's `LockAccount` succeeding, dcr-purse's refusing an account already
+/// locked). Every other record, the `Lock` calls included, and the exports
+/// are equal.
+///
+/// The first script is a seed's wallet (a BIP0044 account with its own
+/// passphrase and an imported voting account), the second a watching-only
+/// wallet created from an account extended public key (an imported voting
+/// account). The generated passphrase and passphrase-change scripts never
+/// draw such a lock (`support::generator`, `LockModel`), and corpus script
+/// `22-voting-watching-only` locks its wallet after locking its voting
+/// account.
+#[test]
+fn lock_drops_account_keys_on_a_locked_wallet() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let key = |i: u32| {
+        json!({"seed": "2525252525252525252525252525252525252525252525252525252525252525",
+               "path": ["44'", "115'", format!("{i}'")]})
+    };
+    let vote = 0x8000_0000_u32;
+    let locked_pair = json!({"has": true, "unlocked": false});
+    let unlocked_pair = json!({"has": true, "unlocked": true});
+    let seed_script = json!({
+        "format": "purse-opscript 1",
+        "name": "QK-0160: Lock of a locked wallet with accounts unlocked by their own passphrase",
+        "setup": {"network": "simnet", "seed": "000102030405060708090a0b0c0d0e0f",
+                  "pubpass": "public", "privpass": "private",
+                  "rand": "6060606060606060606060606060606060606060606060606060606060606060",
+                  "clock": 1_794_990_000},
+        "ops": [
+            {"op": "mgr.unlock", "pass": "private"},
+            {"op": "mgr.new_account", "name": "one"},
+            {"op": "mgr.set_account_passphrase", "account": 1, "pass": "one-pass"},
+            {"op": "mgr.import_voting_account", "name": "vote", "pass": "abc", "xpriv": key(1)},
+            // 4: the wallet is unlocked, so both sides lock every account.
+            {"op": "mgr.lock"},
+            // 5 to 8: the locked accounts' answers.
+            {"op": "mgr.account_has_passphrase", "account": 1},
+            {"op": "mgr.account_extended_priv_key", "account": 1},
+            {"op": "mgr.account_has_passphrase", "account": vote},
+            {"op": "mgr.account_extended_priv_key", "account": vote},
+            {"op": "mgr.unlock_account", "account": 1, "pass": "one-pass"},
+            {"op": "mgr.unlock_account", "account": vote, "pass": "abc"},
+            {"op": "mgr.account_has_passphrase", "account": 1},
+            // 12: the lock of the locked wallet.
+            {"op": "mgr.lock"},
+            {"op": "mgr.is_locked"},
+            // 14 to 19: the divergent reads.
+            {"op": "mgr.account_has_passphrase", "account": 1},
+            {"op": "mgr.account_extended_priv_key", "account": 1},
+            {"op": "mgr.account_has_passphrase", "account": vote},
+            {"op": "mgr.account_extended_priv_key", "account": vote},
+            {"op": "mgr.lock_account", "account": 1},
+            {"op": "mgr.lock_account", "account": vote},
+            // 20 onwards: Go's accounts are locked too.
+            {"op": "mgr.account_has_passphrase", "account": 1},
+            {"op": "mgr.account_has_passphrase", "account": vote},
+            {"op": "mgr.unlock_account", "account": 1, "pass": "one-pass"},
+            {"op": "mgr.unlock", "pass": "private"},
+            {"op": "mgr.lock"},
+            {"op": "mgr.account_has_passphrase", "account": 1},
+            {"op": "mgr.account_extended_priv_key", "account": 0},
+        ],
+    });
+    // (index, the locked answer it must equal on dcr-purse's side).
+    let seed_reads = [(14, 5), (15, 6), (16, 7), (17, 8)];
+    let seed_locks = [18, 19];
+    let watch_script = json!({
+        "format": "purse-opscript 1",
+        "name": "QK-0160: Lock of a watching-only wallet with a voting account unlocked",
+        "setup": {"network": "simnet",
+                  "xpub": {"seed": "2222222222222222222222222222222222222222222222222222222222222222",
+                           "path": ["44'", "115'", "0'"]},
+                  "pubpass": "public", "privpass": "",
+                  "rand": "6161616161616161616161616161616161616161616161616161616161616161",
+                  "clock": 1_794_990_000},
+        "ops": [
+            {"op": "mgr.import_voting_account", "name": "vote", "pass": "abc", "xpriv": key(3)},
+            // 1: whatever the import left, the account is locked after it.
+            {"op": "mgr.lock_account", "account": vote},
+            // 2 and 3: the locked account's answers.
+            {"op": "mgr.account_has_passphrase", "account": vote},
+            {"op": "mgr.account_extended_priv_key", "account": vote},
+            {"op": "mgr.unlock_account", "account": vote, "pass": "abc"},
+            {"op": "mgr.account_has_passphrase", "account": vote},
+            // 6: the lock of the watching-only wallet.
+            {"op": "mgr.lock"},
+            {"op": "mgr.is_locked"},
+            // 8 to 10: the divergent reads.
+            {"op": "mgr.account_has_passphrase", "account": vote},
+            {"op": "mgr.account_extended_priv_key", "account": vote},
+            {"op": "mgr.lock_account", "account": vote},
+            // 11 onwards: Go's account is locked too.
+            {"op": "mgr.account_has_passphrase", "account": vote},
+            {"op": "mgr.unlock_account", "account": vote, "pass": "abc"},
+            {"op": "mgr.account_extended_priv_key", "account": vote},
+        ],
+    });
+    let watch_reads = [(8, 2), (9, 3)];
+    let watch_locks = [10];
+    for (script, lock_at, unlocked_at, reads, locks, refusal) in [
+        (
+            &seed_script,
+            12,
+            11,
+            &seed_reads[..],
+            &seed_locks[..],
+            ("Locked", "wallet locked"),
+        ),
+        (
+            &watch_script,
+            6,
+            5,
+            &watch_reads[..],
+            &watch_locks[..],
+            ("WatchingOnly", "watching only wallet"),
+        ),
+    ] {
+        let what = script["name"].as_str().expect("name");
+        let dir = support::scratch("qk0160");
+        let (go, go_pe) = go_run(&mut o, script, &dir.join("go"));
+        let rust = runner::run(script, &dir.join("rust")).expect("Rust runner");
+        let _ = std::fs::remove_dir_all(&dir);
+        let r = &rust.results;
+        assert_eq!(go.len(), r.len(), "{what}");
+        // Before the lock both sides report the accounts unlocked, and the
+        // lock is refused alike.
+        assert_eq!(
+            go[unlocked_at]["ok"], unlocked_pair,
+            "{what}: Go: {}",
+            go[unlocked_at]
+        );
+        assert_eq!(
+            go[lock_at]["err"]["kind"], refusal.0,
+            "{what}: Go: {}",
+            go[lock_at]
+        );
+        assert_eq!(
+            go[lock_at]["err"]["text"], refusal.1,
+            "{what}: Go: {}",
+            go[lock_at]
+        );
+        assert_eq!(
+            go[lock_at + 1]["ok"],
+            true,
+            "{what}: Go: {}",
+            go[lock_at + 1]
+        );
+        // The divergence: Go's accounts survived the lock, dcr-purse's did
+        // not.
+        for &(i, locked_at) in reads {
+            if go[i]["op"] == "mgr.account_has_passphrase" {
+                assert_eq!(go[i]["ok"], unlocked_pair, "{what}: Go op {i}: {}", go[i]);
+                assert_eq!(
+                    go[locked_at]["ok"], locked_pair,
+                    "{what}: Go op {locked_at}"
+                );
+            } else {
+                assert!(
+                    go[i]["ok"].as_str().is_some_and(|k| k.starts_with("sprv")),
+                    "{what}: Go op {i}: {}",
+                    go[i]
+                );
+                assert!(
+                    go[locked_at].get("err").is_some(),
+                    "{what}: Go op {locked_at}"
+                );
+            }
+            let strip_i = |v: &Value| {
+                let mut v = comparable(v);
+                v.as_object_mut().expect("record").remove("i");
+                v
+            };
+            assert_eq!(strip_i(&r[i]), strip_i(&go[locked_at]), "{what}: op {i}");
+        }
+        for &i in locks {
+            assert!(go[i].get("err").is_none(), "{what}: Go op {i}: {}", go[i]);
+            assert_eq!(r[i]["err"]["kind"], "Locked", "{what}: op {i}: {}", r[i]);
+            assert_eq!(
+                r[i]["err"]["text"], "wallet locked: account is already locked",
+                "{what}: op {i}"
+            );
+        }
+        for (i, (g, rr)) in go.iter().zip(r).enumerate() {
+            if reads.iter().any(|&(d, _)| d == i) || locks.contains(&i) {
+                continue;
+            }
+            assert_eq!(comparable(g), comparable(rr), "{what}: op {i}");
+        }
+        support::compare::compare_exports(what, &go_pe, &rust.export);
     }
 }
 

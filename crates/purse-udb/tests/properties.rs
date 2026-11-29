@@ -2619,13 +2619,13 @@ fn account_passphrases_follow_gos_state_machine() {
                     lock_all(&mut model);
                 }
                 2 => {
-                    // On a locked wallet Lock fails and changes nothing:
-                    // an account its own passphrase unlocked stays so.
+                    // On a locked wallet Lock fails, as Go's does, and
+                    // still locks every account its own passphrase
+                    // unlocked, where Go's keeps them (QK-0160, ADR-0012
+                    // Rule 11, "lock all").
                     assert_eq!(mgr.lock().is_ok(), !locked, "{what}: lock");
-                    if !locked {
-                        locked = true;
-                        lock_all(&mut model);
-                    }
+                    locked = true;
+                    lock_all(&mut model);
                 }
                 3 | 4 => {
                     let p = PASSES[usize::try_from(rng.below(3)).expect("small")];

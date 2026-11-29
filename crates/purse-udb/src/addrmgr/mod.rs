@@ -864,23 +864,44 @@ impl Manager {
 
     /// Go's `Lock` (`wallet/udb/addressmanager.go:1453-1469`): drops every
     /// private key the manager holds, those of accounts their own
-    /// passphrase unlocked included. A wallet that is already locked
-    /// refuses and changes nothing, so such accounts stay unlocked.
+    /// passphrase unlocked (`UnlockAccount`, `SetAccountPassphrase`)
+    /// included, on every call.
+    ///
+    /// Go refuses a watching-only or an already locked wallet before it
+    /// clears anything, so an account `UnlockAccount` opened while the
+    /// wallet was locked (a BIP0044 account with its own passphrase, an
+    /// imported voting account, a watching-only wallet's voting account)
+    /// survives the lock, and `walletlock`, whose `Wallet.Lock` discards
+    /// the error, leaves it unlocked (QK-0160; ADR-0017, S13). Here every
+    /// such key is dropped in those cases too (ADR-0012 Rule 11, "lock
+    /// all"; decided, project owner, 2026-11-28; PARITY.md, `purse-udb`),
+    /// and the error Go returns is still returned, after the keys are
+    /// dropped: the manager's results stay Go's, only the accounts' lock
+    /// state after the call differs.
     ///
     /// # Errors
     ///
     /// A watching-only wallet: the bare `watching only wallet`; a locked
-    /// wallet: the bare `wallet locked`.
+    /// wallet: the bare `wallet locked`. Either way every account's private
+    /// key has been dropped.
     pub fn lock(&self) -> Result<()> {
         let mut inner = self.write();
-        if self.is_watching_only() {
-            return Err(e!(Kind::WatchingOnly).into());
-        }
-        if inner.locked {
-            return Err(e!(Kind::Locked).into());
-        }
+        let refusal = if self.is_watching_only() {
+            Some(Kind::WatchingOnly)
+        } else if inner.locked {
+            Some(Kind::Locked)
+        } else {
+            None
+        };
+        // QK-0160: dropped before Go's refusal too. On a locked or a
+        // watching-only wallet only account keys remain to drop: the
+        // private crypto key is absent and the private master key's
+        // derived key already zeroed (or, watching-only, absent).
         inner.lock();
-        Ok(())
+        match refusal {
+            Some(kind) => Err(e!(kind).into()),
+            None => Ok(()),
+        }
     }
 
     /// Go's `Unlock` (`wallet/udb/addressmanager.go:1518-1587`): derives the

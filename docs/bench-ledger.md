@@ -1115,6 +1115,232 @@ selections whose random choices are the same on both sides; cold reads
 backup and crash recovery; memory; the Rust side's bytes written; more
 than 4 threads, other processors, other platforms and file systems.
 
+*2026-11-29: M3, the same test calling `purse-udb`'s transaction store
+for the writes and the queries over a workload with stake, unmined and
+reorganisation operations, was made on the dedicated machine: the entry
+below. This entry's figures stand as those of the measurement's own
+composition of the transaction-store rows.*
+
+### 2026-11-29 — `purse-udb`'s transaction store against dcrwallet's udb on the dedicated machine (M3)
+
+M3's run of record: ADR-0003 Open point M3, the store measured again at
+Phase 3's exit with `purse-udb`'s `TxStore` writing and answering through
+its own functions with storebench's call sequence, over a workload with
+stake, unmined and reorganisation operations; and ADR-0014 §4's row for
+Phases 2 and 3 measured again on that code. Recorded in ADR-0014's
+addendum "M3's run of record" and by dated notes in ADR-0003.
+
+- **Machine:** d1 with no other job running on it, which counts as the
+  dedicated machine (ADR-0014, addendum of 2026-11-21, item 2); the run
+  was made on the project owner's word, 2026-11-29, that the machine was
+  quiet. A `top` snapshot before the first session showed the processors
+  99.7% idle, a VPN daemon at 4.7% of one CPU, and `top` itself; one
+  after the third session showed 98.0% idle, two kernel worker threads at
+  38.4% and 14.4%, a password manager's two processes at 4.8% each, and
+  `top`. One-minute load average 1.07 at the first session's start (five-
+  and fifteen-minute 0.84 and 0.56), and 1.10, 1.78 and 1.33 at the ends
+  of the three sessions as the driver recorded them (five- and
+  fifteen-minute 1.27 and 0.94 at the last); the test's own notes, read
+  just before each session ended, give 1.10, 1.68 and 1.33. What made up
+  the load beyond the measured processes was not recorded beyond the two
+  snapshots. The frequency governor was `powersave`, as the machine table
+  says (read, not changed). The whole test was pinned with `taskset -c
+  12-15` as in the entries above (four cores of one die; their SMT
+  siblings not reserved; nothing pinned away from them), and both sides
+  inherited that pinning. 2026-11-29, 05:20:28 to 05:23:45, 05:23:45 to
+  05:27:02 and 05:27:02 to 05:30:19 UTC.
+- **Commits:** dcr-purse `4f0a392`, a clean checkout, which holds the
+  whole transaction store and M3's harness (`crates/purse-udb/tests/measure.rs`
+  and storebench's matching call sequence); dcroxide `1587ca1`; redb
+  5.0.0; Rust 1.100.0, `cargo test --release` (the workspace's release
+  profile). Go: dcrwallet `54b85b33`
+  (`v5.0.1-0.20261105142009-54b85b336077`) over bbolt v1.3.12, built with
+  Go 1.27.4 (`go1.27.4-X:nodwarf5`). The release test binary and the Go
+  side were built before the sessions, by an untimed run of
+  `same_data_and_answers_on_both_sides` (98 crates compiled; the test
+  passed).
+- **Workload:** M3's, as the header of `measure.rs` describes it, from
+  the same fixed seed and the same in all three sessions: simnet, four
+  BIP0044 accounts, 40,000 blocks, the last 300 at the tip one write
+  transaction each (315 block operations at the tip, the blocks the
+  reorganisations connect included), 107,559 wallet transactions, 82,272
+  recorded addresses, 61,073 unspent outputs at the end. Its operations:
+  69,993 receives, 30,394 sends, 3,208 ticket purchases, 3,167 votes, 32
+  revocations (28 of missed votes, 4 of expired tickets), 198
+  disapprovals in the history sync, after which 467 transactions were
+  mined again; at the tip, 224 sends, 31 tickets and 22 votes recorded
+  unmined, 23 sends recorded unpublished, 231 unmined transactions mined
+  later, 22 removed by a double spend, 22 abandoned, and 10
+  reorganisations (six of one block, three of two, one of three; 15
+  blocks detached), each leaving one send unmined to the end.
+  `PruneUnmined` removed nothing on either side. The canonical exports of
+  the two databases were equal line for line in every session; Go's
+  export file had 272,503 lines and the MD5
+  `e48e701f45d5e7ac720ff2162257a770` in all three; and every timed
+  query's check value was equal to the other side's in every round. The
+  test asserts both, and all three sessions passed.
+- **Command** (three times, back to back; each exited 0 with `test
+  result: ok. 1 passed`, in 196.96 s, 196.87 s and 196.42 s):
+
+  ```text
+  PURSE_STORE_BENCH_DIR=<scratch directory> PURSE_REQUIRE_ORACLE=1 \
+    taskset -c 12-15 cargo test --release -p purse-udb --locked --test measure -- \
+    --ignored --nocapture --test-threads 1
+  ```
+
+  The method is the entry above's, over M3's workload: three rounds a
+  session, alternating which side goes first; each round copies its
+  side's file as the history sync left it, ingests the tip into it (Go in
+  a fresh oracle process, Rust on a freshly opened store) and runs the
+  queries; a query repeats at least 5 times and until a second has passed
+  (at most 200), and a round reports its median; a commit figure is the
+  median of the round's commits of that kind (290 tip blocks, 50 of them
+  holding a stake transaction, 10 reorganisations, 277 unmined inserts,
+  22 abandons and 20 address records a round); the history sync is timed
+  once per side per session. The figures are the median of the 9 round
+  medians per side (3 for the history sync) and their range, recomputed
+  from the three sessions' `results.tsv` and equal to the pooled file and
+  to every session's `table.md`; durations are rounded half up from the
+  exact medians, ratios computed from the unrounded ones.
+- **What the figures measure.** As the header of
+  `crates/purse-udb/tests/measure.rs` states, the Rust side now ingests
+  through `TxStore`'s own functions with storebench's call sequence
+  (`InsertMinedTx`, `AddCredit`, the ticket commitments and their
+  redemption, `Rollback` for a reorganisation, the unmined path,
+  `AbandonTransaction`'s removal and `PruneUnmined`), and every timed
+  query calls `TxStore`'s own query functions. The balance, range,
+  history-sync and tip-block commit figures therefore measure the code
+  that ships, which in the entries above they did not; the lookups and
+  the address commit are the address manager's code, unchanged; input
+  selection and `RandomUTXO` run the same code as in the entry above,
+  over the rows the transaction store now writes. Six figures are new,
+  the last six rows. This is M3.
+- **The range figures and the batch copy.** `TxStore::range_transactions`
+  lends each batch to its callback and drops it after the call, so the
+  Rust side copies every batch deeply (each decoded transaction and list
+  allocated again), where storebench's copy of udb's batch shares its
+  transactions' memory with udb (the header of `measure.rs`). Part of
+  each Rust range figure is that copy; this run does not separate its
+  share from the walk's. Whether the batches are handed by value is the
+  question ADR-0003 records beside Open point M3 (decided after this
+  run: they stay lent).
+- **Selection's randomness.** As in the entry above: both sides seed
+  their random stream from the operating system; only the selection of
+  every output of account 0 (target 0) is compared as a set, the one-coin
+  and 50-coin selections are checked for covering their target, and the
+  1,000 `RandomUTXO` calls by how many found an output. Those four
+  figures time the same operation over the same rows on both sides, not
+  the same choices.
+- **Raw:** per session, `results.tsv`, `notes.txt`, `table.md` and Go's
+  export `export-go.txt`; the test logs `session-1.log` to
+  `session-3.log` and the untimed build's `prebuild.log`; `before.txt`
+  and `after.txt` (the `top` snapshots) and `sessions.txt` (the driver's
+  times and load averages); and `pooled.txt`, the pooled figures; not
+  retained.
+
+| figure | Go median (range) | Rust median (range) | Rust/Go | Rust/Go by session | Rust/Go, entry of 2026-11-26 (other workload) |
+|---|---|---|---|---|---|
+| balance, account 0, minconf 1 | 107.3 ms (103.0–110.7 ms) | 5.36 µs (4.91–7.84 µs) | 5.00e-5 | 5.04e-5, 4.98e-5, 4.86e-5 | 1.53e-5 |
+| balance, account 0, minconf 6 | 99.72 ms (98.49–106.0 ms) | 5.61 µs (5.11–5.66 µs) | 5.63e-5 | 5.68e-5, 5.64e-5, 5.47e-5 | 1.78e-5 |
+| balance, account 3, minconf 1 | 100.2 ms (98.08–105.9 ms) | 5.27 µs (4.82–5.33 µs) | 5.26e-5 | 5.34e-5, 5.26e-5, 5.23e-5 | 1.06e-5 |
+| balance, account 3, minconf 6 | 99.84 ms (97.73–105.5 ms) | 5.63 µs (5.16–5.66 µs) | 5.64e-5 | 5.66e-5, 5.65e-5, 5.59e-5 | 1.07e-5 |
+| balance, all accounts, minconf 1 | 100.3 ms (98.81–105.8 ms) | 5.26 µs (4.81–5.32 µs) | 5.25e-5 | 5.31e-5, 5.24e-5, 5.24e-5 | 2.94e-5 |
+| range: last 1,000 blocks, backward | 8.45 ms (8.33–8.66 ms) | 5.27 ms (5.04–5.48 ms) | 0.623 | 0.611, 0.623, 0.628 | 0.549 |
+| range: 1,000 blocks mid-chain, forward | 7.12 ms (6.97–7.37 ms) | 4.52 ms (4.50–4.70 ms) | 0.634 | 0.643, 0.632, 0.626 | 0.545 |
+| range: 100 most recent transactions | 233.5 µs (229.9–241.1 µs) | 142.8 µs (139.9–157.7 µs) | 0.612 | 0.616, 0.604, 0.603 | 0.517 |
+| range: whole history | 424.1 ms (419.5–438.2 ms) | 235.5 ms (226.6–240.6 ms) | 0.555 | 0.552, 0.549, 0.558 | 0.489 |
+| 1,000 lookups by script, `Manager.Address` | 67.21 ms (67.11–67.64 ms) | 36.69 ms (36.64–36.74 ms) | 0.546 | 0.546, 0.546, 0.544 | 0.550 |
+| 1,000 lookups by script, `AddrAccount` | 595.1 µs (593.3–606.9 µs) | 295.0 µs (290.4–327.2 µs) | 0.496 | 0.490, 0.495, 0.498 | 0.516 |
+| 1,000 `LookupAccount` | 169.3 µs (168.4–170.2 µs) | 93.21 µs (90.60–108.6 µs) | 0.551 | 0.550, 0.536, 0.551 | 0.515 |
+| 1,000 `AccountProperties` | 881.4 µs (857.9–940.8 µs) | 201.0 µs (199.4–202.9 µs) | 0.228 | 0.230, 0.225, 0.227 | 0.243 |
+| commit: tip block, p50 | 14.99 ms (14.38–15.11 ms) | 9.83 ms (9.12–10.03 ms) | 0.656 | 0.657, 0.654, 0.678 | 0.617 |
+| commit: record one address, p50 | 10.72 ms (10.61–11.20 ms) | 5.69 ms (5.38–5.92 ms) | 0.531 | 0.508, 0.531, 0.526 | 0.506 |
+| ingest: history sync, per block | 548.2 µs (545.7–551.6 µs) | 341.6 µs (339.1–345.6 µs) | 0.623 | 0.633, 0.615, 0.623 | 0.576 |
+| selection: every output of account 0, minconf 1 | 208.4 ms (207.5–212.7 ms) | 72.13 ms (71.47–72.45 ms) | 0.346 | 0.342, 0.346, 0.347 | 0.379 |
+| selection: one coin from account 0, minconf 1 | 116.6 µs (114.0–120.7 µs) | 8.26 µs (7.30–9.75 µs) | 0.0709 | 0.0729, 0.0729, 0.0637 | 0.0796 |
+| selection: one coin from account 3, minconf 1 | 160.5 µs (153.8–180.6 µs) | 28.59 µs (22.17–30.58 µs) | 0.178 | 0.167, 0.187, 0.179 | 0.185 |
+| selection: 50 coins from account 0, minconf 0 | 17.27 ms (16.73–17.55 ms) | 6.27 ms (6.20–6.34 ms) | 0.363 | 0.363, 0.361, 0.364 | 0.396 |
+| 1,000 `RandomUTXO`, minconf 1 | 3.23 ms (3.09–3.35 ms) | 1.70 ms (1.69–1.81 ms) | 0.527 | 0.520, 0.524, 0.529 | 0.545 |
+| commit: tip block holding a stake transaction, p50 | 15.71 ms (14.85–16.10 ms) | 10.54 ms (9.94–10.91 ms) | 0.671 | 0.689, 0.669, 0.686 | — |
+| commit: reorganisation, p50 | 16.50 ms (15.93–17.21 ms) | 11.23 ms (10.82–11.55 ms) | 0.680 | 0.684, 0.686, 0.680 | — |
+| commit: unmined insert, p50 | 11.20 ms (11.10–11.32 ms) | 6.29 ms (6.10–6.37 ms) | 0.561 | 0.561, 0.559, 0.561 | — |
+| commit: abandon, p50 | 10.89 ms (10.79–11.02 ms) | 5.81 ms (5.69–5.97 ms) | 0.534 | 0.533, 0.540, 0.535 | — |
+| `UnspentTickets` at the tip | 1.12 ms (1.09–1.13 ms) | 687.6 µs (680.6–698.0 µs) | 0.616 | 0.613, 0.628, 0.621 | — |
+| `IterateTickets` over every ticket | 4.95 ms (4.86–5.10 ms) | 4.05 ms (4.04–4.20 ms) | 0.819 | 0.817, 0.826, 0.822 | — |
+
+The selections are the entry above's. On every row the ranges do not
+overlap, and in every session Rust was the faster on every row. The
+closest is `IterateTickets`, Go's fastest round (4.86 ms) 1.16 times
+Rust's slowest (4.20 ms); of the commits, the tip block holding a stake
+transaction, 1.36 times (14.85 against 10.91 ms), then the
+reorganisation, 1.38 times (15.93 against 11.55 ms), which is the
+closest commit on the medians. The tip-block commit's p90 was 16.88 ms
+(16.43–17.11 ms) on Go and 11.52 ms (11.03–11.87 ms) on Rust. File sizes
+after the history sync, the same in all three sessions: bbolt
+244,752,384 bytes, redb 274,677,760 bytes, so on this workload the redb
+file is the larger (over the entry above's it was the smaller). The
+history sync of 39,700 blocks took Go 21.66 to 21.90 s and Rust 13.46 to
+13.72 s (Rust in 20 commits); Go's wrote 949,211,136 to 955,547,648
+bytes (`io_write_bytes`); the Rust side's bytes were not counted.
+
+**Against ADR-0014's row for Phases 2 and 3** (N = 1,000 for a balance
+query, N = 1.5 for a range query, no slower than Go on ADR-0003's
+workload: ADR-0014, addendum of 2026-11-21, item 1), as dcrwallet's time
+over `TxStore`'s from the medians above:
+
+- *A balance at least 1,000 times faster:* met. The lowest of the five
+  balance figures is account 3 at minconf 6, 17,733 times faster; the
+  five lie between 17,733x and 20,010x, and the lowest in any session is
+  17,619x (account 0, minconf 6, the first session).
+- *A range query at least 1.5 times faster:* met. The lowest of the four
+  range figures is 1,000 blocks mid-chain forward, 1.58 times faster
+  (1.5767); the four lie between 1.58x and 1.80x, and the lowest in any
+  session is 1.56x (the same figure, the first session). Round by round
+  the margin is narrower: Go's fastest round over Rust's slowest is 1.48x
+  for 1,000 blocks mid-chain forward and 1.46x for the 100 most recent
+  transactions, below 1.5, and 1.52x (the last 1,000 blocks, backward)
+  and 1.74x (the whole history) for the other two. The verdict, as on
+  2026-11-26, is read from the pooled medians.
+- *No slower than Go:* met on all 27 figures. The worst ratio is
+  `IterateTickets`, Rust's time 0.819 of Go's (1.22 times faster), and
+  0.826 in its worst session (the second); of the commits, the
+  reorganisation, 0.680 (1.47 times faster).
+
+**Against the entry above** (the dedicated machine, the test's own
+composition of the transaction-store rows, the earlier workload): for
+the 21 figures both entries name, the comparison is not like for like.
+The workload differs (107,559 transactions with stake, unmined and
+reorganisation operations against 100,075 without), and so does the code
+under the balance, range, history-sync and tip-block commit figures
+(`TxStore`'s own functions against the test's composition). The table's
+last column gives each ratio of the entry above. Go's balances were
+99.72 to 107.3 ms here against 86.99 to 94.54 ms there, and Rust's 5.26
+to 5.63 µs against 930 ns to 2.57 µs: the lowest balance figure went
+from 33,966x to 17,733x. The lowest range figure went from 1.82x to
+1.58x; the three bounded ranges' ratios are 0.612 to 0.634 here against
+0.517 to 0.549 there, and the whole history's 0.555 against 0.489. The
+tip-block commit's ratio is 0.656 against 0.617, and the history sync's
+0.623 against 0.576. The four selections' ratios are 0.0709 to 0.363
+against 0.0796 to 0.396, and `RandomUTXO`'s 0.527 against 0.545. Which
+part of each difference is the workload and which the code was not
+examined. No 15%-warn or 25%-fail gate (ADR-0014 §4, "Regressions") was
+applied: this is the first dedicated-machine run over this workload and
+this code, and no earlier one exists to compare with.
+
+**What this entry does not show.** The share of each Rust range figure
+that is the batch copy (above); selections whose random choices are the
+same on both sides; coinbase transactions (the workload has none); the
+sequences the generator avoids by construction, which the header of
+`measure.rs` lists (among them a disapproved block spending an output of
+its own block, a reorganisation meeting stake-invalidated rows, a
+detached block connected again, multisig outputs and scripts over 65,535
+bytes), and `PruneUnmined` removing anything; mainnet's rates of
+disapprovals and reorganisations (the workload's are chosen, not
+measured); cold reads (the page cache was not dropped); the spike's 1m
+size; store open, backup and crash recovery; memory; the Rust side's
+bytes written; more than 4 threads, other processors, other platforms and
+file systems.
+
 ## purse-txrules and purse-txauthor
 
 The crates' ignored `tests/bench.rs` time their main entry points against

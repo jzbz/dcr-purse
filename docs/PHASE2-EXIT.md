@@ -311,7 +311,15 @@ lowest, and no figure slower than Go (the worst, the tip-block commit,
 at 0.617 of Go's time). Input selection and `RandomUTXO` are timed
 through the transaction store's code; the other figures still use the
 test's own composition of the transaction-store rows and queries, so
-the measurement with Phase 3's transaction store (M3) is not made.*
+the measurement with Phase 3's transaction store (M3) is not made.* *On
+2026-11-29 M3 was made on the dedicated machine, on the project owner's
+word that it was quiet (ADR-0014, addendum "M3's run of record"; bench
+ledger, entry of that date): the same test through `purse-udb`'s
+transaction store, with stake, unmined and reorganisation operations;
+ADR-0014's row met on every clause on the pooled medians, a balance
+17,733 times faster and a range query 1.58 times at their lowest, and no
+figure slower than Go (the worst, `IterateTickets`, at 0.819 of Go's
+time).*
 
 ## What else the Phase 2 section lists
 
@@ -382,7 +390,9 @@ point of items 1 and 2 as recommended and closed Phase 2 on these terms
      2026-11-26 after that slice, the row met on every clause (ADR-0014,
      addendum "The store's run of record");*
    - the measurement with the transaction store's own code (M3): Phase
-     3's exit;
+     3's exit; *made on 2026-11-29 on the dedicated machine, the row met
+     on every clause on the pooled medians (ADR-0014, addendum "M3's run
+     of record");*
    - the large model run and the cursor conformance test's seed sweep:
      the nightly job of ADR-0003's owner decision item 9, which does not
      exist yet;
@@ -403,4 +413,6 @@ point of items 1 and 2 as recommended and closed Phase 2 on these terms
    not covered. *2026-11-26: input selection is now in the measurement,
    timed through the transaction store's code on the dedicated machine
    (ADR-0014, addendum "The store's run of record"); the rest stays not
-   covered.*
+   covered.* *2026-11-29: stake-invalidation paths are now in the
+   measurement too (M3; ADR-0014, addendum "M3's run of record");
+   coinbase paths and the rest stay not covered.*

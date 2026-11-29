@@ -50,6 +50,14 @@
   `RandomUTXO` run the transaction store's code, so the measurement with
   that store's own functions (ADR-0003 Open point M3, at Phase 3's exit)
   is not done and stays owed: the addendum "The store's run of record".*
+  *2026-11-29: M3's run of record was made on the dedicated machine, on
+  the project owner's word that it was quiet: `purse-udb`'s transaction
+  store writing and answering through its own functions over a workload
+  with stake, unmined and reorganisation operations. The row of Phases 2
+  and 3 is met on every clause on the pooled medians, a balance 17,733
+  times faster and a range query 1.58 times at their lowest, and none of
+  the 27 figures slower than Go, the worst Rust's time 0.819 of Go's
+  (`IterateTickets`): the addendum "M3's run of record".*
 - **Date:** 2026-11-19
 
 ## Context
@@ -310,7 +318,12 @@ At 40,002 addresses, R3, R6 and R7 are estimated to take the rescan from
   1.82x faster at their lowest, no figure slower than Go (the worst 0.617,
   the tip-block commit); M3, the measurement through the transaction
   store's own functions, stays owed (addendum "The store's run of
-  record").*
+  record").* *2026-11-29: M3 made on the dedicated machine; the row met
+  on every clause on the pooled medians, a balance 17,733x and a range
+  query 1.58x faster at their lowest, no figure slower than Go (the worst
+  0.819, `IterateTickets`); round by round, Go's fastest over Rust's
+  slowest is under 1.5 on two range figures, 1.48x and 1.46x (addendum
+  "M3's run of record").*
 
   *2026-11-21: Phase 1's row met on every clause on the dedicated machine
   (addendum "Phase 1's run of record").*
@@ -470,6 +483,8 @@ on the dedicated machine (item 2 of that addendum) has not been made.*
 dedicated machine for the store with the measurement's own composition
 of the transaction store's rows; the measurement through the
 transaction store's own functions (ADR-0003 Open point M3) is not.*
+*M3 made 2026-11-29 (addendum "M3's run of record"): (22) is measured on
+the dedicated machine through the transaction store's own functions.*
 
 ## Addendum, 2026-11-19 — The Phase 1 speed row and the first ledger entry
 
@@ -593,7 +608,8 @@ apart from the dated pointers added to it.
    after the next transaction-store slice, and not before (addendum of
    that date).* *2026-11-26: the store's was made after that slice
    (addendum "The store's run of record"); the measurement with Phase
-   3's transaction store (M3) is not done and stays owed.*
+   3's transaction store (M3) is not done and stays owed.* *2026-11-29:
+   M3 made (addendum "M3's run of record").*
 2. **What counts as the dedicated machine.** A run on the shared desktop
    on which the measurements so far were taken (the bench ledger's
    machine d1) counts as the dedicated-machine run when nothing else is
@@ -712,7 +728,8 @@ text above stays as written, apart from the dated pointers added to it.
   defines it.
 - The rest is unchanged: the run comes before Phase 3's exit, and the
   store is measured again with Phase 3's transaction store as part of
-  that exit (ADR-0003 Open point M3).
+  that exit (ADR-0003 Open point M3). *2026-11-29: M3 made (the
+  addendum "M3's run of record").*
 
 **Places amended with this addendum:** the Status line, the note under
 item 4 ("Exit criteria", the row of Phases 2 and 3), the note under item
@@ -793,8 +810,9 @@ queries, nor stake, coinbase, unmined, stake-invalidation and
 reorganisation operations: that is M3 (ADR-0003 Open point M3, the same
 test calling `purse-udb`'s transaction-store functions with those
 operations added, as part of Phase 3's exit), which is not done and
-stays owed. Both sides seed selection's random stream from the operating
-system, so only the selection of every output is compared, as a set;
+stays owed. *2026-11-29: made (the addendum "M3's run of record").*
+Both sides seed selection's random stream from the operating system, so
+only the selection of every output is compared, as a set;
 the other three selections are checked for covering their target and
 `RandomUTXO` by how many of its calls found an output, a count the two
 sides must agree on (the `random_utxo/minconf=1` check in `measure.rs`
@@ -837,5 +855,128 @@ its decision table, point 4 of "Verdict" and the list of what the close
 defers); the project brief (Phase 2's Status and §9 D2); the ADR index;
 the README (`purse-store`'s row); `purse-udb`'s crate `txstore`, the
 paragraph on the run of record.
+
+This addendum records a measurement; it decides nothing.
+
+## Addendum, 2026-11-29 — M3's run of record
+
+On 2026-11-29, on the project owner's word that the machine was quiet,
+M3's run of record was made: ADR-0003 Open point M3, the store measured
+again at Phase 3's exit with the same test calling `purse-udb`'s
+transaction store (`TxStore`) for the writes and the queries, with
+stake, unmined and reorganisation operations in the workload, and with
+it the row of Phases 2 and 3 (item 4, "Exit criteria") measured again
+on that code. It was measured at dcr-purse `4f0a392`, a clean checkout,
+under item 2 of the addendum of 2026-11-21: on the bench ledger's
+machine d1 with no other job running on it (the entry lists what a
+`top` snapshot before and after the sessions showed). It is the
+ledger's entry "2026-11-29 — `purse-udb`'s transaction store against
+dcrwallet's udb on the dedicated machine (M3)": three sessions of the
+command of the entries of 2026-11-20 and 2026-11-26 back to back,
+05:20:28 to 05:30:19 UTC, the whole test pinned to four cores, 9 round
+medians per side for each figure (3 for the history sync), one-minute
+load average 1.07 at the start and 1.10 to 1.78 at the sessions' ends.
+Its workload is M3's (the header of `crates/purse-udb/tests/measure.rs`):
+40,000 blocks, 107,559 wallet transactions with ticket purchases,
+votes, revocations, disapprovals, unmined transactions mined, replaced
+by a double spend or abandoned, and 10 reorganisations at the tip, the
+two databases' canonical exports equal line for line and every query's
+answer equal in every round. The 21 figures of 2026-11-26 keep their
+names; six are new (`commit/tip_block_stake`, `commit/reorg`,
+`commit/unmined_insert`, `commit/unmined_remove`, `tickets/unspent`,
+`tickets/iterate`).
+
+| clause | criterion | 2026-11-26, dedicated machine (the test's own rows) | 2026-11-29, dedicated machine (`TxStore`) | verdict |
+|---|---|---|---|---|
+| balance query | ≥ 1,000x faster | 33,966x at the lowest (all accounts); five figures 33,966x to 94,263x | 17,733x at the lowest (account 3, minconf 6); five figures 17,733x to 20,010x | met |
+| range query | ≥ 1.5x faster | 1.82x at the lowest (the last 1,000 blocks, backward); four figures 1.82x to 2.04x | 1.58x at the lowest (1,000 blocks mid-chain, forward); four figures 1.58x to 1.80x | met |
+| no slower than Go on ADR-0003's workload | Rust/Go ≤ 1.00 on every figure | worst 0.617 (tip-block commit), 21 figures | worst 0.819 (`IterateTickets`), 27 figures | met |
+
+The first two rows give dcrwallet's time over purse-udb's, the third
+Rust's time over Go's, from the pooled medians of each entry. Every
+session's own figures give the same verdicts: the lowest balance figure
+in any session 17,619x, the lowest range figure 1.56x (1,000 blocks
+mid-chain, forward, the first session) and the worst ratio 0.826
+(`IterateTickets`, the second). On no figure do the two sides' ranges
+overlap. Round by round the range margin is narrower: Go's fastest
+round over Rust's slowest is 1.48x for 1,000 blocks mid-chain forward
+and 1.46x for the 100 most recent transactions, under 1.5, and 1.52x and
+1.74x for the last 1,000 blocks backward and the whole history. **The
+row of Phases 2 and 3 is met on every clause on the dedicated machine,
+read from the pooled medians as on 2026-11-26, for what this run
+measures.**
+
+**What this run measures, and what it does not.** The Rust side ingests
+through `TxStore`'s own functions with storebench's call sequence
+(`InsertMinedTx`, `AddCredit`, the ticket commitments and their
+redemption, `Rollback` for a reorganisation, the unmined path,
+`AbandonTransaction`'s removal and `PruneUnmined`), and every timed query
+calls `TxStore`'s own query functions, so the balance, range,
+history-sync and commit figures measure the code that ships. The other
+figures: the address manager's lookups and address commit, unchanged
+code; input selection and `RandomUTXO`, 2.75 to 14.11 times faster than
+Go over the four selections and 1.90 times, the code measured on
+2026-11-26 over the rows the transaction store now writes; and the six
+new figures, the commits of a tip block holding a stake transaction
+(1.49 times faster), a reorganisation (1.47 times), an unmined insert
+(1.78 times) and an abandon (1.87 times), `UnspentTickets` (1.62 times)
+and the `IterateTickets` walk (1.22 times, the closest of the 27). The
+run settles M3. It does not measure coinbase transactions (the workload
+has none), the sequences the generator avoids by construction (the
+header of `measure.rs` lists them), `PruneUnmined` removing anything, or
+mainnet's rates of disapprovals and reorganisations. Input selection's
+and `RandomUTXO`'s random choices differ between the sides, as on
+2026-11-26.
+
+**The range figures and the batch question.** `range_transactions` lends
+each batch to its callback, so the Rust side copies every batch deeply,
+where storebench's copy of udb's is shallow; part of each Rust range
+figure is that copy, and this run does not separate its share. The four
+range figures, dcrwallet's time over `TxStore`'s: 1.60x (the last 1,000
+blocks, backward), 1.58x (1,000 blocks mid-chain, forward), 1.64x (the
+100 most recent transactions) and 1.80x (the whole history). Whether
+the batches are handed by value is ADR-0003's question beside Open
+point M3, decided there after this run (the batches stay lent); this
+addendum records the figures. The merge-walk change to the range walks
+is not made.
+
+**Against the dedicated machine's figures of 2026-11-26.** The
+workload differs, and so does the code under the balance, range,
+history-sync and tip-block commit figures, so the comparison is not like
+for like. The lowest balance figure was 33,966x there and is 17,733x
+here, Rust's balances 5.26 to 5.63 µs at the median against 930 ns to
+2.57 µs there and Go's 99.72 to 107.3 ms against 86.99 to 94.54 ms; the
+lowest range figure was 1.82x there and is 1.58x here; the tip-block
+commit's ratio was 0.617 and is 0.656, and the history sync's 0.576 and
+0.623. Which part of each difference is the workload and which the code
+was not examined.
+
+**Not applied: the 15%-warn and 25%-fail ratio gates** (item 4,
+"Regressions"): this is the first dedicated-machine run over this
+workload and code, so no earlier one exists to compare it with. Not
+measured by this run: the share of the batch copy in the range figures;
+cold reads; the spike's 1m size; store open, backup and crash recovery;
+memory; bytes written on the Rust side; more than 4 threads, other
+machines and processors, other architectures, operating systems and file
+systems.
+
+**Places amended with this addendum:** the Status line, the note under
+item 4 ("Exit criteria", the row of Phases 2 and 3), the note under item
+22, item 1 of the addendum of 2026-11-21 "Decisions of the project
+owner", the last item of the addendum of 2026-11-24 and the paragraph
+"What this run measures, and what it does not" of the addendum "The
+store's run of record", by dated pointers; ADR-0003 (a Status entry
+"Measured, 2026-11-29", dated pointers on its Status entries of
+2026-11-22 and 2026-11-28, the paragraph "The two sides", "What this does
+not show" and Open points M2 and M3 of its addendum of 2026-11-20, items
+2 and 4 of its addendum of 2026-11-21, and the opening paragraph and
+point 5 of its addendum of 2026-11-28); `docs/bench-ledger.md` (the entry
+of 2026-11-29, and a dated note under the entry of 2026-11-26);
+`docs/PHASE2-EXIT.md`; `docs/PHASE0-EXIT.md` (the D2 row of its decision
+table, point 4 of "Verdict" and the list of what the close defers); the
+project brief (the Status of Phases 2 and 3, and §9 D2); the ADR index;
+the README (`purse-store`'s row); `purse-udb`'s crate documentation (the
+list of tests in `lib.rs` and three notes in crate `txstore`) and the
+header of `crates/purse-udb/tests/measure.rs`.
 
 This addendum records a measurement; it decides nothing.

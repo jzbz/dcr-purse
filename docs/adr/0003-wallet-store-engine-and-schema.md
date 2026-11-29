@@ -58,6 +58,7 @@
   range and commit figures still run the measurement's own composition
   of the transaction-store rows; only input selection and `RandomUTXO`
   run the transaction store's code. M3 is not done and stays owed.*
+  *2026-11-29: M3 made (the Status entry of that date below).*
 - **Raised 2026-11-23, decided 2026-11-24 (project owner):** Decision
   item 5 says its divergences show in nothing a client can read; the
   credit slice found one that does (QUIRKS.md QK-0782), after the same
@@ -73,7 +74,23 @@
   (R4) moves to Phase 7; the two unported VSP host writers (R2) stay a
   recorded divergence; M3's question on handing range batches by value
   stays open until M3's run of record. See "Addendum, 2026-11-28" at the
-  end.
+  end. *(2026-11-29: that run was made, and the question is decided:
+  the batches stay lent; the next entry.)*
+- **Measured, 2026-11-29:** Open point M3 is done. M3's run of record
+  was made on the dedicated machine, on the project owner's word that it
+  was quiet (ADR-0014, addendum "M3's run of record"; bench ledger, entry
+  of 2026-11-29): the same test calling `purse-udb`'s transaction store
+  (`TxStore`) for the writes and the queries, with storebench's call
+  sequence, over a workload with stake, unmined and reorganisation
+  operations. ADR-0014's row for Phases 2 and 3 is met on every clause on
+  the pooled medians: a balance query 17,733 times faster and a range
+  query 1.58 times at their lowest, and none of the 27 figures slower
+  than Go, the worst `IterateTickets` at 0.819 of Go's time.
+  `range_transactions` keeps lending its batches rather than handing
+  them by value (decided, project owner, 2026-11-29, on the range
+  figures that item 2 of the addendum of 2026-11-21, M3, and point 5 of
+  the addendum of 2026-11-28 carry), and the merge-walk change to the
+  range walks is not made. The schema is unchanged.
 - **Date:** 2026-11-19. Drafted before ADR-0013 and revised the same day
   after it, after the owner's statement that performance is a goal, and
   after an adversarial review of the spike; every measurement below is from
@@ -1659,7 +1676,9 @@ lookups, `MarkUsed`, the gap-limit sync, account lookups and
 is therefore the schema, the store and the address manager as built. The
 transaction store's code must be measured again when Phase 3 writes it.
 *Decided 2026-11-21 (project owner): it is measured again as part of
-Phase 3's exit (Open point M3).*
+Phase 3's exit (Open point M3).* *2026-11-29: measured again through the
+transaction store's own functions (M3; ADR-0014, addendum "M3's run of
+record").*
 
 **The same data.** A generator in the test builds a simnet history from a
 fixed seed: 40,000 blocks, the last 300 at the tip, 100,075 wallet
@@ -1795,7 +1814,12 @@ on the Rust side; Windows, macOS and other file systems. *2026-11-26: the
 dedicated machine's figures, with input selection and `RandomUTXO`
 through the transaction store's code: ADR-0014, addendum "The store's
 run of record". The rest of this list still holds, the transaction
-store's own write path and queries (M3) included.*
+store's own write path and queries (M3) included.* *2026-11-29: the
+transaction store's own code, with stake, unmined, stake-invalidation
+and reorganisation operations, measured on the dedicated machine (M3;
+ADR-0014, addendum "M3's run of record"). Coinbase paths, cold reads,
+the 1m size, memory, bytes written on the Rust side and the other
+platforms are still not shown.*
 
 **Open points**, each for the owner, with a recommendation: *All three
 decided as recommended (project owner, 2026-11-21); each is marked, and
@@ -1826,6 +1850,7 @@ the addendum of that date records them.*
   entry of that date): N met at 33,966x for a balance and 1.82x for a
   range query at their lowest, and no figure slower than Go, the worst
   the tip-block commit at 0.617 of Go's time. M2 is settled; M3 is not.*
+  *2026-11-29: M3 made too (M3 below).*
   The several-fold rows are far outside the noise seen here. The commit
   rows, which are bound by the machine's sync time, are the ones a
   dedicated run could move.
@@ -1838,6 +1863,15 @@ the addendum of that date records them.*
   times input selection and `RandomUTXO` through the transaction store's
   code, but its rows and its balance and range queries are still the
   test's own composition, so it does not stand in for this one.*
+  *2026-11-29: done. M3's run of record was made on the dedicated
+  machine, on the project owner's word that it was quiet (ADR-0014,
+  addendum "M3's run of record"; bench ledger, entry of that date): the
+  same test calling `purse-udb`'s `TxStore` with storebench's call
+  sequence, stake, unmined and reorganisation operations in the
+  workload. ADR-0014's row met on every clause on the pooled medians, a
+  balance 17,733 times faster and a range query 1.58 times at their
+  lowest, and no figure slower than Go (the worst, `IterateTickets`, at
+  0.819 of Go's time).*
 
 ## Addendum, 2026-11-21 — R1 to R4 and M1 to M3 accepted, and Phase 2 closed (project owner)
 
@@ -1946,6 +1980,20 @@ added to it.
      the batches are handed by value stays pending until M3's run of
      record, and the merge-walk change to the range walks is not made
      now. When and where that run is made is not decided.)*
+     *2026-11-29: the run of M3 was made on the dedicated machine, on
+     the project owner's word that it was quiet (ADR-0014, addendum
+     "M3's run of record"; bench ledger, entry of that date), and M3 is
+     done. For the batch question, the four range figures, dcrwallet's
+     time over `TxStore`'s, are 1.60x (the last 1,000 blocks, backward),
+     1.58x (1,000 blocks mid-chain, forward), 1.64x (the 100 most recent
+     transactions) and 1.80x (the whole history), Rust's time 0.623,
+     0.634, 0.612 and 0.555 of Go's; no session's below 1.56x; Go's
+     fastest round over Rust's slowest 1.52x, 1.48x, 1.46x and 1.74x.
+     Part of each Rust range figure is the test's deep copy of the lent
+     batches, and the run does not separate its share. Decided, project
+     owner, 2026-11-29: the batches stay lent, not handed by value, as
+     every range clears N = 1.5 on the pooled medians and in every
+     session; the merge-walk change is not made.*
 3. **The store's file name** is `wallet.redb` (ADR-0018 Open point BK1);
    item 5 of the addendum of 2026-11-19 "Decisions of the project owner"
    carries the dated pointer.
@@ -1963,9 +2011,10 @@ added to it.
    Phase 3's exit, when the owner says; *2026-11-24: after the next
    transaction-store slice, M2 above*; *2026-11-26: made, M2 above*);
    the measurement with the
-   transaction store (M3, Phase 3's exit); the large model run and the
-   seed sweep below (the nightly job of item 9, which does not exist); the
-   fuzz soaks (before the store's PARITY row moves to pinned, item 9); the
+   transaction store (M3, Phase 3's exit; *2026-11-29: made, M3
+   above*); the large model run and the seed sweep below (the nightly
+   job of item 9, which does not exist); the fuzz soaks (before the
+   store's PARITY row moves to pinned, item 9); the
    backup's JSON-RPC method (Phase 7), its tool and `restore` (Phase 8)
    and the user documentation (Phase 13). The items it lists as not
    covered without a phase (a sweep of real process kills, cuts of a
@@ -1978,7 +2027,11 @@ added to it.
    selection is now in the measurement, timed through the transaction
    store's code on the dedicated machine (ADR-0014, addendum "The store's
    run of record"), its random choices compared only for the selection
-   of everything; the rest of that list stays not covered.*
+   of everything; the rest of that list stays not covered.* *2026-11-29:
+   stake-invalidation paths are now in the measurement too (M3's
+   disapprovals, through the transaction store's own code; ADR-0014,
+   addendum "M3's run of record"); coinbase paths and the rest stay not
+   covered.*
 5. **The cursor conformance test's guards.** The guards loosened in the
    change that added these records (`MIN_COMPARED_PER_SKIPPED` from ten
    to six, four for the per-record-table corpus where it was five, and
@@ -2099,8 +2152,10 @@ owner", R2 and R4, points 1 to 4 below; and that the M3 question whether
 range batches are handed by value is deferred to M3's run of record,
 point 5. Not every point Phase 3 was to settle is decided: when and
 where M3's run of record is made was not decided, and the batch question
-waits on that run. The text above stays as written, apart from the dated
-pointers added to it.
+waits on that run. *(2026-11-29: when and where were settled by the
+project owner's word that day that the machine was quiet, and the run
+was made: point 5.)* The text above stays as written, apart from the
+dated pointers added to it.
 
 1. **Open point 7: `addr_by_hash` keeps no public keys for 1.0.** As
    built, `purse-store`'s `AddrRow` holds a derived address's account,
@@ -2129,7 +2184,21 @@ pointers added to it.
 5. **M3.** Whether `range_transactions` hands its batches by value stays
    pending until M3's run of record, and the merge-walk change to the
    range walks is not made now. When and where the run of record is made
-   is not decided.
+   is not decided. *(2026-11-29: when and where decided, project owner,
+   2026-11-29: that day, on the bench ledger's machine d1 with nothing
+   else running on it. The run was made (ADR-0014, addendum "M3's run of
+   record"; bench ledger, entry of 2026-11-29). For the batch question,
+   the four range figures, dcrwallet's time over `TxStore`'s, are 1.60x
+   (the last 1,000 blocks, backward), 1.58x (1,000 blocks mid-chain,
+   forward), 1.64x (the 100 most recent transactions) and 1.80x (the
+   whole history), Rust's time 0.623, 0.634, 0.612 and 0.555 of Go's; no
+   session's below 1.56x; Go's fastest round over Rust's slowest 1.52x,
+   1.48x, 1.46x and 1.74x. Part of each Rust range figure is the test's
+   deep copy of the lent batches, and the run does not separate its
+   share. Decided, project owner, 2026-11-29: the batches stay lent,
+   not handed by value, as every range clears N = 1.5 on the pooled
+   medians and in every session; the merge-walk change to the range
+   walks is not made.)*
 
 **Places amended with this addendum:** the Status line; Open point 7 and
 item 3 of the addendum of 2026-11-19 "Decisions of the project owner";

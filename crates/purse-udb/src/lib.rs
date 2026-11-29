@@ -683,6 +683,9 @@
 //!   against dcrwallet on the same workload"). Its small run holds the two
 //!   wallets' canonical exports equal line for line and every timed
 //!   query's answer equal, in every test run; the measured run is ignored.
+//!   It ingests and queries through this crate's transaction store (ADR-0003
+//!   Open point M3, whose run of record is the bench ledger's entry of
+//!   2026-11-29).
 
 #![forbid(unsafe_code)]
 

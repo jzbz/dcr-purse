@@ -69,7 +69,10 @@
 //! `commit/next_address` are the address manager's code, unchanged. Six
 //! figures are new: `commit/tip_block_stake`, `commit/reorg`,
 //! `commit/unmined_insert`, `commit/unmined_remove`, `tickets/unspent` and
-//! `tickets/iterate` (below).
+//! `tickets/iterate` (below). M3's run of record, the first
+//! dedicated-machine run over this workload and code, was made on
+//! 2026-11-29: `docs/bench-ledger.md`, entry of that date, and ADR-0014,
+//! addendum "M3's run of record".
 //!
 //! **The same data on both sides.** A generator builds a simnet wallet
 //! history from a fixed seed, over Zipf-weighted BIP0044 accounts:

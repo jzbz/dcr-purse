@@ -424,7 +424,12 @@
 //!   carrying the record (received time and bytes) would make a range one
 //!   scan with no second lookup, at the cost of moving the bytes out of
 //!   `tx_mined` (keyed for `TxDetails` by hash). Not proposed before the
-//!   measurement ADR-0003 M3 calls for at Phase 3's exit.
+//!   measurement ADR-0003 M3 calls for at Phase 3's exit. *(M3's run of
+//!   record was made on 2026-11-29, the bench ledger's entry of that date:
+//!   the range figures 1.58 to 1.80 times faster than Go's; neither this
+//!   layout nor the merge-walk change is made, and `range_transactions`
+//!   keeps lending its batches rather than handing them by value,
+//!   ADR-0003.)*
 //!
 //! No timed run is part of this slice.
 //!
@@ -633,10 +638,12 @@
 //! transaction share one record read. Each record read copies the record's
 //! bytes, where bbolt's `Get` gives Go a view of the page: a per-output
 //! copy that a borrowed read in `purse-store` would remove (not proposed
-//! before ADR-0003 M3's measurement). An unmined credit's script is cut
-//! from its record at the stored location, where Go decodes the whole
-//! transaction: the same bytes, no decoding (the location was computed
-//! from that transaction, whose prefix the record holds verbatim).
+//! before ADR-0003 M3's measurement; that run was made on 2026-11-29, and
+//! the borrowed read is still not proposed). An unmined credit's script
+//! is cut from its record at the stored location, where Go decodes the
+//! whole transaction: the same bytes, no decoding (the location was
+//! computed from that transaction, whose prefix the record holds
+//! verbatim).
 //! `ForEachUnspentOutpoint` reads no record at all. No timed run is part
 //! of this slice.
 //!
@@ -1418,7 +1425,11 @@
 //! `RandomUTXO` run this module's code; the rest still use the
 //! measurement's own composition of the transaction-store rows, so
 //! measuring this module's write path and queries (ADR-0003 Open point
-//! M3, at Phase 3's exit) is still owed.)*
+//! M3, at Phase 3's exit) is still owed.)* *(M3 made 2026-11-29 on the
+//! dedicated machine: `tests/measure.rs` ingesting and querying through
+//! this module, ADR-0014's row for Phases 2 and 3 met on every clause on
+//! the pooled medians; ADR-0014, addendum "M3's run of record", and the
+//! bench ledger's entry of that date.)*
 //!
 //! *As first written:* once `pk_script_locs` is at the dcroxide pin (it is
 //! since 2026-11-23, dcroxide `1587ca1`): `AddCredit`, the credit

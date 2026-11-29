@@ -22,7 +22,10 @@
 //!   and carries the digests the runner reported;
 //! - the frozen vectors under `tests/data/opvectors` (scripts with Go's
 //!   results and final exports, the first cross-implementation vectors)
-//!   are still what Go produces, and are well formed without Go.
+//!   are still what Go produces, and are well formed without Go
+//!   (`crates/purse-udb/tests/frozen.rs`, `replay_go_corpus_vectors`,
+//!   replays them through the Rust runner, and `go_corpus_scripts_match_go`
+//!   in its `tests/oracle.rs` runs the corpus against Go there).
 //!
 //! `PURSE_OPSCRIPT_RANDOM` sets the number of generated scripts (default
 //! 300); `PURSE_TEST_SEED` reproduces a generated corpus.

@@ -622,6 +622,39 @@ The differential is then:
    without Go; `02-addresses` holds a nested error text, pinning the
    separator.
 
+*As built (2026-11-28; running the corpus and its vectors through the
+Rust runner with a skip list: decided, project owner, 2026-11-28).* Item 3
+holds for four of the six vectors and in part for two:
+`replay_go_corpus_vectors` (`crates/purse-udb/tests/frozen.rs`) replays
+`02-addresses`, `08-unmined`, `16-tolerated-errors` and
+`17-resolution-errors` whole without Go, every record and the final export
+(a checkpoint's record is compared, not its export, which the vector does
+not keep); `12-policies` and `18-wallet-addresses` hold operations the
+Rust runner refuses, so only their records before the refused operation
+are compared (16 and 3), and not their exports: 166 records in all. The
+whole corpus runs against Go in `go_corpus_scripts_match_go`
+(`crates/purse-udb/tests/oracle.rs`): 13 of the 18 scripts whole, 567
+records and every checkpoint and final export equal (`03-locking`'s
+final export once Go's is edited to state QK-0761, its conversion with a
+BIP0044 account sealed by its own passphrase). The Rust runner refuses
+the other five, each named with the operation and the reason in
+`crates/purse-udb/tests/support/gocorpus.rs` (`SKIPPED`), and the test
+checks each refusal without Go, so an entry cannot outlive its reason:
+`09-balances-selection` and `11-multisig` (their random store operations
+carry no `rand` and continue Go's stream after the address manager drew
+from it, which the Rust runner cannot follow, open item 2 and the
+addendum of 2026-11-24), `12-policies` (`udb.set_vsp_host` and
+`udb.set_vsp_pub_key`, not ported, ADR-0003 R2; `udb.needs_migration`,
+ADR-0013), `15-rollback-bookkeeping` (group members that commit their own
+transaction in dcr-purse; addendum "Groups in the Rust runner as one
+store transaction" below) and `18-wallet-addresses` (the wallet package's
+operations, brief Phases 4 and 5). The operations before the refused one
+of each but `15-rollback-bookkeeping` run on both sides with every record
+and the exports equal (67 records). Not compared on the Rust side: the
+operations from the refused one on in `09-balances-selection`,
+`11-multisig`, `12-policies` and `18-wallet-addresses` (the last holds
+the `wallet.*` operations), and those exports.
+
 ## Consequences
 
 - Phase 3's operation-script differential has its Go half: a corpus that
@@ -629,6 +662,16 @@ The differential is then:
   whole vocabulary, and generated scripts) and six frozen vectors. The same
   scripts can build the wallet shapes ADR-0013 Open point 6 (Proposed;
   *decided as proposed, project owner, 2026-11-22*) assigns to them.
+  *As built (2026-11-28): the Rust side runs the corpus and the vectors as
+  the note under section 6, item 3 records: 13 scripts whole, the part
+  before the refused operation of four more, `15-rollback-bookkeeping`
+  through its own tests and Go's frozen results; four vectors replay whole
+  and two up to the refused operation. Phase 3's own differential is the
+  `purse-udb` corpus (`crates/purse-udb/tests/data/opscripts`), its
+  generated families and their frozen sets, which run every address
+  manager and transaction store operation; the Phase 0 corpus adds to it,
+  and does not cover the `wallet.*` operations, which wait for Phases 4
+  and 5.*
 - Coin selection (`MakeInputSource`, `RandomUTXO`) is testable byte for
   byte, given a Rust store that consumes the stream as Go does (spec 04
   §5.1).
@@ -725,7 +768,8 @@ rest"):
    Rust runner reproduces them.
 4. *Freezing `15-rollback-bookkeeping` as a vector* waits until the Rust
    runner exists, since the vector pins the results of item 2 that the Rust
-   side will not match.
+   side will not match. *Done 2026-11-28 (addendum "Groups in the Rust
+   runner as one store transaction", last paragraph).*
 
 Open items 1 to 5 above stand as open.
 
@@ -833,8 +877,9 @@ setting or removing a passphrase, and `RenameAccount`; QK-0790, an account read 
 staying cached; QK-0791, a rolled-back SLIP0044 upgrade), all under
 decision item 2 above. Corpus script `15-rollback-bookkeeping` is refused
 as written, for its passphrase-change and conversion members; Go's results
-of it are asserted live, and the script without those four groups runs on
-both sides, equal but for the one recorded divergence. The Phase 0 corpus
+of it are asserted live (and, since 2026-11-28, from a frozen copy, last
+paragraph), and the script without those four groups runs on both sides,
+equal but for the one recorded divergence. The Phase 0 corpus
 scripts whose groups hold address manager operations and no refused member
 (`01-accounts`, `02-addresses`, `16-tolerated-errors`,
 `17-resolution-errors`) run on both sides with every record and the
@@ -859,10 +904,25 @@ Decision item 4 deferred freezing `15-rollback-bookkeeping` as a vector
 until the Rust runner existed. It exists, refuses the script as written,
 and the test above asserts Go's results only when the oracle runs. Whether
 to freeze Go's results of the script (and of the script without its
-refused groups) so that the pin also holds without Go: *pending owner*.
-Recommendation: freeze them with the next regeneration of the corpus
-vectors, with the refusal and the one divergent record asserted by the
-replay.
+refused groups) so that the pin also holds without Go: *decided, project
+owner, 2026-11-28: frozen, with the refusal and the one divergent record
+asserted by the replay.* Go's records of both scripts are frozen in
+`crates/purse-udb/tests/data/go_corpus15_vectors.txt` (2 scripts, 66
+records: 35 and 31), with the digests of Go's final export of each and,
+for the script without the refused groups, the covered digests
+(`covered_digest`) of Go's export at each of its two checkpoints and at
+the end. `replay_go_corpus_15_vectors` (`crates/purse-udb/tests/frozen.rs`)
+checks without Go that the Rust runner refuses the script at its first
+group, that Go's records show the memory its manager keeps after the
+rolled-back groups (the assertions `go_corpus_15_is_a_pinned_divergence`
+makes against Go, shared in `crates/purse-udb/tests/support/gocorpus.rs`),
+and that the script without those groups gives every record of Go's but
+`AccountHasPassphrase` after the rolled-back `SetAccountPassphrase` (Go:
+set and unlocked; dcr-purse: none), which it asserts on both sides, and
+Go's exports at both checkpoints and at the end.
+`regenerate_go_corpus_15_vectors` rewrites the file from the oracle after
+the same checks against Go's live results and exports, and reproduces it
+byte for byte.
 
 ## Addendum, 2026-11-27 — A block count for `store.extend_main_chain`
 

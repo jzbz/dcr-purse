@@ -145,6 +145,13 @@
 //! holds `store.extend_main_chain`'s `count` (ADR-0002, addendum
 //! 2026-11-27), with which the ticket shapes reach maturity and expiry, to
 //! the plain calls it stands for.
+//!
+//! The Phase 0 Go corpus (`crates/purse-export-check/tests/data/opscripts`,
+//! ADR-0002 section 6, item 3) runs too, `go_corpus_scripts_match_go`:
+//! every script the Rust runner takes, whole, and the part before the
+//! refused operation of each script it refuses (`support::gocorpus`,
+//! `SKIPPED`, with a reason each), but `15-rollback-bookkeeping`, which
+//! `tests/groups.rs` and `tests/frozen.rs` pin.
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -165,6 +172,7 @@ use support::generator::{
     CHANGE_OPS, GEN_OPS, PASS_OPS, Shape, WATCH_OPS, change_kind, generate, generate_change,
     generate_passphrase, generate_watching, watch_kind,
 };
+use support::gocorpus::{GO15, SKIPPED, check_refusal, go_corpus, prefix, skipped};
 use support::runner::auxops::AUX_OPS;
 use support::runner::{self, SUPPORTED};
 use support::scratch;
@@ -191,6 +199,157 @@ fn hand_written_scripts_match_go() {
         }
         let n = differential(&mut o, &name, &script).len();
         eprintln!("{name}: {n} operations equal");
+    }
+}
+
+/// The Phase 0 Go corpus (`crates/purse-export-check/tests/data/opscripts`,
+/// ADR-0002 section 6, item 3) through the live differential. Every script
+/// the Rust runner takes runs on both sides, every record, checkpoint
+/// export and final export equal; `03-locking` converts its wallet with a
+/// BIP0044 account sealed by its own passphrase, so its final export is
+/// compared after Go's is edited to state that one recorded divergence
+/// (QK-0761, [`state_conversion_removes_account_key`]). The scripts the
+/// Rust runner refuses are named, each with the operation it refuses and
+/// the reason, in `support::gocorpus::SKIPPED`: the runner must still
+/// refuse each there (checked without Go), so the list cannot outlive the
+/// reason, and the operations before the refused one run on both sides,
+/// but for `15-rollback-bookkeeping`, which its own tests run
+/// (`tests/groups.rs`, `tests/frozen.rs`).
+#[test]
+fn go_corpus_scripts_match_go() {
+    let corpus = go_corpus();
+    assert_eq!(corpus.len(), 18, "the Phase 0 Go corpus");
+    for s in SKIPPED {
+        assert!(
+            corpus.iter().any(|(n, _)| n == s.name),
+            "skipped {} is not in the Go corpus",
+            s.name
+        );
+    }
+    for (name, script) in &corpus {
+        let dir = scratch("go-corpus");
+        let run = runner::run(script, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        match (skipped(name), run) {
+            (Some(s), Err(e)) => check_refusal(s, &e),
+            (Some(s), Ok(_)) => panic!("{name} runs now; take it off the skip list ({})", s.reason),
+            (None, Err(e)) => panic!("{name}: Rust runner: {e}"),
+            (None, Ok(_)) => {}
+        }
+    }
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let (mut whole, mut ops, mut before) = (0, 0, 0);
+    for (name, script) in &corpus {
+        match skipped(name) {
+            Some(s) if s.name == GO15 => {}
+            Some(s) => {
+                let n = differential(&mut o, name, &prefix(script, s.at)).len();
+                eprintln!(
+                    "{name}: refused at op {} ({}); the {n} before it equal",
+                    s.at, s.reason
+                );
+                before += n;
+            }
+            None if name == "03-locking" => {
+                let n = differential_stating(&mut o, name, script, |go, rust| {
+                    state_conversion_removes_account_key(go, rust, "2");
+                });
+                eprintln!("{name}: {n} operations equal, the export but QK-0761");
+                whole += 1;
+                ops += n;
+            }
+            None => {
+                let n = differential(&mut o, name, script).len();
+                eprintln!("{name}: {n} operations equal");
+                whole += 1;
+                ops += n;
+            }
+        }
+    }
+    eprintln!(
+        "Go corpus: {whole} scripts, {ops} operations equal; {before} operations before the \
+         refusals of {} more",
+        SKIPPED.len() - 1
+    );
+    assert_eq!(whole + SKIPPED.len(), corpus.len());
+    // The counts PARITY.md and ADR-0002 record.
+    assert_eq!((whole, ops, before), (13, 567, 67), "Go corpus counts");
+}
+
+/// [`support::compare::differential`] for a script whose final exports
+/// differ by a recorded divergence: every record and checkpoint export is
+/// compared, then the final exports once `state` has edited Go's to state
+/// the divergence (and checked it). Returns the number of records.
+fn differential_stating(
+    o: &mut purse_testutil::Oracle,
+    what: &str,
+    script: &Value,
+    state: impl Fn(&mut purse_export_check::Export, &purse_export_check::Export),
+) -> usize {
+    use support::compare::{check_record, compare_checkpoints, compare_parsed, go_checkpoints};
+    let dir = scratch("diff-stating");
+    let (go, go_pe) = go_run(o, script, &dir.join("go"));
+    let rust = runner::run(script, &dir.join("rust"))
+        .unwrap_or_else(|e| panic!("{what}: Rust runner: {e}"));
+    assert_eq!(go.len(), rust.results.len(), "{what}: record count");
+    for (g, r) in go.iter().zip(&rust.results) {
+        check_record(what, g, r);
+    }
+    compare_checkpoints(
+        what,
+        &go_checkpoints(&go, &dir.join("go")),
+        &rust.checkpoints,
+    );
+    let mut go_ex = purse_export_check::parse(&go_pe).expect("Go export");
+    let rust_ex = purse_export_check::parse(&rust.export).expect("Rust export");
+    state(&mut go_ex, &rust_ex);
+    compare_parsed(what, &go_ex, &rust_ex);
+    let _ = std::fs::remove_dir_all(&dir);
+    go.len()
+}
+
+/// States QK-0761 (ADR-0012 Rules 6 and 11; PARITY.md, `purse-udb`) in
+/// Go's export `go` of a converted wallet: the BIP0044 account `num`,
+/// sealed by its own passphrase, keeps its private key in Go's file and
+/// has none in dcr-purse's (`rust`, its `encpriv` the empty value `_`).
+/// Checks that, then puts dcr-purse's empty value in Go's record and
+/// removes Go's `[privcheck]` verdict for the account, which dcr-purse's
+/// exporter, holding no sealed key, does not write.
+fn state_conversion_removes_account_key(
+    go: &mut purse_export_check::Export,
+    rust: &purse_export_check::Export,
+    num: &str,
+) {
+    let account = num.parse().expect("an account number");
+    let (go_priv, go_kdf, _) = account_record(go, account);
+    let (rust_priv, rust_kdf, _) = account_record(rust, account);
+    assert_eq!(rust_priv, "_", "dcr-purse's account {num} encpriv");
+    assert_ne!(go_priv, "_", "Go's account {num} encpriv");
+    assert!(
+        go_kdf.iter().all(Option::is_some),
+        "account {num}'s own passphrase"
+    );
+    assert_eq!(rust_kdf[1..], go_kdf[1..], "time, memory, threads");
+    for sec in &mut go.sections {
+        match sec.name.as_str() {
+            "accounts" => {
+                for r in &mut sec.records {
+                    let ty = &sec.types[r.ty];
+                    if ty.name == "account" && r.values[ty.field_index("num").expect("num")] == num
+                    {
+                        let f = ty.field_index("encpriv").expect("encpriv");
+                        r.values[f].clone_from(&rust_priv);
+                    }
+                }
+            }
+            "privcheck" => sec.records.retain(|r| {
+                let ty = &sec.types[r.ty];
+                !(ty.name == "acctok" && r.values[ty.field_index("num").expect("num")] == num)
+            }),
+            _ => {}
+        }
     }
 }
 
@@ -1394,25 +1553,7 @@ fn a_conversion_removes_keys_bip0044_account_passphrases_seal() {
         assert_ne!(account_record(ex, 0x8000_0000).0, "_");
     }
     // Otherwise the exports are equal.
-    for sec in &mut go_ex.sections {
-        match sec.name.as_str() {
-            "accounts" => {
-                for r in &mut sec.records {
-                    let ty = &sec.types[r.ty];
-                    if ty.name == "account" && r.values[ty.field_index("num").expect("num")] == "1"
-                    {
-                        let f = ty.field_index("encpriv").expect("encpriv");
-                        r.values[f].clone_from(&rust_priv);
-                    }
-                }
-            }
-            "privcheck" => sec.records.retain(|r| {
-                let ty = &sec.types[r.ty];
-                !(ty.name == "acctok" && r.values[ty.field_index("num").expect("num")] == "1")
-            }),
-            _ => {}
-        }
-    }
+    state_conversion_removes_account_key(&mut go_ex, &rust_ex, "1");
     support::compare::compare_parsed("QK-0761, QK-0766", &go_ex, &rust_ex);
 }
 

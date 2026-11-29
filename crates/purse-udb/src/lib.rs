@@ -590,7 +590,8 @@
 //!   (QK-0733, QK-0790, QK-0791); the Phase 0 Go corpus script
 //!   `15-rollback-bookkeeping`, refused as written for its
 //!   `ChangePassphrase` and `ConvertToWatchingOnly` members and pinned
-//!   without them; the Go corpus scripts `01-accounts`, `02-addresses`,
+//!   without them (its Go results also frozen, below); the Go corpus
+//!   scripts `01-accounts`, `02-addresses`,
 //!   `16-tolerated-errors` and `17-resolution-errors`, equal; the
 //!   refused members, and the tolerances refused where dcr-purse returns
 //!   an error and Go panics (QK-0039, QK-0763; QK-0765 pinned); and
@@ -610,6 +611,28 @@
 //!   in an `update` group that commits and in one that rolls back, equal
 //!   to the plain calls it stands for and to Go
 //!   (`extend_count_in_a_group_is_plain_extends`).
+//! - The Phase 0 Go corpus (`crates/purse-export-check/tests/data/opscripts`,
+//!   ADR-0002 section 6, item 3): `go_corpus_scripts_match_go`
+//!   (`tests/oracle.rs`) runs 13 of its 18 scripts on both sides, every
+//!   record and the exports equal (`03-locking`'s final export once Go's is
+//!   edited to state QK-0761). The Rust runner refuses the other five, each
+//!   named with the operation it refuses and the reason
+//!   (`tests/support/gocorpus.rs`, `SKIPPED`): random store operations
+//!   without `rand` after the address manager drew (`09-balances-selection`,
+//!   `11-multisig`), the VSP host writers and `NeedsMigration`, which are
+//!   not ported (`12-policies`), group members that commit their own
+//!   transaction (`15-rollback-bookkeeping`, above) and the wallet
+//!   package's operations (`18-wallet-addresses`); the test checks each
+//!   refusal without Go, and the operations before the refused one of each
+//!   but `15-rollback-bookkeeping` run equal. `tests/frozen.rs` replays
+//!   `purse-export-check`'s six frozen vectors of the corpus through the
+//!   Rust runner (`replay_go_corpus_vectors`: four whole, records and final
+//!   export, and `12-policies` and `18-wallet-addresses` up to the refused
+//!   operation, records only), and Go's frozen results of
+//!   `15-rollback-bookkeeping` and of the script without its refused
+//!   groups (`go_corpus15_vectors.txt`, `replay_go_corpus_15_vectors`: the
+//!   refusal, Go's memory after the rolled-back groups, and the rest's
+//!   records and exports, its one divergent record asserted).
 //! - The wallet shapes (Phase 3 audit, WB9): the hand-written scripts
 //!   `42-shape-accounts` to `59-shape-combined-testnet3`, one per shape and
 //!   network (at least 100 accounts with gaps, both branches synced, xpub

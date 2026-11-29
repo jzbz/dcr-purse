@@ -218,6 +218,13 @@ var RepoTable = Table{
 			Note:       "the wallet shapes of opscripts (42 on) each followed by its udb-level sweep (tests/support/sweep.rs); the swept scripts are kept as digests and derived again by the replay",
 		},
 		{
+			Crate: "purse-udb", Files: []string{"go_corpus15_vectors.txt"},
+			Kind: KindGoGenerated, Commands: []string{"oprunner"},
+			Regenerate: "PURSE_UDB_REGEN=1 PURSE_REQUIRE_ORACLE=1 cargo test -p purse-udb --test frozen -- --ignored regenerate_go_corpus_15_vectors",
+			PinCheck:   "crates/purse-udb/tests/frozen.rs `replay_go_corpus_15_vectors`",
+			Note:       "Go's results of the Phase 0 Go corpus script 15-rollback-bookkeeping (crates/purse-export-check/tests/data/opscripts), which the Rust runner refuses, and of the script without its refused groups, with the covered digests of the second's exports",
+		},
+		{
 			Crate: "purse-udb", Files: []string{"opscripts/*.json"},
 			Kind: KindSelf,
 			Note: "operation scripts written by hand: the inputs of addrmgr_opvectors.txt, not outputs of Go",

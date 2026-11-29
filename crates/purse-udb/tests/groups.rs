@@ -32,7 +32,8 @@
 //!   their own (`groups::ITS_OWN_TRANSACTION`); Go's results show its
 //!   memory after each rolled-back group; and the script without those
 //!   groups runs on both sides, equal but for the rolled-back
-//!   `SetAccountPassphrase`.
+//!   `SetAccountPassphrase`. The same is checked without Go from Go's
+//!   frozen results (`tests/frozen.rs`, `replay_go_corpus_15_vectors`).
 //! - `go_corpus_group_scripts_match_go`: the Go corpus scripts
 //!   `01-accounts`, `02-addresses`, `16-tolerated-errors` and
 //!   `17-resolution-errors`, whose groups hold address manager operations,
@@ -81,13 +82,16 @@
 mod support;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
-use purse_testutil::serde_json::{self, Value, json};
+use purse_testutil::serde_json::{Value, json};
 use purse_testutil::{SplitMix64, oracle_or_skip};
 use support::compare::{
     check_privcheck, check_record, comparable, compare_exports, covered_digest, differential,
     go_run,
+};
+use support::gocorpus::{
+    GO15, GO15_REST_DIVERGENT, check_go15, check_go15_rest_divergence, check_refusal,
+    go_corpus_script, go15_rest, skipped,
 };
 use support::ptrgen::{PTR_MEMBERS, generate_ptr};
 use support::txgen::counts_after_unspent_writes;
@@ -684,103 +688,45 @@ fn compare_exports_rust(what: &str, a: &str, b: &str) {
     );
 }
 
-/// The Phase 0 Go corpus script `name` (`crates/purse-export-check`).
-fn go_corpus(name: &str) -> Value {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../purse-export-check/tests/data/opscripts")
-        .join(format!("{name}.json"));
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
-    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{name}: {e}"))
-}
-
-/// Whether `op` is a group holding a member the Rust runner refuses
-/// because it commits a transaction of its own.
-fn holds_its_own_transaction(op: &Value) -> bool {
-    matches!(op["op"].as_str(), Some("update" | "view"))
-        && op["ops"].as_array().is_some_and(|m| {
-            m.iter().any(|x| {
-                runner::groups::ITS_OWN_TRANSACTION.contains(&x["op"].as_str().unwrap_or_default())
-            })
-        })
-}
-
 /// Go corpus script `15-rollback-bookkeeping` (QK-0733; ADR-0002, decision
 /// by the project owner of 2026-11-19, items 2 and 4; PARITY.md,
 /// `purse-udb`, "Groups"). The Rust runner refuses it as written: its
 /// first group holds `ChangePassphrase`, which in dcr-purse commits a
 /// transaction of its own and cannot share the group's. Go's results show
-/// its memory after the rolled-back groups: the old private passphrase
-/// refused and the rolled-back new one accepted, an account passphrase
-/// reported that its store does not hold, and a wallet reported
-/// watching-only that is not, until a reopen; its imported voting account
-/// and block do not outlive their groups. Without the four groups that
-/// hold `ChangePassphrase` or `ConvertToWatchingOnly`, the script runs on
-/// both sides, every record equal but the account passphrase after the
-/// rolled-back `SetAccountPassphrase`, and the checkpoint and final exports
-/// equal.
+/// its memory after the rolled-back groups (`support::gocorpus::check_go15`):
+/// the old private passphrase refused and the rolled-back new one
+/// accepted, an account passphrase reported that its store does not hold,
+/// and a wallet reported watching-only that is not, until a reopen; its
+/// imported voting account and block do not outlive their groups. Without
+/// the four groups that hold `ChangePassphrase` or
+/// `ConvertToWatchingOnly`, the script runs on both sides, every record
+/// equal but the account passphrase after the rolled-back
+/// `SetAccountPassphrase`, and the checkpoint and final exports equal.
+/// `replay_go_corpus_15_vectors` (`tests/frozen.rs`) checks the same from
+/// Go's frozen results without Go.
 #[test]
 fn go_corpus_15_is_a_pinned_divergence() {
-    let s = go_corpus("15-rollback-bookkeeping");
+    let s = go_corpus_script(GO15);
     let dir = scratch("go-corpus-15");
     let refused = runner::run(&s, &dir.join("rust")).expect_err("the Rust runner refuses it");
-    assert!(
-        refused.starts_with("op 2: mgr.change_passphrase in update:"),
-        "{refused}"
-    );
-    let ops = s["ops"].as_array().expect("ops");
-    let kept: Vec<Value> = ops
-        .iter()
-        .filter(|o| !holds_its_own_transaction(o))
-        .cloned()
-        .collect();
-    assert_eq!(
-        ops.len() - kept.len(),
-        4,
-        "the groups the Rust runner refuses"
-    );
-    let mut rest = s.clone();
-    rest["ops"] = Value::Array(kept);
+    check_refusal(skipped(GO15).expect("15 is skipped"), &refused);
+    let rest = go15_rest(&s);
     let rust = runner::run(&rest, &dir.join("rust-rest")).expect("the rest runs");
-    // After the rolled-back SetAccountPassphrase (op 10 of the rest).
-    let has = 11;
+    let has = GO15_REST_DIVERGENT;
     assert_eq!(rust.results[has]["op"], "mgr.account_has_passphrase");
     assert_eq!(
-        rust.results[has]["ok"],
-        json!({"has": false, "unlocked": false})
+        outcome(&rust.results[has]),
+        json!({"ok": {"has": false, "unlocked": false}})
     );
     let Some(mut o) = oracle_or_skip("oprunner") else {
         let _ = std::fs::remove_dir_all(&dir);
         return;
     };
     let (go, _) = go_run(&mut o, &s, &dir.join("go"));
-    let at = |i: usize| outcome(&go[i]);
-    let passphrase = json!({"err": {"kind": "Passphrase", "text": "invalid passphrase"}});
-    // The rolled-back private passphrase change: Go refuses the old one
-    // and accepts the new one until a reopen.
-    assert_eq!(at(6), passphrase, "{}", go[6]);
-    assert_eq!(at(7), json!({"ok": null}), "{}", go[7]);
-    assert_eq!(at(11), json!({"ok": null}), "after the reopen: {}", go[11]);
-    // The rolled-back account passphrase.
-    assert_eq!(
-        at(13),
-        json!({"ok": {"has": true, "unlocked": true}}),
-        "{}",
-        go[13]
-    );
-    // The rolled-back voting account and block follow the store.
-    assert_eq!(at(15), json!({"ok": 2_147_483_647}), "{}", go[15]);
-    assert_eq!(go[16]["err"]["kind"], "NotExist", "{}", go[16]);
-    assert_eq!(go[18]["ok"]["height"], 0, "{}", go[18]);
-    // The rolled-back conversion: watching-only until a reopen.
-    assert_eq!(at(24), json!({"ok": true}), "{}", go[24]);
-    assert_eq!(go[26]["err"]["kind"], "WatchingOnly", "{}", go[26]);
-    assert_eq!(at(29), json!({"ok": false}), "after the reopen: {}", go[29]);
+    check_go15(&go);
     // The rest: every record equal but the account passphrase.
     let go_rest = differential_but(&mut o, &rest, &[has]);
-    assert_eq!(
-        outcome(&go_rest[has]),
-        json!({"ok": {"has": true, "unlocked": true}})
-    );
+    check_go15_rest_divergence(&go_rest[has], &rust.results[has]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -826,7 +772,7 @@ fn go_corpus_group_scripts_match_go() {
         "16-tolerated-errors",
         "17-resolution-errors",
     ] {
-        let n = differential(&mut o, name, &go_corpus(name)).len();
+        let n = differential(&mut o, name, &go_corpus_script(name)).len();
         eprintln!("Go corpus {name}: {n} operations equal");
     }
 }

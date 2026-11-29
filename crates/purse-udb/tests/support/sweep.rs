@@ -22,9 +22,11 @@
 //! runner's, which needs no oracle. Every read is an operation the
 //! vocabulary already has (ADR-0002 section 2).
 //!
-//! This is the sweep at the level of `wallet/udb`. The sweep of the
-//! `wallet`-level query methods that the brief's Phase 3 exit names is not
-//! here: its placement is pending (Phase 3 audit, question Q1).
+//! This is the sweep at the level of `wallet/udb`, which Phase 3 keeps
+//! over every shape. The sweep of the `wallet`-level query methods that
+//! the brief's Phase 3 exit names is not here: it is placed at Phase 5's
+//! exit, its thin wrappers optionally at Phase 4 (Phase 3 audit, question
+//! Q1: decided, project owner, 2026-11-28).
 
 #![allow(
     clippy::arithmetic_side_effects,

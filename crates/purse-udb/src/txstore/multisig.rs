@@ -16,7 +16,9 @@
 //! the transaction hash, always the key's, and the stale spender bytes
 //! QK-0055 describes, which no reader shows while the output is unspent;
 //! neither is stored. A spend or an unspend clears the stake-tree flag, as
-//! Go's do (QK-0054, reproduced; pending owner). QK-0734's fix marks a
+//! Go's do (QK-0054, reproduced until its disposition in Phase 7:
+//! decided, project owner, 2026-11-28, crate `txstore`, choice 12).
+//! QK-0734's fix marks a
 //! revalidated transaction's records mined and spent again (`mark_mined`,
 //! `mark_spent`; QK-0789, the re-marking kept: decided, project owner,
 //! 2026-11-25, crate `txstore`, choice 13).

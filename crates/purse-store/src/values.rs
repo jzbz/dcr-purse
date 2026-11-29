@@ -1313,8 +1313,11 @@ pub struct MultisigSpender {
 /// (`wallet/multisig.go:38-90` reads the spender only when the spent flag
 /// is set). The stake-tree flag is kept apart from the spent flag, so that
 /// both dcrwallet's outcome (its spend and unspend clear the stake-tree
-/// bit, QK-0054) and the corrected one can be written; which the
-/// transaction store writes is decided with it in Phase 3.
+/// bit, QK-0054) and the corrected one can be written. The transaction
+/// store writes dcrwallet's outcome until QK-0054's disposition, which
+/// moves with the oracle run of `redeemmultisigouts` to Phase 7, when
+/// that RPC is ported (decided, project owner, 2026-11-28; `purse-udb`'s
+/// crate `txstore`, choice 12; ADR-0003, addendum of 2026-11-28, point 3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MultisigOutRow {
     /// HASH160 of the redeem script.

@@ -69,7 +69,8 @@
 //! - a count of the `unspent` table in an `update` group: the base
 //!   scripts' groups hold no counter, and the members added here are no
 //!   counter either, so the sequence of QK-0003 (crate `txstore`, choice
-//!   15, pending owner) never arises (`counts_after_unspent_writes` is
+//!   15, the exclusion kept: decided, project owner, 2026-11-28) never
+//!   arises (`counts_after_unspent_writes` is
 //!   empty for every script; checked by
 //!   `process_transaction_record_scripts_avoid_the_pinned_sequences`).
 //!

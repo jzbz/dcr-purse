@@ -121,7 +121,8 @@ fn count_script() -> Value {
 }
 
 /// QK-0003 in the differential (PARITY.md, `purse-udb` transaction store,
-/// item (26); crate `txstore`, choice 15, pending owner): in one `update`
+/// item (26); crate `txstore`, choice 15, this pin and the generators'
+/// exclusion kept: decided, project owner, 2026-11-28): in one `update`
 /// group, a member counting the `unspent` table after a member that wrote
 /// it. Go's `UnspentOutputCount` and `MakeInputSource` read bbolt's
 /// `KeyN`, which counts the committed pages, so Go answers with the count

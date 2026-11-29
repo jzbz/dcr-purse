@@ -223,8 +223,11 @@ impl<'a> OpenOptions<'a> {
     /// was corrupted outside redb; with it, such corruption is an error.
     ///
     /// The store never turns it on by itself for an open of the wallet's
-    /// own store: whether the wallet does is decided in Phase 3 (ADR-0003,
-    /// addendum "Decisions of the project owner", item 6). The backup
+    /// own store. Whether the wallet does was placed in Phase 3 (ADR-0003,
+    /// addendum "Decisions of the project owner", item 6); re-placed,
+    /// decided, project owner, 2026-11-28: the wallet crate makes the call
+    /// in Phase 4/5, where it opens its store, off by default (ADR-0003,
+    /// addendum of 2026-11-28, point 2). The backup
     /// verify path always opens its copy of a file handed in from outside
     /// with it ([`crate::backup`], ADR-0018 Decision item 6). (After an
     /// unclean shutdown redb repairs the file on open whatever this says.)

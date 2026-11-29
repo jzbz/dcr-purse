@@ -4,8 +4,9 @@
 // Use of this source code is governed by an ISC license that can be found in
 // the LICENSE file.
 
-//! Upstream tests of dcrwallet at the parity pin that the address manager
-//! reaches so far, ported:
+//! Upstream tests of dcrwallet at the parity pin that reach the address
+//! manager and the auxiliary records, ported (the transaction store's are
+//! in `tests/txstore.rs`):
 //!
 //! - `wallet/udb/cointype_test.go` `TestCoinTypes`;
 //! - `wallet/udb/addressmanager_test.go` `testManagerAPI` (`testLocking`,

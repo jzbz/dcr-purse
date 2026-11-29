@@ -13,6 +13,9 @@
 - **Built, 2026-11-26:** BK4, the transaction tables' consistency check,
   run by `verify_backup`; one open point, BK7 (where the check lives),
   pending owner. See "Addendum, 2026-11-26" at the end.
+- **Decided, 2026-11-28 (project owner):** BK7 as built; `purse-store`'s
+  `WriteTx` checks kept as built; the spent credit's spender block a
+  recorded divergence. See the dated notes in "Addendum, 2026-11-26".
 - **Date:** 2026-11-19
 
 ## Context
@@ -1239,8 +1242,9 @@ backup of it, with `txstore::verify_backup`.
   next member runs. The checks run after every member on the group's
   transaction: on an `update` group's write transaction, with every
   write of the group so far, through `purse-store`'s `WriteTx::check_rows`,
-  `check_chain`, `check_records` (added for this; the bodies are those
-  of the `ReadTx` checks, shared through one macro each) and
+  `check_chain`, `check_records` (added for this, for tests; the bodies
+  are those of the `ReadTx` checks, shared through one macro each; kept
+  as built: decided, project owner, 2026-11-28) and
   `check_tx_tables`, and `txstore::check_decoded` over the same
   transaction; the member whose untolerated error ends the group is
   checked too, so a state a rollback removes is still checked. After the
@@ -1338,7 +1342,8 @@ backup of it, with `txstore::verify_backup`.
   shows the one difference that follows (a spender mined again at that
   height in another block: Go's `Spender` fails with `IO`, dcr-purse's
   answers; the export names a different spender block), recorded in
-  PARITY.md, pending owner.
+  PARITY.md, pending owner; *kept as a recorded divergence: decided,
+  project owner, 2026-11-28*.
   `a_funder_s_block_revalidated_over_a_twice_credited_funder_matches_go`
   runs the two revalidated states above, the runner's checks after every
   operation: every record equal before the queries, and every query but
@@ -1406,4 +1411,8 @@ the commit, unrecorded.
   `purse-store` would add `dcroxide-wire` and `dcroxide-stake` to its
   dependencies. Recommended: accept as built; the alternative of a
   `purse-store` check that decodes transactions is the one to revisit if
-  the tool should depend on `purse-store` alone.
+  the tool should depend on `purse-store` alone. *Decided (project owner,
+  2026-11-28): as built. `purse-store`'s thirteen invariants are checked
+  by its `verify_backup`, `purse-udb`'s decoded checks reach the verify
+  path through `verify_backup_with`, and the full check is
+  `txstore::verify_backup`.*

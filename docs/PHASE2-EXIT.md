@@ -320,7 +320,7 @@ the measurement with Phase 3's transaction store (M3) is not made.*
 | The schema for the wallet's hot paths, with order that reaches a client kept | built (ADR-0003 Decision items 2 to 4 and its addenda) |
 | Versioning, migrations, refusal of a newer store, a fixture per released version | built (clause 4); no version released yet |
 | Main-chain headers and filters by height, detached ones by hash; tables not merged | built (ADR-0003, addendum "Chain tables keyed by height, as built") |
-| The records ADR-0003 Decision item 2 has Phase 2 add (multisig, voting accounts, VSP, agenda and treasury, spec 05's aux buckets; imported keys and scripts) | built in schema version 1 (ADR-0003, addendum "The remaining records, as built"). Open points R1 to R4 await the owner. *R1 to R4 decided as recommended (project owner, 2026-11-21; R4: QK-0054 decided in Phase 3 with an oracle run).* The multisig records are checked against bbolt's order only, not against dcrwallet's udb (Phase 3) |
+| The records ADR-0003 Decision item 2 has Phase 2 add (multisig, voting accounts, VSP, agenda and treasury, spec 05's aux buckets; imported keys and scripts) | built in schema version 1 (ADR-0003, addendum "The remaining records, as built"). Open points R1 to R4 await the owner. *R1 to R4 decided as recommended (project owner, 2026-11-21; R4: QK-0054 decided in Phase 3 with an oracle run).* *(R4's run and decision moved to Phase 7, when the RPC is ported, the store reproducing Go until then: decided, project owner, 2026-11-28.)* The multisig records are checked against bbolt's order only, not against dcrwallet's udb (Phase 3) |
 | The snapshot copy, backup record and verify path of ADR-0018 | built as library functions (ADR-0018, addendum "The `purse-store` part, as built"). Open points BK1 to BK6 await the owner. *BK1 to BK6 decided as recommended (project owner, 2026-11-21; ADR-0018, addendum of that date).* The JSON-RPC method and the tool are Phases 7 and 8 |
 | The store's file name, other than `wallet.db`, "fixed here" | **proposed, not fixed:** `wallet.redb` (`purse_store::STORE_FILE_NAME`), ADR-0018, addendum "The `purse-store` part, as built", Open point BK1, awaiting the owner. *Fixed 2026-11-21 (project owner): `wallet.redb` (ADR-0018, addendum of that date, item 1).* |
 | `purse-boltread` | a test utility since 2026-11-18 (ADR-0013); not a Phase 2 gate |
@@ -359,12 +359,17 @@ point of items 1 and 2 as recommended and closed Phase 2 on these terms
    phase named:
    - the multisig records' differential against dcrwallet's udb, and the
      oracle run of `redeemmultisigouts` that decides QK-0054 (R4): Phase 3;
+     *the differential built 2026-11-24 (`36-txstore-multisig` and the
+     generated commitment and multisig scripts; PARITY.md); the run of
+     `redeemmultisigouts` and QK-0054's decision moved to Phase 7, when
+     the RPC is ported, the store reproducing Go until then (decided,
+     project owner, 2026-11-28; crate `txstore`, choice 12);*
    - the transaction tables' consistency check, and `verify_backup`
      running it (BK4): Phase 3; *built 2026-11-26 (ADR-0018, addendum of
      that date): `purse-store`'s `ReadTx::check_tx_tables`, which
      `verify_backup` runs, and `purse-udb`'s decoded part with
      `txstore::verify_backup`; where the check lives is BK7, pending
-     owner;*
+     owner;* *BK7 decided as built (project owner, 2026-11-28; ADR-0018);*
    - input selection itself, whose draws clause 3 checks only as the set
      of outputs dcrwallet may choose: Phase 3;
    - the dedicated-machine run (M2): before Phase 3's exit, together with

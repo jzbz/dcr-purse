@@ -3,6 +3,14 @@
 - **Status:** **Accepted** as proposed (project owner, 2026-11-19), with the four
   questions put to the owner answered as recommended; see "Decision by the
   project owner" at the end.
+- **Decided, 2026-11-28 (project owner):** section 6, item 3 holds by
+  running the Phase 0 corpus and its six vectors through the Rust runner
+  with a skip list (its "As built" note); `15-rollback-bookkeeping`'s Go
+  results are frozen (addendum "Groups in the Rust runner as one store
+  transaction"); open item 2's part on same-seed creation is met by the
+  masked observable profile (its dated note); the addenda of 2026-11-27
+  on the setup's bytes drawn and on `store.extend_main_chain`'s `count`
+  are kept.
 - **Date:** 2026-11-19; revised the same day to agree with the owner's
   decisions of 2026-11-18 and 2026-11-19 recorded in [README.md](README.md) (ADR-0003's
   engine, ADR-0008, ADR-0011, ADR-0012, ADR-0013) and to correct the
@@ -733,6 +741,10 @@ the `wallet.*` operations), and those exports.
    one stream; and the Rust runner still gives the address manager a
    stream of its own (section 6), so its comparisons stay masked. The
    setup's count is reported by both runners (addendum of 2026-11-27).*
+   *Decided, project owner, 2026-11-28: the brief's Phase 3 clause on
+   same-seed creation is met by the masked observable profile, with the
+   fact of the note above recorded beside it. The rest of this item, the
+   draw order of the address manager's later draws, stays open.*
 3. Whether `rt.reopen` should also be exercised after every write in a
    generated mode (crash-consistency against Go's in-memory state).
 4. Chain-backend states (revocations of real chains, tspends, a
@@ -747,9 +759,13 @@ the `wallet.*` operations), and those exports.
    policy (`wallet/addresses.go:584`; `--gaplimit` is not checked,
    `config.go:111`), QK-0270; addresses issued again after a reopen,
    QK-0253. Not yet recorded: the pointer in `GetVSPHost`'s error text, and
-   the in-memory state a rollback leaves (section 3).
+   the in-memory state a rollback leaves (section 3). *2026-11-28: both
+   are recorded: the pointer as QK-0123, the in-memory state as QK-0733
+   (with QK-0790 and QK-0791 since 2026-11-27).*
 6. Whether the Rust side reproduces the in-memory state Go keeps after a
-   rollback, or records the divergence under ADR-0012.
+   rollback, or records the divergence under ADR-0012. *Answered by item 2
+   of the decision below (2026-11-19): not reproduced, a recorded
+   divergence (QK-0733).*
 
 ## Decision by the project owner (2026-11-19)
 
@@ -771,7 +787,9 @@ rest"):
    side will not match. *Done 2026-11-28 (addendum "Groups in the Rust
    runner as one store transaction", last paragraph).*
 
-Open items 1 to 5 above stand as open.
+Open items 1 to 5 above stand as open. *(2026-11-28: item 2's part on
+same-seed creation is decided, and item 5's two unrecorded findings are
+recorded; each carries a note of that date.)*
 
 ## Addendum, 2026-11-19 — The bounds-panic cut in other oracle commands
 
@@ -817,7 +835,8 @@ yields at that point.
 
 ## Addendum, 2026-11-27 — The setup's bytes drawn
 
-*Pending owner.* A run of `tools/oracle/cmd/oprunner` also
+*Pending owner; kept as built: decided, project owner, 2026-11-28.* A
+run of `tools/oracle/cmd/oprunner` also
 returns `setup_drawn`: the part of `drawn` the setup read from the
 injected stream (`Initialize` or `InitializeWatchOnly`, the upgrades and
 `Open`), before the first operation. `results.jsonl` and every record are
@@ -896,7 +915,8 @@ imports in the transaction store's `update` groups beside `InsertMinedTx`,
 `AddMultisigOut`, including groups that roll back after the manager
 wrote. They create accounts, and convert a wallet to watching-only, only
 at the top level, and never count `unspent` in a group after a write, so
-they reach neither QK-0790 nor the pending count. Their campaign ran equal
+they reach neither QK-0790 nor the count of crate `txstore`'s choice 15
+(that exclusion kept: decided, project owner, 2026-11-28). Their campaign ran equal
 against Go (PARITY.md, `purse-udb`, "Groups"), and a fixed set of 8 is
 frozen (`ptr_genvectors.txt`).
 
@@ -965,4 +985,5 @@ operations, each a bbolt commit in Go (about 70 seconds per Go run on an
 x86_64 Linux desktop, measured once) and a store check in the Rust
 runner, with as many result lines in each of the two frozen files that
 hold it; counted, its runs of blocks are four operations. A script without
-`count` gives the same results as before the argument existed.
+`count` gives the same results as before the argument existed. *`count`
+is kept (decided, project owner, 2026-11-28).*

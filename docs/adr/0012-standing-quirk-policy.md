@@ -74,7 +74,9 @@
   the same losses in the builds that moved code. How far a plant's cost
   moves between such builds narrowed for some plants and widened for
   others. Records only: no code, no verdict rule and no workflow change.
-  See "Addendum, 2026-11-26" at the end.
+  See "Addendum, 2026-11-26" at the end. *Decided, project owner,
+  2026-11-28: nothing further is done now; the question is revisited
+  only if the CI constant-time job fails.*
 - **Date:** 2026-11-18
 
 ## Context
@@ -1255,7 +1257,9 @@ lost, and why it is recorded rather than restored"; the ADR index.
 
 ## Addendum, 2026-11-26 — A timed operation that works in place, measured and not made
 
-Records only, pending owner. The note of 2026-11-25 planned a change
+Records only, pending owner. *Decided, project owner, 2026-11-28:
+nothing further now; revisited only if the CI constant-time job fails.*
+The note of 2026-11-25 planned a change
 that would make the `chars` targets' timed operation less sensitive to
 code layout, "for example an operation that works in place instead of
 copying its input to the stack". That change was built and measured
@@ -1558,7 +1562,9 @@ form of the operation was searched, for the reason the addendum of
 2026-11-24 gives for not searching arrangements of the trace: a form
 picked by these plants' results would fit these binaries. Whether
 anything else should be done about a cost near the floor moving with
-the binary is the project owner's to decide; pending owner.
+the binary is the project owner's to decide; pending owner. *Decided,
+project owner, 2026-11-28: nothing further now; revisited only if the CI
+constant-time job fails.*
 
 **Places amended with this addendum:** the Status line (a dated
 bullet); the module documentation of `src/ct_check.rs` in

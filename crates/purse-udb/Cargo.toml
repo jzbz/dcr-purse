@@ -1,6 +1,6 @@
 [package]
 name = "purse-udb"
-description = "dcrwallet's wallet/udb behaviour over dcr-purse's own store: the address manager (creation from a seed, opening, locking, accounts, addresses, imported keys and scripts) and the Rust producer of the logical export"
+description = "dcrwallet's wallet/udb behaviour over dcr-purse's own store: wallet creation, the address manager, the transaction store, the VSP, treasury and agenda records, and the Rust producer of the logical export"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

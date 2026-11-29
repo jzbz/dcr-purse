@@ -732,7 +732,8 @@
 //!   included; unspent, for each restored debit) and `RemoveUnconfirmed`
 //!   (unspent, for every input, whichever transaction spent the output)
 //!   write. Go's defects are reproduced (ADR-0012 Rule 1): a spend or an
-//!   unspend clears the stake-tree flag (QK-0054; pending owner, choice 12
+//!   unspend clears the stake-tree flag (QK-0054; reproduced until the
+//!   disposition in Phase 7: decided, project owner, 2026-11-28, choice 12
 //!   below); `AddMultisigOut` without a block over a mined record writes
 //!   it again unmined and unspent (QK-0097); a multisig output is marked
 //!   unspent while a transaction still spends it (QK-0786); and a record
@@ -1020,7 +1021,8 @@
 //! the selection slice took without numbering it as a choice; each is
 //! marked. Choices 3 and 12 are not decided. Choice 15 (the count of
 //! `unspent` in the differential's groups) is recorded on 2026-11-26 and
-//! is not decided.
+//! is not decided. On 2026-11-28 the project owner decided choices 12
+//! and 15 as recommended; each is marked. Choice 3 is not decided.
 //!
 //! 1. `Rollback` is ported without its credit step. In a store without
 //!    credits that step never runs, in Go as here; the step itself, the one
@@ -1252,7 +1254,10 @@
 //!     decide the disposition with `redeemmultisigouts`'s oracle run when
 //!     the RPC is ported (the decision of 2026-11-21 stands); if it is
 //!     fixed then, as a recorded divergence, the change is one assignment
-//!     each in `spend_multisig_out` and `mark_unspent`. *Pending owner.*
+//!     each in `spend_multisig_out` and `mark_unspent`. *Decided
+//!     (project owner, 2026-11-28): the disposition and the oracle run of
+//!     `redeemmultisigouts` move to Phase 7, when the RPC is ported; until
+//!     then the store keeps reproducing Go.*
 //! 13. The multisig records in QK-0734's fix (QK-0789). `Rollback` of the
 //!     later block marks unmined, by outpoint, the record of each output of
 //!     the transaction it returns to the unmined set, even when the record
@@ -1336,7 +1341,9 @@
 //!     Rust side as when each member committed on its own; the exclusion
 //!     and the pin were left as they were.
 //!     Recommendation: keep the exclusion and the pinning test.
-//!     *Pending owner.*
+//!     *Decided (project owner, 2026-11-28): the generators' exclusion
+//!     and the pinning test are kept; the runner does not reproduce Go's
+//!     committed-only count.*
 //!
 //! The owner's answer of 2026-11-22 also decided two more points this
 //! slice records: a refused `InsertMissingCFilters` or `ImportCFiltersV2`

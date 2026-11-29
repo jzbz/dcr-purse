@@ -75,7 +75,8 @@
 //!   for in the same groups, both against Go; a script fault in a `view`.
 //! - `process_transaction_record_scripts_avoid_the_pinned_sequences`: those
 //!   scripts never count the `unspent` table in a group after a write
-//!   (QK-0003; crate `txstore`, choice 15, pending owner) and never put in
+//!   (QK-0003; crate `txstore`, choice 15, the exclusion kept: decided,
+//!   project owner, 2026-11-28) and never put in
 //!   a group a member the Rust runner refuses or one whose rollback the
 //!   tests above pin as a divergence.
 
@@ -1338,9 +1339,10 @@ fn generated_process_transaction_record_scripts_match_go() {
 }
 
 /// The `processTransactionRecord` scripts never make the sequences that
-/// are pinned elsewhere or pending: no `update` group counts the `unspent`
-/// table after a member that may write it (QK-0003; crate `txstore`,
-/// choice 15, pending owner; `txgen::counts_after_unspent_writes`), no
+/// are pinned elsewhere: no `update` group counts the `unspent` table
+/// after a member that may write it (QK-0003; crate `txstore`, choice 15,
+/// the exclusion kept: decided, project owner, 2026-11-28;
+/// `txgen::counts_after_unspent_writes`), no
 /// group holds a member that commits its own transaction or registers an
 /// address label, or creates, renames or upgrades an account or sets an
 /// account passphrase (QK-0733, QK-0790, QK-0791), and every group with an

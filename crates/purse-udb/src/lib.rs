@@ -26,11 +26,14 @@
 //! conversion, public key imports), per-account passphrases (set, change,
 //! remove, unlock, lock), imported voting accounts and changes of the
 //! private and public passphrases: every entry point of the address
-//! manager. The transaction store ([`txstore`]) is written in slices; the
-//! first (the main chain, headers and filters, mined and unmined
-//! transaction records, `Rollback` without its credit step, and the queries
-//! over them) is written, and its entry points are in the second table
-//! below ("Transaction store entry points"). The first
+//! manager. The transaction store ([`txstore`]) was written in four
+//! slices (the main chain, headers and filters, mined and unmined
+//! transaction records and the queries over them; credits, debits and
+//! balances; ticket commitments and multisig outputs; input selection,
+//! `RandomUTXO` and `Spender`), and every one of its entry points is
+//! ported (the table "Transaction store entry points" below); so are the
+//! auxiliary records ([`vsp`], [`treasury`], [`agendas`]) but two VSP host
+//! writers, which are not ported (ADR-0003 R2). The first
 //! table is the complete inventory of the address manager's Go entry
 //! points at the parity pin (dcrwallet `54b85b33`; spec 02 sections 3.3
 //! and 3.4), each with its status.
@@ -125,12 +128,13 @@
 //! `wire.MsgTx.PkScriptLocs` and is checked against Go by hand-written
 //! scripts on simnet and generated ones on all four networks; "commitment
 //! and multisig slice" is ported by the third slice (2026-11-24), checked
-//! against Go by hand-written scripts on simnet; "selection slice" by the
+//! against Go by hand-written scripts on simnet and generated ones, plain
+//! and in groups, on all four networks; "selection slice" by the
 //! fourth (2026-11-24), checked against Go by hand-written scripts on
 //! simnet and generated ones on all four networks, the random selections
-//! and the bytes they draw exactly; "later" is a later slice,
-//! with the reason ([`txstore`], "The next slice"). Rust names are methods of [`txstore::TxStore`]
-//! unless stated, in snake case of Go's.
+//! and the bytes they draw exactly. No row is left for a later slice
+//! ([`txstore`], "The next slice"). Rust names are methods of
+//! [`txstore::TxStore`] unless stated, in snake case of Go's.
 //!
 //! | Go (`wallet/udb`) | Rust | Status |
 //! |---|---|---|
@@ -150,7 +154,7 @@
 //! | `Store.InsertMemPoolTx`, `SetPublished`, `RemoveUnconfirmed`, `PruneUnmined` | `insert_mem_pool_tx`, `set_published`, `remove_unconfirmed`, `prune_unmined` | slice 1 (`RemoveUnconfirmed`'s unmined credits, and the balance classes of the unmined inputs and the unpublished mark, in the credit slice; its commitment and multisig steps in the commitment and multisig slice, QK-0060 reproduced) |
 //! | `Store.AddCredit` | `add_credit` | credit slice (a block that is not the main-chain block at its height, or holds no record of the transaction, is refused, QK-0783) |
 //! | `Store.AddTicketCommitment`, `RedeemTicketCommitments` | `add_ticket_commitment`, `redeem_ticket_commitments` | commitment and multisig slice (the `Locked` running sum kept with every write of an unspent commitment, ADR-0003 Decision item 4) |
-//! | `Store.AddMultisigOut`, `SpendMultisigOut`, `GetMultisigOutput`, `UnspentMultisigCreditsForAddress` | `add_multisig_out`, `spend_multisig_out`, `get_multisig_output` (the spender only while spent, QK-0055), `unspent_multisig_credits_for_address` | commitment and multisig slice (QK-0054 reproduced, pending owner; a block of the zero hash at another height than 0 refused, ADR-0012 Rule 4) |
+//! | `Store.AddMultisigOut`, `SpendMultisigOut`, `GetMultisigOutput`, `UnspentMultisigCreditsForAddress` | `add_multisig_out`, `spend_multisig_out`, `get_multisig_output` (the spender only while spent, QK-0055), `unspent_multisig_credits_for_address` | commitment and multisig slice (QK-0054 reproduced until its disposition in Phase 7, decided by the project owner on 2026-11-28; a block of the zero hash at another height than 0 refused, ADR-0012 Rule 4) |
 //! | `Store.UnspentOutputCount` | `unspent_output_count` | slice 1 (the length of `unspent`, ADR-0003, addendum "Schema version 1 as built") |
 //! | `Store.UnspentOutputs`, `UnspentOutput`, `ForEachUnspentOutpoint`, `ExistsUTXO` | `unspent_outputs`, `unspent_output`, `for_each_unspent_outpoint` (the callback returns a `Result`), `exists_utxo` | credit slice (`ExistsUTXO` returns a `Result`, ADR-0012 Rule 2(c)) |
 //! | `Store.RandomUTXO` | `random_utxo` (drawing from a [`purse_snacl::RandomSource`] as Go draws from its generator) | selection slice (bbolt's cursor walk, spec 04 Q-31) |
@@ -299,8 +303,10 @@
 //! address manager's later draws (accounts, imports, passphrases) have not
 //! been compared on Go's stream, and the test runner still gives the
 //! manager a stream of its own, not Go's, so comparisons use the masked
-//! profile (ADR-0002 open item 2, its dated note of 2026-11-27; pending
-//! owner).
+//! profile (ADR-0002 open item 2, its dated note of 2026-11-27). The
+//! masked observable profile meets the brief's Phase 3 clause on
+//! same-seed creation, with this draw fact recorded beside it (decided
+//! by the project owner on 2026-11-28).
 //!
 //! # The oracle operation scripts
 //!
@@ -330,9 +336,9 @@
 //! `udb.hd_keys_from_seed`,
 //! `udb.validate_account_name`, `udb.is_imported_voting`; every `mgr.`
 //! operation of the "ported" rows above; `rt.reopen`, `rt.clock_set`,
-//! `rt.clock_advance`; and the transaction store's operations of the
-//! first slice with the fixtures `tx.build` and `tx.raw` and the header
-//! builder of `store.extend_main_chain`, `tests/support/runner/txops.rs`),
+//! `rt.clock_advance`; and every transaction store operation, with the
+//! fixtures `tx.build` and `tx.raw` and the header builder of
+//! `store.extend_main_chain`, `tests/support/runner/txops.rs`),
 //! and the auxiliary records' operations but `udb.set_vsp_host` and
 //! `udb.set_vsp_pub_key` (`tests/support/runner/auxops.rs`, members of
 //! groups too, except an `update` group member tolerating the refusal of
@@ -504,9 +510,21 @@
 //!   `invalidated_credits_of_a_detached_block_do_not_come_back` (QK-0782)
 //!   and `a_spender_below_its_funder_is_refused_where_go_fabricates_a_credit`
 //!   (QK-0101);
-//!   `tests/frozen.rs` replays the hand-written scripts and two
+//!   the commitment and multisig slice adds the hand-written scripts
+//!   `35-txstore-commitments` and `36-txstore-multisig`, generated
+//!   scripts drawing its operations (`PURSE_UDB_TX_CMS_SCRIPTS`, and in
+//!   groups `PURSE_UDB_TX_CMS_GROUP_SCRIPTS`) and
+//!   `a_multisig_block_of_the_zero_hash_is_refused`; the selection slice
+//!   adds `37-txstore-selection`, generated scripts drawing the selections
+//!   (`PURSE_UDB_TX_SELECT_SCRIPTS`, `PURSE_UDB_TX_SELECT_GROUP_SCRIPTS`),
+//!   and QK-0734's fix shown beside Go's state
+//!   (`a_revalidated_transaction_drops_its_unmined_copy`,
+//!   `a_revalidated_transaction_merges_what_only_its_unmined_copy_holds`);
+//!   `tests/frozen.rs` replays the hand-written scripts and four
 //!   fixed generated sets (`tests/data/txstore_genvectors.txt`,
-//!   `tests/data/txstore_credit_genvectors.txt`); `tests/txstore.rs` holds
+//!   `tests/data/txstore_credit_genvectors.txt`,
+//!   `tests/data/txstore_cms_genvectors.txt`,
+//!   `tests/data/txstore_select_genvectors.txt`); `tests/txstore.rs` holds
 //!   the upstream tests (`TestSetBirthState`, `TestStakeInvalidationOfTip`,
 //!   `TestInsertsCreditsDebitsRollbacks`, `TestCoinbases`, on Go's header
 //!   chain; the hand-written script `38-upstream-tx-tests` replays the
@@ -519,7 +537,8 @@
 //!   dependency order of `UnminedTxs`, ADR-0019's filter rules, the guard
 //!   of the later tables, the rows the range walks read); and
 //!   `fuzz/fuzz_targets/udb_tx_record.rs` fuzzes `TxRecord::new`. Details
-//!   in [`txstore`], "How the first slice is verified" and "The credit
+//!   in [`txstore`], "How the first slice is verified", "The credit
+//!   slice", "The commitment and multisig slice" and "The selection
 //!   slice".
 //! - The auxiliary records: `tests/oracle.rs` runs the hand-written
 //!   scripts `39-aux-vsp`, `40-aux-treasury` and `41-aux-agendas` (every
@@ -603,7 +622,8 @@
 //!   and `AddMultisigOut`, rolled-back groups among them, on all four
 //!   networks), every record and the export equal, which never count the
 //!   `unspent` table in a group after a write (QK-0003, choice 15 of
-//!   `txstore`, pending owner); `tests/frozen.rs` replays a fixed set of 8
+//!   `txstore`, the exclusion kept, decided by the project owner on
+//!   2026-11-28); `tests/frozen.rs` replays a fixed set of 8
 //!   of them (`ptr_genvectors.txt`); and the store's consistency checks
 //!   (ADR-0018 BK4) on a group's transaction after every member and on
 //!   the store after every group, each of the five checks shown to

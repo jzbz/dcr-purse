@@ -87,7 +87,7 @@
 //! `a_spender_of_a_detached_block_mined_again_at_its_height_differs_from_go`,
 //! which shows Go's records beside dcr-purse's where that state, rolled
 //! back, makes the store's spender without a block hash differ (PARITY.md,
-//! pending owner), and
+//! kept as a recorded divergence: decided, project owner, 2026-11-28), and
 //! `a_funder_s_block_revalidated_over_a_twice_credited_funder_matches_go`
 //! (that state with the funder's block disapproved and approved again: an
 //! unspent output whose credit names a spender with no debit, or whose
@@ -429,6 +429,13 @@ const PENDING: &[(&str, &str)] = &[
 const NO_HOST_WRITE: &str =
     "no caller at the pin outside SetVSPTicket; a host is written only through it (ADR-0003 R2)";
 
+/// Seed wallets: generated scripts of the address manager's operations,
+/// either coin type at the end (`PURSE_UDB_SCRIPTS` sets how many).
+/// Each script draws its network (`support::generator`'s `NETWORKS`:
+/// simnet with weight 82, regnet, testnet3 and mainnet 6 each); no id is
+/// forced onto a network, so a run at the default count of 24 usually
+/// leaves one or more networks out, and all four are reached at the
+/// campaign counts PARITY.md records.
 #[test]
 fn generated_scripts_match_go() {
     let Some(mut o) = oracle_or_skip("oprunner") else {
@@ -485,10 +492,15 @@ fn generated_scripts_draw_every_ported_operation() {
     }
 }
 
-/// Passphrase changes: generated scripts on all four networks, on wallets
-/// created from a seed (either coin type, with per-account passphrases), from
-/// an account extended public key, or from a seed and converted
+/// Passphrase changes: generated scripts on wallets created from a seed
+/// (either coin type, with per-account passphrases), from an account
+/// extended public key, or from a seed and converted
 /// (`PURSE_UDB_CHANGE_SCRIPTS` sets how many).
+/// Each script draws its network (`support::generator`'s `NETWORKS`:
+/// simnet with weight 82, regnet, testnet3 and mainnet 6 each); no id is
+/// forced onto a network, so a run at the default count of 12 usually
+/// leaves one or more networks out, and all four are reached at the
+/// campaign counts PARITY.md records.
 #[test]
 fn generated_change_scripts_match_go() {
     let Some(mut o) = oracle_or_skip("oprunner") else {
@@ -533,9 +545,13 @@ fn generated_change_scripts_match_go() {
 }
 
 /// Per-account passphrases and imported voting accounts: generated
-/// scripts on all four networks, on wallets created from a seed (either
-/// coin type) or from an account extended public key
-/// (`PURSE_UDB_PASS_SCRIPTS` sets how many).
+/// scripts on wallets created from a seed (either coin type) or from an
+/// account extended public key (`PURSE_UDB_PASS_SCRIPTS` sets how many).
+/// Each script draws its network (`support::generator`'s `NETWORKS`:
+/// simnet with weight 82, regnet, testnet3 and mainnet 6 each); no id is
+/// forced onto a network, so a run at the default count of 12 usually
+/// leaves one or more networks out, and all four are reached at the
+/// campaign counts PARITY.md records.
 #[test]
 fn generated_passphrase_scripts_match_go() {
     let Some(mut o) = oracle_or_skip("oprunner") else {
@@ -580,8 +596,13 @@ fn generated_passphrase_scripts_match_go() {
 
 /// Watching-only wallets: generated scripts of every kind (created from
 /// an account extended public key of either coin type, or created from a
-/// seed on either coin type and converted) on all four networks
-/// (`PURSE_UDB_WO_SCRIPTS` sets how many).
+/// seed on either coin type and converted) (`PURSE_UDB_WO_SCRIPTS` sets
+/// how many).
+/// Each script draws its network (`support::generator`'s `NETWORKS`:
+/// simnet with weight 82, regnet, testnet3 and mainnet 6 each); no id is
+/// forced onto a network, so a run at the default count of 16 usually
+/// leaves one or more networks out, and all four are reached at the
+/// campaign counts PARITY.md records.
 #[test]
 fn generated_watching_only_scripts_match_go() {
     let Some(mut o) = oracle_or_skip("oprunner") else {
@@ -2060,8 +2081,10 @@ fn generated_txstore_cms_scripts_match_go() {
 /// Generated transaction store scripts that draw input selection too
 /// (`generate_txstore_select`: `RandomUTXO` and `SelectInputs` on keyed
 /// streams and continuing ones, compared exactly with the bytes drawn,
-/// and `Spender`), on all four networks (`PURSE_UDB_TX_SELECT_SCRIPTS`
-/// sets how many).
+/// and `Spender`), on all four networks once four or more run
+/// (`PURSE_UDB_TX_SELECT_SCRIPTS` sets how many; the first four are
+/// forced onto each network in turn, so the default of 2 runs simnet and
+/// regnet only).
 #[test]
 fn generated_txstore_select_scripts_match_go() {
     generated_campaign(
@@ -2073,7 +2096,10 @@ fn generated_txstore_select_scripts_match_go() {
 }
 
 /// Runs `count` (from `var`, else `default`) scripts of `generate` through
-/// both runners, every record and the final exports equal.
+/// both runners, every record and the final exports equal. Script `id`
+/// below 4 is forced onto simnet, regnet, testnet3 and mainnet in turn,
+/// and later ones take the network the generator draws, so a count below
+/// 4 leaves the later networks out.
 fn generated_campaign(
     var: &str,
     default: usize,
@@ -2162,7 +2188,8 @@ fn generated_txstore_credit_group_scripts_match_go() {
 }
 
 /// The same with the commitment and multisig scripts
-/// (`PURSE_UDB_TX_CMS_GROUP_SCRIPTS`).
+/// (`PURSE_UDB_TX_CMS_GROUP_SCRIPTS`; the default of 2 runs simnet and
+/// regnet only).
 #[test]
 fn generated_txstore_cms_group_scripts_match_go() {
     group_campaign(
@@ -2174,7 +2201,8 @@ fn generated_txstore_cms_group_scripts_match_go() {
 }
 
 /// The same with the selection scripts
-/// (`PURSE_UDB_TX_SELECT_GROUP_SCRIPTS`).
+/// (`PURSE_UDB_TX_SELECT_GROUP_SCRIPTS`; the default of 1 runs simnet
+/// only).
 #[test]
 fn generated_txstore_select_group_scripts_match_go() {
     group_campaign(
@@ -2196,7 +2224,7 @@ fn group_campaign(
 
 /// Runs `count` (from `var`, else `default`) scripts of `generate` put in
 /// groups by `group` through both runners, every record and the final
-/// exports equal.
+/// exports equal; the networks as in `generated_campaign`.
 fn group_campaign_with(
     var: &str,
     default: usize,
@@ -2778,7 +2806,8 @@ fn a_spender_inserted_again_over_a_twice_credited_funder_matches_go() {
 /// store). Every other record is equal, and both sides fail `Spender`
 /// alike before `s` is mined again. Go's and dcr-purse's records are
 /// pinned (PARITY.md, the entry "`purse-udb` transaction store: a spent
-/// credit's spender block"; pending owner).
+/// credit's spender block"; kept as a recorded divergence: decided,
+/// project owner, 2026-11-28).
 #[test]
 fn a_spender_of_a_detached_block_mined_again_at_its_height_differs_from_go() {
     let Some(mut o) = oracle_or_skip("oprunner") else {
@@ -4692,7 +4721,9 @@ fn creation_flows_write_walletsetups_birth_rows() {
     assert_eq!(seen.len(), CREATION_FLOWS.len(), "{seen:?}");
 }
 
-/// A diagnostic for ADR-0002 open item 2 (pending owner): whether
+/// A diagnostic for ADR-0002 open item 2 (the fact recorded beside the
+/// masked profile, which meets the brief's same-seed creation clause:
+/// decided, project owner, 2026-11-28): whether
 /// creation draws what Go's draws, in Go's order and sizes, when both read
 /// the same stream. Go's runner seeds its injected stream (the ChaCha20
 /// stream of spec 23 section 5.6.2) with `setup.rand`; here

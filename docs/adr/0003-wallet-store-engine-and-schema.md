@@ -66,6 +66,14 @@
   both stand as recommended; `Rollback` deletes a detached block's
   invalidated rows, and the client-visible difference QK-0782 records is
   an accepted, recorded divergence (PARITY.md, `purse-udb`, item (11)).*
+- **Decided, 2026-11-28 (project owner):** `addr_by_hash` keeps no
+  public keys for 1.0 (Open point 7); the integrity check when the wallet
+  opens its own store is re-placed to Phase 4/5 (item 6 of the addendum
+  of 2026-11-19 "Decisions of the project owner"); QK-0054's disposition
+  (R4) moves to Phase 7; the two unported VSP host writers (R2) stay a
+  recorded divergence; M3's question on handing range batches by value
+  stays open until M3's run of record. See "Addendum, 2026-11-28" at the
+  end.
 - **Date:** 2026-11-19. Drafted before ADR-0013 and revised the same day
   after it, after the owner's statement that performance is a goal, and
   after an adversarial review of the spike; every measurement below is from
@@ -995,7 +1003,8 @@ to allow it is Open point 4.
      Recommended: compact only through backup in 1.0.
   7. *Whether `addr_by_hash` stores public keys* **Decided as recommended (project owner, 2026-11-19).** (33 bytes per address)
      so that address lookups need not derive them. Recommended: decide in
-     Phase 3 against the RPCs that return keys.
+     Phase 3 against the RPCs that return keys. *Decided (project owner,
+     2026-11-28): no, for 1.0; addendum of that date.*
   8. *Whether `credits` keeps spent credits forever* **Decided as recommended (project owner, 2026-11-19).** (dcrwallet does) or
      prunes them behind a history horizon. Recommended: keep them; history
      RPCs read them.
@@ -1212,7 +1221,8 @@ pointers added to it.
 3. **Confirmed** (project owner, 2026-11-19), as decided before: compaction
    only through backup in 1.0 (Open point 6), whether `addr_by_hash`
    stores public keys decided in Phase 3 (Open point 7), and spent credits
-   kept (Open point 8).
+   kept (Open point 8). *Open point 7 decided 2026-11-28 (project owner):
+   no public keys for 1.0; addendum of that date.*
 4. **Backup is not compacting by itself** (ADR-0018 Open point 9).
    Decision item 8 says the snapshot copy "also compacts it". ADR-0018's
    measurements refute that: a fresh copy of a 649 MB store was 570 MB,
@@ -1237,6 +1247,10 @@ pointers added to it.
    with redb's integrity check (`purse-store`'s
    `OpenOptions::check_integrity`, off by default) is decided in Phase 3.
    A file handed in from outside is always opened with it (ADR-0018 Decision item 6).
+   *Re-placed 2026-11-28 (project owner): decided in Phase 4/5, where the
+   wallet opens its store, off by default; `purse-udb` never opens the
+   store. ADR-0018's rule for a file from outside stands. Addendum of
+   2026-11-28.*
 7. **`KeyN` of `unspent` in a write transaction.** The store's count
    includes the transaction's own writes, where bbolt's does not
    (QK-0003): accepted. Phase 3 carries the obligation the second addendum
@@ -1749,7 +1763,8 @@ sync the bbolt file was 207.2 MiB and the redb file 152.4 MiB.
   script from one index row. `purse-udb`'s `Manager::address`, like
   dcrwallet's, derives the child's public key for a derived address
   (whether `addr_by_hash` stores public keys is Open point 7, to be
-  decided in Phase 3), so derivation dominates
+  decided in Phase 3; *decided 2026-11-28: it does not, for 1.0*), so
+  derivation dominates
   both sides (about 37 µs per lookup in Rust, 68 µs in Go). Where nothing
   is derived (`AddrAccount`, `LookupAccount`), the store is 1.8 to 1.9
   times faster: each is one B-tree lookup on both sides, so the gain is
@@ -1854,7 +1869,8 @@ added to it.
      dcrwallet's key inside a ticket's bucket (version ‖ agenda id) rather
      than to `ticket_agenda_prefs`' flattened key, 32 bytes longer, so
      that the agenda ids dcrwallet takes are taken; no table, key, value
-     or invariant changes.)*
+     or invariant changes.)* *(Decided, project owner, 2026-11-28: the
+     two writers stay unported, a recorded divergence; QK-0047.)*
    - R3: the `vsp_fee_status` index is kept. Its cost was not measured.
    - R4: the multisig stake-tree flag after a spend and unspend
      (QK-0054) is decided in Phase 3 with an oracle run of
@@ -1867,7 +1883,10 @@ added to it.
      record equal; the run of `redeemmultisigouts` itself waits for the
      RPC layer, so the disposition is still open, pending owner (crate
      `txstore`, choice 12). No table, key or value changes: the row holds
-     either outcome.)*
+     either outcome.)* *(Decided, project owner, 2026-11-28: the
+     disposition and the run of `redeemmultisigouts` move to Phase 7, when
+     the RPC is ported; until then the store reproduces Go. Addendum of
+     2026-11-28.)*
 2. **The measurement, M1 to M3.**
    - M1: ADR-0014's row for Phases 2 and 3 reads N = 1,000 for a balance
      query and N = 1.5 for a range query (ADR-0014, addendum of
@@ -1923,7 +1942,10 @@ added to it.
      than Go's. Part of each Rust range figure is the test's deep copy of
      the batches `range_transactions` lends (storebench's copy of udb's
      is shallow); whether the batches are handed by value is pending
-     owner. The run of M3 is owed.*
+     owner. The run of M3 is owed.* *(2026-11-28, project owner: whether
+     the batches are handed by value stays pending until M3's run of
+     record, and the merge-walk change to the range walks is not made
+     now. When and where that run is made is not decided.)*
 3. **The store's file name** is `wallet.redb` (ADR-0018 Open point BK1);
    item 5 of the addendum of 2026-11-19 "Decisions of the project owner"
    carries the dated pointer.
@@ -2068,3 +2090,53 @@ Nothing in `purse-store` changes with this addendum: the store as built
 does not yet apply the rule. **Places amended:**
 the Status line, the paragraph "Restore and rescan", the `meta` and
 `cfilters` rows of Decision item 2 and Open point 5, by dated pointers.
+
+## Addendum, 2026-11-28 — Open point 7, the integrity check on open, QK-0054 (project owner)
+
+On 2026-11-28 the project owner decided, each as recommended, Open
+point 7, item 6 of the addendum of 2026-11-19 "Decisions of the project
+owner", R2 and R4, points 1 to 4 below; and that the M3 question whether
+range batches are handed by value is deferred to M3's run of record,
+point 5. Not every point Phase 3 was to settle is decided: when and
+where M3's run of record is made was not decided, and the batch question
+waits on that run. The text above stays as written, apart from the dated
+pointers added to it.
+
+1. **Open point 7: `addr_by_hash` keeps no public keys for 1.0.** As
+   built, `purse-store`'s `AddrRow` holds a derived address's account,
+   branch and index, and `purse-udb`'s `Manager::address` derives the
+   child's public key, as dcrwallet does. The addendum "`purse-store`
+   against dcrwallet on the same workload" measured address lookups 1.8
+   to 4 times faster than Go's with derivation dominating both sides.
+   Storing the 33-byte key is revisited only if an RPC that returns keys
+   measures slow. No table, key or value changes.
+2. **The integrity check when the wallet opens its own store** (item 6 of
+   the addendum of 2026-11-19 "Decisions of the project owner") is
+   re-placed to Phase 4/5, where the wallet opens the store: `purse-udb`
+   never opens it (it takes the caller's transaction), so the wallet
+   crate makes the call. It stays off by default, as recommended, and
+   ADR-0018's rule that a file handed in from outside is always opened
+   with the check (Decision item 6) stands.
+3. **QK-0054 (R4).** The oracle run of `redeemmultisigouts` that decides
+   the multisig stake-tree flag needs the wallet's RPC layer, so the run
+   and the disposition move to Phase 7, when that RPC is ported. Until
+   then the transaction store keeps reproducing Go (crate `txstore`,
+   choice 12; QUIRKS.md QK-0054; PARITY.md), and the store's row keeps
+   the flag apart from the spent flag, so either outcome can be written.
+4. **R2's two writers.** `SetVSPHost` and `SetVSPPubKey`, which have no
+   caller at the pin outside `SetVSPTicket`, stay unported, a recorded
+   divergence (QK-0047; PARITY.md, "`purse-udb` auxiliary records").
+5. **M3.** Whether `range_transactions` hands its batches by value stays
+   pending until M3's run of record, and the merge-walk change to the
+   range walks is not made now. When and where the run of record is made
+   is not decided.
+
+**Places amended with this addendum:** the Status line; Open point 7 and
+item 3 of the addendum of 2026-11-19 "Decisions of the project owner";
+item 6 of the same addendum; the pointer to Open point 7 in the addendum
+of 2026-11-20 on the same workload; R2, R4 and M3 of the addendum of
+2026-11-21, by dated pointers; `docs/QUIRKS.md` (QK-0047, QK-0054);
+`docs/PARITY.md`; `docs/PHASE2-EXIT.md`; the ADR index;
+`OpenOptions::check_integrity`'s documentation
+(`crates/purse-store/src/store.rs`, point 2) and `MultisigOutRow`'s
+(`crates/purse-store/src/values.rs`, point 3).

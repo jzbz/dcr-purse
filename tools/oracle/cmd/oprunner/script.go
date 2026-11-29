@@ -21,7 +21,6 @@ import (
 	"strings"
 
 	"decred.org/dcrwallet/v5/errors"
-	"decred.org/dcrwallet/v5/wallet"
 	"decred.org/dcrwallet/v5/wallet/walletdb"
 	"github.com/decred/dcrd/chaincfg/chainhash"
 	"github.com/decred/dcrd/chaincfg/v3"
@@ -29,6 +28,7 @@ import (
 	"github.com/jzbz/dcr-purse/tools/oracle/cmd/oprunner/internal/rand"
 	"github.com/jzbz/dcr-purse/tools/oracle/cmd/oprunner/internal/seam"
 	"github.com/jzbz/dcr-purse/tools/oracle/cmd/oprunner/internal/udb"
+	"github.com/jzbz/dcr-purse/tools/oracle/cmd/oprunner/internal/wallet"
 	"github.com/jzbz/dcr-purse/tools/oracle/internal/walletexport"
 
 	_ "decred.org/dcrwallet/v5/wallet/drivers/bdb"
@@ -244,11 +244,13 @@ const internalPrefix = "github.com/jzbz/dcr-purse/tools/oracle/cmd/oprunner/inte
 
 // upstreamCopies are the copied dcrwallet and dcrd packages under
 // internal/ (internal/seam is the runner's own).
-var upstreamCopies = []string{"udb.", "snacl.", "kdf.", "compat.", "rand."}
+var upstreamCopies = []string{
+	"wallet.", "udb.", "txauthor.", "snacl.", "kdf.", "compat.", "loggers.", "rand.",
+}
 
 // dcrwalletPrefix is the import path prefix of dcrwallet's own packages,
-// linked unmodified: the wallet package of the wallet session, the
-// unmodified udb under it, walletdb and its bdb driver.
+// linked unmodified: errors, walletdb and its bdb driver, and the
+// packages the wallet copy calls.
 const dcrwalletPrefix = "decred.org/dcrwallet/v5/"
 
 // panicSite finds where the panic being recovered arose. It must be called

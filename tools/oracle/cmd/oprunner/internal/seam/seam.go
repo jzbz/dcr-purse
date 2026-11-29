@@ -10,8 +10,15 @@
 //   - time.Now() in wallet/udb/addressdb.go (address add times, the address
 //     manager creation date) and wallet/udb/txdb.go (the transaction store
 //     creation date) becomes Now();
+//   - time.Now() in the wallet package (the received time of every
+//     transaction record it creates, VSP request timestamps, the trickle
+//     base of mixed ticket purchases: chainntfns.go, createtx.go,
+//     feepayment.go, rescan.go and wallet.go) becomes Now();
 //   - runtime.NumCPU() in kdf/kdf.go (the Argon2id thread count written
-//     into every per-account passphrase's parameters) becomes NumCPU().
+//     into every per-account passphrase's parameters) becomes NumCPU();
+//   - runtime.NumCPU() in the wallet package (worker counts of cfilter
+//     matching in discovery.go and address watching in wallet.go) becomes
+//     NumCPU().
 //
 // The values are process-global, as the runner executes one script at a
 // time on one goroutine.

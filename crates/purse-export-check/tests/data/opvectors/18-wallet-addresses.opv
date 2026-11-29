@@ -10,7 +10,7 @@ result purse-opresults 1
 result {"i":0,"ok":null,"op":"mgr.unlock"}
 result {"drawn":48,"i":1,"ok":1,"op":"mgr.new_account"}
 result {"drawn":24,"i":2,"ok":null,"op":"mgr.import_xpub_account"}
-result {"i":3,"ok":null,"op":"wallet.open"}
+result {"drawn":32,"i":3,"ok":null,"op":"wallet.open"}
 result {"i":4,"ok":{"external":0,"internal":0},"op":"wallet.branch_next_indexes"}
 result {"i":5,"ok":{"accountname":"default","addr":"SsauyxW8SVNCnV7oKkm828wb67q9qRbicAV","path":{"account":0,"branch":0,"child":0}},"op":"wallet.new_external_address"}
 result {"i":6,"ok":{"accountname":"default","addr":"SshJXhNmLx5a91ydvC8YJRFxe9h3XZ4ng2q","path":{"account":0,"branch":0,"child":1}},"op":"wallet.new_external_address"}
@@ -41,12 +41,12 @@ result {"i":30,"ok":{"account":0,"encrypted":false,"extret":4294967295,"extused"
 result {"i":31,"ok":[{"account":0,"addr":"SsauyxW8SVNCnV7oKkm828wb67q9qRbicAV","addrhash":"480083c8f78228f46a12ac65892bad165898049b","imported":false,"index":0,"internal":false,"kind":"pubkey","multisig":false,"pubkey":"03bf9616da05cd78ae2b570bdbc2317f24f78859be84ef8b877956c8d90d6ec998"},{"account":0,"addr":"SspUv2tDARX3eHEjRhwWP7Wk6vuuGZwt8kD","addrhash":"dcd499c978ce6b6029c04e4a7c053f226f74942a","imported":false,"index":1,"internal":true,"kind":"pubkey","multisig":false,"pubkey":"02014382ad50d8a594e3a9d8c404f7a06c6015a6e3913b169a553ceb8d0dbc1a46"},{"account":0,"addr":"SsktDFfiTxGqGMd47hEbRJZmKts5N1ZBqAc","addrhash":"b55c0a235fde572c61e313652c6ae3c793dc0eb8","imported":false,"index":4,"internal":false,"kind":"pubkey","multisig":false,"pubkey":"03a54198df7b564147817f7c88a7c82080d3fba2ca91172538d5f3a16e035a7088"},{"account":0,"addr":"SsYbbVMSPMFLFr4w5CrY6o13RStJSyKZ4Md","addrhash":"2e96053e2689690a4bac41a9ea117790c670f1b6","imported":false,"index":0,"internal":true,"kind":"pubkey","multisig":false,"pubkey":"0234e48312916ab8b0f09061177dbc70ded423b8d2c48d2c15c976f6e594060333"},{"account":0,"addr":"SshJXhNmLx5a91ydvC8YJRFxe9h3XZ4ng2q","addrhash":"8e14ea49d5a30c13f30453982d9fd591f177f931","imported":false,"index":1,"internal":false,"kind":"pubkey","multisig":false,"pubkey":"03af841119ac12cb40b02631922769dc4157cb7f585d22f92a487de5c6fae6db66"},{"account":0,"addr":"Sss61yUC8MQubgoNEZoJqf41byc4Z7upxEK","addrhash":"f9685ed0a8b60efb731dce40f86183b6473890ef","imported":false,"index":2,"internal":false,"kind":"pubkey","multisig":false,"pubkey":"0282ac4c9281bdbde09312f5d3c49fc40712a29177b001b2098484841a1fe10109"},{"account":0,"addr":"SsW9YdEkUund4KFuZCGgHpLUJkT3wL3NKWk","addrhash":"13b890280c078190cf3a1a17671fb726c5c128fd","imported":false,"index":2,"internal":true,"kind":"pubkey","multisig":false,"pubkey":"026a3fc7587a6d46c80624c3981e830cf14796484070353db1782517ab7e92f9be"},{"account":0,"addr":"Ssr97GRPn7AQPgVHXVMMWxMKhs1G9NgMJL3","addrhash":"ef05e905662da1fda83d3b666a4a4ea337cc6716","imported":false,"index":3,"internal":false,"kind":"pubkey","multisig":false,"pubkey":"031f9549c9319f868ac823dfd480948c6e77fa8661790e0ef812324a1817edae69"}],"op":"mgr.for_each_account_address"}
 result {"i":32,"ok":null,"op":"mgr.mark_used_child_index"}
 result {"i":33,"ok":null,"op":"mgr.mark_returned_child_index"}
-result {"i":34,"ok":null,"op":"wallet.open"}
+result {"drawn":32,"i":34,"ok":null,"op":"wallet.open"}
 result {"i":35,"ok":{"external":2,"internal":5},"op":"wallet.branch_next_indexes"}
 result {"i":36,"ok":{"accountname":"default","addr":"Sss61yUC8MQubgoNEZoJqf41byc4Z7upxEK","path":{"account":0,"branch":0,"child":2}},"op":"wallet.new_external_address"}
 result {"i":37,"ok":{"accountname":"default","addr":"SsjdBB9R2tFv8gjM9g4NAkruxtiNybrdmWp","path":{"account":0,"branch":1,"child":5}},"op":"wallet.new_internal_address"}
 result {"drawn":32,"i":38,"ok":null,"op":"wallet.close"}
-result {"i":39,"ok":null,"op":"wallet.open"}
+result {"drawn":32,"i":39,"ok":null,"op":"wallet.open"}
 result {"err":{"kind":"Policy","text":"wallet.NewExternalAddress: policy violation: generating next address violates the unused address gap limit policy"},"i":40,"op":"wallet.new_external_address"}
 result {"i":41,"ok":{"accountname":"second","addr":"SsWWi3xemg83UyY7QWLaVciaXMPwG6jqWDp","path":{"account":1,"branch":0,"child":0}},"op":"wallet.new_external_address"}
 result {"drawn":32,"i":42,"ok":null,"op":"wallet.close"}

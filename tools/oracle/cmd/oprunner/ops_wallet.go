@@ -6,55 +6,53 @@ package main
 
 // The wallet session: address issuance through dcrwallet's wallet package,
 // which holds the gap-limit policy that udb lacks (wallet/addresses.go
-// nextAddress, :505-649). The wallet package links the unmodified udb, so
-// its Manager is a second one over the same database, caching state of its
-// own: wallet.open closes the copied udb's Manager first, and only the
-// session's operations, rt.checkpoint and the clock run until wallet.close
-// opens the copied udb again. The address buffers that carry the gap
-// state (the cursor past the last used child) are memory only and live
-// for one session.
+// nextAddress, :505-649). The session runs the copy of the wallet package
+// (internal/wallet), which links the copied udb, so every clock read and
+// randomness draw of the session goes through the injected clock and the
+// seeded stream as the copied udb's own operations do. wallet.Open opens a
+// second Manager over the same database, caching state of its own:
+// wallet.open closes the runner's Manager first, and only the session's
+// operations, rt.checkpoint and the clock run until wallet.close opens
+// the copied udb again. The address buffers that carry the gap state (the
+// cursor past the last used child) are memory only and live for one
+// session.
 //
 // Address issuance draws no randomness and reads no clock in the wallet
 // package; its only database write is SyncAccountToAddrIndex
-// (addresses.go:468-501), whose unmodified udb stamps each new address row
-// with time.Now() (wallet/udb/addressdb.go:1360). The session's database
-// handle is an interposer (seamDB) that rewrites that one field to the
-// injected clock as the row is put, which is what the copied udb's
-// seam.Now() gives, so sessions stay byte-for-byte deterministic. Opening
-// the wallet (wallet.Open: udb.Upgrade, udb.Open) draws the passphrase
-// hasher keys of its Manager from the real crypto/rand; they stay in
-// memory and never reach a result or the database.
+// (addresses.go:468-501), whose udb stamps each new address row with the
+// clock (wallet/udb/addressdb.go:1360), seam.Now() in the copy. Opening
+// the wallet (wallet.Open: udb.Upgrade, udb.Open) draws the 32-byte
+// passphrase hasher key of its Manager (wallet/udb/addressmanager.go:2783)
+// from the seeded stream, as wallet.close's udb.Open does; the key stays
+// in memory and never reaches a result or the database.
 
 import (
-	"bytes"
-	"encoding/binary"
 	"errors"
 
-	"decred.org/dcrwallet/v5/wallet"
 	"decred.org/dcrwallet/v5/wallet/walletdb"
-	"github.com/jzbz/dcr-purse/tools/oracle/cmd/oprunner/internal/seam"
 	"github.com/jzbz/dcr-purse/tools/oracle/cmd/oprunner/internal/udb"
+	"github.com/jzbz/dcr-purse/tools/oracle/cmd/oprunner/internal/wallet"
 )
 
-// seamDriver is the walletdb driver name under which wallet.OpenDB gets
-// the runner's own database handle, wrapped in seamDB.
-const seamDriver = "oprunner-seam"
+// handleDriver is the walletdb driver name under which wallet.OpenDB gets
+// the runner's own database handle, wrapped in handleDB.
+const handleDriver = "oprunner-handle"
 
 func init() {
 	err := walletdb.RegisterDriver(walletdb.Driver{
-		DbType: seamDriver,
+		DbType: handleDriver,
 		Create: func(...any) (walletdb.DB, error) {
-			return nil, errors.New("oprunner-seam opens an existing handle only")
+			return nil, errors.New("oprunner-handle opens an existing handle only")
 		},
 		Open: func(args ...any) (walletdb.DB, error) {
 			if len(args) != 1 {
-				return nil, errors.New("oprunner-seam takes one walletdb.DB")
+				return nil, errors.New("oprunner-handle takes one walletdb.DB")
 			}
 			db, ok := args[0].(walletdb.DB)
 			if !ok {
-				return nil, errors.New("oprunner-seam takes one walletdb.DB")
+				return nil, errors.New("oprunner-handle takes one walletdb.DB")
 			}
-			return seamDB{db}, nil
+			return handleDB{db}, nil
 		},
 	})
 	if err != nil {
@@ -62,83 +60,16 @@ func init() {
 	}
 }
 
-var (
-	waddrmgrKey = []byte("waddrmgr") // wallet/udb/migration.go:18
-	addrBucket  = []byte("addr")     // wallet/udb/addressdb.go:180
-)
+var _ walletdb.DB = handleDB{}
 
-// The address row (serializeAddressRow, wallet/udb/addressdb.go:1136-1152)
-// and its key (the SHA-256 of the address ID, putAddress, :1337-1351).
-const (
-	addrKeyLen   = 32
-	addrRowHead  = 18 // type, account, add time, unused byte, raw-data length
-	addTimeStart = 5
-	addTimeEnd   = 13
-)
+// handleDB passes everything to the runner's handle except Close, which
+// does not close it: the handle outlives the session.
+type handleDB struct{ walletdb.DB }
 
-var (
-	_ walletdb.DB          = seamDB{}
-	_ walletdb.ReadWriteTx = seamTx{}
-)
-
-// seamDB passes everything to the runner's handle except that read-write
-// transactions are wrapped. Close does not close the runner's handle.
-type seamDB struct{ walletdb.DB }
-
-func (d seamDB) BeginReadWriteTx() (walletdb.ReadWriteTx, error) {
-	tx, err := d.DB.BeginReadWriteTx()
-	if err != nil {
-		return nil, err
-	}
-	return seamTx{tx}, nil
-}
-
-func (seamDB) Close() error { return nil }
-
-type seamTx struct{ walletdb.ReadWriteTx }
-
-func (t seamTx) ReadWriteBucket(key []byte) walletdb.ReadWriteBucket {
-	b := t.ReadWriteTx.ReadWriteBucket(key)
-	if b == nil || !bytes.Equal(key, waddrmgrKey) {
-		return b
-	}
-	return mgrBucket{b}
-}
-
-type mgrBucket struct{ walletdb.ReadWriteBucket }
-
-func (b mgrBucket) NestedReadWriteBucket(key []byte) walletdb.ReadWriteBucket {
-	n := b.ReadWriteBucket.NestedReadWriteBucket(key)
-	if n == nil || !bytes.Equal(key, addrBucket) {
-		return n
-	}
-	return addrRows{n}
-}
-
-// addrRows rewrites the add time of every address row put.
-type addrRows struct{ walletdb.ReadWriteBucket }
-
-func (b addrRows) Put(key, value []byte) error {
-	return b.ReadWriteBucket.Put(key, stampAddTime(key, value, seam.Now().Unix()))
-}
-
-// stampAddTime returns value with its add time set to unix when key and
-// value have the shape of an address row (serializeAddressRow,
-// wallet/udb/addressdb.go:1136-1152: a 32-byte key; 1 byte type 0 to 2,
-// 4 bytes account, 8 bytes add time, 1 unused byte, 4 bytes raw-data
-// length, then that many bytes), and value unchanged otherwise.
-func stampAddTime(key, value []byte, unix int64) []byte {
-	if len(key) != addrKeyLen || len(value) < addrRowHead || value[0] > 2 ||
-		uint64(len(value)) != uint64(addrRowHead)+uint64(binary.LittleEndian.Uint32(value[14:18])) {
-		return value
-	}
-	out := bytes.Clone(value)
-	binary.LittleEndian.PutUint64(out[addTimeStart:addTimeEnd], uint64(unix))
-	return out
-}
+func (handleDB) Close() error { return nil }
 
 // walletOpen runs wallet.Open over the runner's database handle (through
-// seamDB) with the script's gap limit and no network backend, then closes
+// handleDB) with the script's gap limit and no network backend, then closes
 // the copied udb's Manager. An error from wallet.Open is the operation's
 // result and leaves the copied udb open.
 func (r *runner) walletOpen(a *opArgs) error {
@@ -146,7 +77,7 @@ func (r *runner) walletOpen(a *opArgs) error {
 	if err != nil {
 		return err
 	}
-	db, err := wallet.OpenDB(seamDriver, r.db)
+	db, err := wallet.OpenDB(handleDriver, r.db)
 	if err != nil {
 		return err
 	}

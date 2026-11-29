@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"decred.org/dcrwallet/v5/errors"
-	"decred.org/dcrwallet/v5/wallet/txauthor"
 	"decred.org/dcrwallet/v5/wallet/txrules"
 	"decred.org/dcrwallet/v5/wallet/txsizes"
 	"decred.org/dcrwallet/v5/wallet/walletdb"
@@ -29,6 +28,7 @@ import (
 	"github.com/decred/dcrd/wire"
 	"github.com/jzbz/dcr-purse/tools/oracle/cmd/oprunner/internal/compat"
 	"github.com/jzbz/dcr-purse/tools/oracle/cmd/oprunner/internal/rand"
+	"github.com/jzbz/dcr-purse/tools/oracle/cmd/oprunner/internal/txauthor"
 )
 
 const (

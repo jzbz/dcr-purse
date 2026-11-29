@@ -6,7 +6,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -17,6 +16,7 @@ import (
 	"decred.org/dcrwallet/v5/errors"
 	upstreamudb "decred.org/dcrwallet/v5/wallet/udb"
 	"github.com/jzbz/dcr-purse/tools/oracle/cmd/oprunner/internal/udb"
+	"github.com/jzbz/dcr-purse/tools/oracle/cmd/oprunner/internal/wallet"
 )
 
 // A panic in the runner's own code must end the run as a runner fault,
@@ -54,8 +54,21 @@ func TestUpstreamPanicIsAnOperationResult(t *testing.T) {
 	}
 }
 
-// A panic inside dcrwallet's unmodified packages (the wallet session's
-// wallet package and the udb under it) is dcrwallet behaviour too.
+// A panic inside the wallet copy, which the wallet session runs, is
+// dcrwallet behaviour.
+func TestWalletCopyPanicIsAnOperationResult(t *testing.T) {
+	err := recovered(func() error {
+		var w *wallet.Wallet
+		_ = w.ChainParams() // dereferences the nil wallet inside the copy
+		return nil
+	})
+	if _, ok := err.(*panicError); !ok {
+		t.Fatalf("a panic inside the wallet copy gave %T %v, want *panicError", err, err)
+	}
+}
+
+// A panic inside dcrwallet's unmodified packages (the udb the exporter
+// opens snapshots with) is dcrwallet behaviour too.
 func TestUnmodifiedDcrwalletPanicIsAnOperationResult(t *testing.T) {
 	err := recovered(func() error {
 		var s *upstreamudb.Store
@@ -120,41 +133,6 @@ func TestTolerated(t *testing.T) {
 	}
 	if !tolerated(host, []errors.Kind{errors.NotExist}) {
 		t.Fatal("GetVSPHost's canonicalized error lost its kind")
-	}
-}
-
-// The wallet session's interposer rewrites exactly the add time of an
-// address row (wallet/udb/addressdb.go:1136-1152) and nothing else.
-func TestStampAddTime(t *testing.T) {
-	raw := []byte{0, 0, 0, 0, 7, 0, 0, 0} // a chained address's branch and index
-	row := make([]byte, 18+len(raw))
-	row[0] = 0                                         // adtChain
-	binary.LittleEndian.PutUint32(row[1:5], 3)         // account
-	binary.LittleEndian.PutUint64(row[5:13], 12345678) // the real clock
-	binary.LittleEndian.PutUint32(row[14:18], uint32(len(raw)))
-	copy(row[18:], raw)
-	key := bytes.Repeat([]byte{0xaa}, 32)
-
-	got := stampAddTime(key, row, 1794990000)
-	if binary.LittleEndian.Uint64(got[5:13]) != 1794990000 {
-		t.Fatal("add time not rewritten")
-	}
-	if !bytes.Equal(got[:5], row[:5]) || !bytes.Equal(got[13:], row[13:]) {
-		t.Fatal("bytes other than the add time changed")
-	}
-	if binary.LittleEndian.Uint64(row[5:13]) != 12345678 {
-		t.Fatal("the caller's buffer was modified")
-	}
-	// Anything not shaped like an address row passes unchanged.
-	for _, c := range []struct{ k, v []byte }{
-		{key[:20], row},
-		{key, row[:17]},
-		{key, append(append([]byte{}, row...), 0)},
-		{key, append([]byte{9}, row[1:]...)},
-	} {
-		if !bytes.Equal(stampAddTime(c.k, c.v, 1), c.v) {
-			t.Fatalf("a non-row value was rewritten: %x", c.v)
-		}
 	}
 }
 

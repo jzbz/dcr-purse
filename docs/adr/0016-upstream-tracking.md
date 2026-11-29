@@ -36,7 +36,9 @@ defined way, and none defines it:
   Consequences add "every Rule 5 trace repeated in the pin review", `:258-261`).
 - ADR-0001 repeats its audit at every pin move
   (`docs/adr/0001-logical-export-format.md:868`); ADR-0002 regenerates the
-  runner's second copy of udb (`docs/adr/0002-operation-script-format.md:615`).
+  runner's copies of udb and the wallet package
+  (`docs/adr/0002-operation-script-format.md:698-701`, and its addendum
+  "The wallet session runs the wallet copy").
 - Spec 23 §5.4.2 item 3: oracle versions move only when the pin moves
   (`docs/specs/23-upstream-tests-oracle-plan.md:1398`); spec 25 carries
   over dcroxide's rule that frozen batteries are regenerated, never
@@ -107,10 +109,13 @@ not counted).
   the skew checks (`crates/purse-testutil/tests/skew.rs`), which hold
   `docs/SKEW.md`'s header to the pins.
 - **The oracle's copies of upstream source.** The operation-script runner
-  links copies of dcrwallet's `wallet/udb` (every non-test file),
-  `wallet/internal/snacl`, `internal/compat` and `kdf`, with the listed
-  rewrites that inject randomness, clock and processor count
-  (`tools/oracle/cmd/oprunner/internal/README.md`); the snacl oracle links
+  links copies of dcrwallet's `wallet` (every non-test file), `wallet/udb`
+  (every non-test file), `wallet/txauthor`, `wallet/internal/snacl`,
+  `internal/compat`, `internal/loggers` and `kdf`, and of dcrd's
+  `crypto/rand`, with the listed rewrites that inject randomness, clock
+  and processor count (`tools/oracle/cmd/oprunner/internal/README.md`;
+  the `wallet`, `wallet/txauthor` and `internal/loggers` copies were added
+  2026-11-29); the snacl oracle links
   a verbatim copy of `wallet/internal/snacl/snacl.go`
   (`tools/oracle/internal/snaclcopy/README.md`). Go tests hold each copy to
   the upstream file of the version `go.mod` pins (`copies_test.go`,
@@ -120,8 +125,13 @@ not counted).
   TestCopiesAreVerbatim`; `snacl.go` replaced by hand). The header of
   `copies_test.go` lists a hand audit of the unmodified dependencies the
   copies call, which a move repeats; ADR-0002 requires the same
-  (`docs/adr/0002-operation-script-format.md:615-618`). These run only
-  under `go test` in `tools/oracle`, not in the cargo workspace.
+  (`docs/adr/0002-operation-script-format.md:580-588`).
+  `TestDependencyAuditIsCurrent` in the same file scans those
+  dependencies again and fails unless it finds exactly the sources the
+  audit's table lists; on a failure it prints the table entry for what it
+  found, which goes into the table once its reasons are re-read. These
+  run only under `go test` in `tools/oracle`, not in the cargo
+  workspace.
 - **Frozen files.** The 71 files under `crates/*/tests/data` fall into
   three groups by how they depend on the pin:
 

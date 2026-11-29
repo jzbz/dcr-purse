@@ -275,8 +275,20 @@ var RepoTable = Table{
 			Regenerate: "copy dcrwallet's go.mod at the new pin verbatim; go test ./internal/deps (it holds the copy's hash to go.sum)",
 		},
 		{
+			Oracle: "cmd/oprunner/internal/wallet", Package: "cmd/oprunner/internal/wallet", Upstream: []string{"wallet/"},
+			Regenerate: "PURSE_REGEN_COPIES=1 go test ./cmd/oprunner -run TestCopiesAreVerbatim, then repeat the audit in copies_test.go's header for every dependency package the move changes (TestDependencyAuditIsCurrent reports those whose sources changed, not all of them)",
+		},
+		{
 			Oracle: "cmd/oprunner/internal/udb", Package: "cmd/oprunner/internal/udb", Upstream: []string{"wallet/udb/"},
 			Regenerate: "PURSE_REGEN_COPIES=1 go test ./cmd/oprunner -run TestCopiesAreVerbatim, then repeat the audit in copies_test.go's header",
+		},
+		{
+			Oracle: "cmd/oprunner/internal/txauthor", Package: "cmd/oprunner/internal/txauthor", Upstream: []string{"wallet/txauthor/"},
+			Regenerate: "PURSE_REGEN_COPIES=1 go test ./cmd/oprunner -run TestCopiesAreVerbatim",
+		},
+		{
+			Oracle: "cmd/oprunner/internal/loggers", Package: "cmd/oprunner/internal/loggers", Upstream: []string{"internal/loggers/loggers.go"},
+			Regenerate: "PURSE_REGEN_COPIES=1 go test ./cmd/oprunner -run TestCopiesAreVerbatim",
 		},
 		{
 			Oracle: "cmd/oprunner/internal/snacl", Package: "cmd/oprunner/internal/snacl", Upstream: []string{"wallet/internal/snacl/snacl.go"},

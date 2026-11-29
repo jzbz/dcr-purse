@@ -46,9 +46,12 @@
 // runner therefore links copies (the copy technique of docs/specs/23
 // section 5.5), all under internal/:
 //
+//	internal/wallet  wallet, every non-test file
 //	internal/udb     wallet/udb, every non-test file
+//	internal/txauthor wallet/txauthor (author.go)
 //	internal/snacl   wallet/internal/snacl (internal: not importable here)
 //	internal/compat  internal/compat (internal: not importable here)
+//	internal/loggers internal/loggers (internal: not importable here)
 //	internal/kdf     kdf
 //	internal/rand    dcrd/crypto/rand: default.go, uniform.go, doc.go
 //	                 copied; prng.go replaced by the seeded stream of
@@ -59,19 +62,23 @@
 // copies_test.go fails unless each copied file equals the file of the
 // module version go.mod pins, in the module cache, after exactly these
 // rewrites and a gofmt pass, each with its exact count: imports of
-// dcrd/crypto/rand, wallet/internal/snacl, internal/compat and kdf point
-// at the copies; time.Now() becomes seam.Now() (5 sites); runtime.NumCPU()
-// becomes seam.NumCPU() (1 site); addressdb.go loses its then unused time
-// import. It also fails on any clock read, randomness import or processor
-// count left anywhere in the copies, and its header lists the hand audit
-// of the unmodified dependencies the copies call. The exporter
+// dcrd/crypto/rand, wallet/internal/snacl, internal/compat,
+// internal/loggers, kdf, wallet/udb and wallet/txauthor point at the
+// copies; time.Now() becomes seam.Now() (5 sites in udb, 15 in wallet);
+// runtime.NumCPU() becomes seam.NumCPU() (1 site in kdf, 4 in wallet); a
+// time or runtime import those calls alone used goes with them. It also
+// fails on any clock read, randomness import or processor count left
+// anywhere in the copies (one counted exception, a timer of mixed ticket
+// purchases), its header lists the hand audit of the unmodified
+// dependencies the copies call, and a third test checks their sources,
+// each by file and enclosing function, against that audit. The exporter
 // (tools/oracle/internal/walletexport, shared with cmd/walletexport) opens
 // each snapshot with the unmodified udb.
 //
 // The wallet session (wallet.open to wallet.close, ops_wallet.go) runs the
-// unmodified wallet package over the same database handle, through a
-// walletdb interposer that stamps the address rows its unmodified udb
-// writes with the injected clock instead of time.Now().
+// wallet copy over the same database handle, so the address rows its udb
+// writes carry seam.Now() and its Manager's passphrase-hasher key comes
+// from the seeded stream, as the copied udb's own do.
 //
 // # Every nondeterminism source the operations reach
 //
@@ -91,11 +98,11 @@
 //	shuffle of remaining keys              txmined.go:3169                     the same
 //	address add time, manager creation     addressdb.go:1360, 1375, 1390, 1683 seam.Now (setup.clock)
 //	transaction store creation date        txdb.go:2181                        seam.Now
-//	address add time written in a wallet   addressdb.go:1360 of the unmodified the session's interposer
-//	  session (Wallet.nextAddress through    udb                              (seamDB) rewrites it to
-//	  SyncAccountToAddrIndex)                                                 seam.Now in the stored row
-//	passphrase-hasher keys of the wallet   the unmodified udb's Open          not injected: memory only,
-//	  session's Manager                                                       never in a result
+//	address add time written in a wallet   addressdb.go:1360, from the         seam.Now
+//	  session (Wallet.nextAddress through    wallet copy
+//	  SyncAccountToAddrIndex)
+//	passphrase-hasher key of the wallet    addressmanager.go:2783, from        seeded stream (32 bytes
+//	  session's Manager                      wallet.Open's udb.Open            at each wallet.open)
 //	error separator                        errors/errors.go:27 (":\n\t")      the daemon's ":: "
 //	received time a Go caller passes       callers' time.Now()                 tx.build: "received" or
 //	  (NewTxRecordFromMsgTx)                                                   the injected clock
@@ -107,9 +114,10 @@
 //
 // No other source is reached: hdkeychain.GenerateSeed (operating system
 // randomness) is never called, since scripts supply the seed; of the wallet
-// package only address issuance is in the vocabulary, and it draws nothing
-// (its draws, coin selection shuffles, change position and jitter, are
-// outside it). The stream and the seam are process-global; the
+// package only opening and address issuance are in the vocabulary: opening
+// draws its Manager's passphrase-hasher key and issuance draws nothing (the
+// package's other draws, coin selection shuffles, change position and
+// jitter, are outside it). The stream and the seam are process-global; the
 // runner executes one script at a time on one goroutine, so the order of
 // draws is the order of the operations.
 //
@@ -241,10 +249,10 @@
 //	                    exists, and dcr-purse reads no dcrwallet database
 //	                    (ADR-0013)
 //	UseLogger           logging only
-//	the rest of the     transaction creation, ticket purchase, discovery: they draw
-//	  wallet package    randomness (wallet/createtx.go, txauthor) or need a chain
-//	                    backend, and the wallet package links the unmodified udb, so
-//	                    those draws would not come from the seeded stream; spec 23's
+//	the rest of the     transaction creation, ticket purchase, discovery: not yet
+//	  wallet package    operations; their draws (wallet/createtx.go, txauthor) reach
+//	                    the seeded stream through the copies, and the chain-backend
+//	                    paths need a backend the runner does not give; spec 23's
 //	                    wallet.script is a separate runner
 //	chain-backend states revocations mined by a real chain, tspend and treasury-base
 //	                    transactions, a missing-cfilters state (only upgrades from

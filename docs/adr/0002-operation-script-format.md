@@ -100,7 +100,8 @@ nondeterministic value is the add time its unmodified udb writes into each
 new address row (`wallet/udb/addressdb.go:1360`). (b) handles that with a
 `walletdb` interposer that rewrites that field to the injected clock as the
 row is put, so results and exports stay exact. (c) would leave the restore
-contract's "next address issued" untested. Chosen: (b).
+contract's "next address issued" untested. Chosen: (b). *(2026-11-29: (a)
+replaces (b); addendum "The wallet session runs the wallet copy".)*
 
 **Results.** (a) Go's own `encoding/json` of udb's types; (b) a projection
 per operation into JSON objects with fixed member names, specified here
@@ -323,7 +324,10 @@ handle is an interposer that rewrites the add time of every address row put
 into `waddrmgr`'s `addr` bucket (bytes 5 to 12 of the row,
 `wallet/udb/addressdb.go:1136-1152`) to the injected clock, which is what
 the copied udb's seam would have written. A failing `wallet.open` is an
-operation result and leaves the copied udb open.
+operation result and leaves the copied udb open. *(2026-11-29: the session
+runs the wallet copy, which links the copied udb: the hasher key comes
+from the seeded stream and the add time from `seam.Now()`, and the
+interposer is gone; addendum "The wallet session runs the wallet copy".)*
 
 **Runner state.** The runner's bookkeeping that names or unlocks database
 state is transactional with the database transaction that changed it: the
@@ -562,7 +566,9 @@ Per operation (`—` is `null`):
 - One script runs on one goroutine; every draw and clock read happens in
   operation order. The exporter's own udb (unmodified, used on snapshots)
   and the wallet session's unmodified udb never touch the injected stream;
-  what they draw stays in memory.
+  what they draw stays in memory. *(2026-11-29: the wallet session's udb is
+  the copy now, and its draws are on the stream; the exporter's is still
+  the unmodified one.)*
 - Two runs of one script give byte-identical `results.jsonl` and exports.
 - A change of only `setup.rand` changes only `~r`/`~cr` values, `drawn`,
   and the exports' `~` fields; a change of only `setup.clock` (with
@@ -577,6 +583,9 @@ Per operation (`—` is `null`):
   that way, and the header of `tools/oracle/cmd/oprunner/copies_test.go`
   records their hand audit at the pin (sources exist in `txauthor`,
   `secp256k1`, `hdkeychain`, `txscript`, `wire` and `slog`; none is reached).
+  *(2026-11-29: the audit now covers the wallet copy's closure as well,
+  and `TestDependencyAuditIsCurrent` checks it source by source; addendum
+  "The wallet session runs the wallet copy".)*
 
 ### 6. The Rust runner
 
@@ -713,7 +722,23 @@ the `wallet.*` operations), and those exports.
 1. The rest of the wallet-package runner (spec 23 `wallet.script`):
    transaction creation, ticket purchase, discovery. They draw randomness in
    the wallet package and need either a copy of it under the same seams or
-   a decision that those paths compare masked only.
+   a decision that those paths compare masked only. *Dated note,
+   2026-11-29: the injection half of this item is closed for the wallet
+   package. Its copy, under the same seams, is in
+   `tools/oracle/cmd/oprunner/internal/wallet` (addendum "The wallet
+   session runs the wallet copy"; the copy, rather than masked-only
+   comparison or a second module, was decided by the project owner on
+   2026-11-28), so the draws those paths make in the wallet package and
+   `txauthor` reach the seeded stream. A mixed ticket purchase (and
+   mixing an output) also draws in the unmodified mixing client
+   (`mixing/mixclient`: key generation, its PRNG seed, `rand.BigInt` and
+   jitter), which reads upstream `dcrd/crypto/rand`, keyed from the
+   operating system, and stays outside the seams (header of
+   `tools/oracle/cmd/oprunner/copies_test.go`); the runner starts no
+   mixing client, so such a purchase run there would stop with "mixing
+   client is not running" (`wallet/mixing.go:591-597`) before any of
+   those draws. The operations themselves are not written yet and stay
+   open as Phase 4 work.*
 2. Whether the Rust store commits to Go's draw order (`drawn` equality and
    exact exports), or only to masked equality (spec 23 §13). *For the
    transaction store's random selections it does (addendum of
@@ -774,6 +799,8 @@ rest"):
 
 1. *Address issuance* is covered through dcrwallet's unmodified wallet
    package plus the add-time interposer, not by copying the wallet package.
+   *(2026-11-29: replaced by the wallet copy; addendum "The wallet session
+   runs the wallet copy".)*
 2. *The in-memory state Go keeps after a rolled-back transaction* (open
    item 6; QK-0733) is not reproduced: dcr-purse keeps memory consistent
    with the store, and the difference is a recorded divergence under
@@ -987,3 +1014,62 @@ runner, with as many result lines in each of the two frozen files that
 hold it; counted, its runs of blocks are four operations. A script without
 `count` gives the same results as before the argument existed. *`count`
 is kept (decided, project owner, 2026-11-28).*
+
+## Addendum, 2026-11-29 — The wallet session runs the wallet copy
+
+The operation-script runner links a copy of dcrwallet's `wallet` package
+at the pin (`tools/oracle/cmd/oprunner/internal/wallet`, every non-test
+file), made by the technique section 2 chose for udb: imports of `udb`,
+`txauthor`, `internal/compat`, `internal/loggers` and `dcrd/crypto/rand`
+point at copies (`txauthor` and `internal/loggers` are new copies, and the
+udb copy imports the `txauthor` copy so the two share one `InputDetail`
+type), the 15 `time.Now()` calls become `seam.Now()` and the 4
+`runtime.NumCPU()` calls `seam.NumCPU()`. `copies_test.go` holds every
+copied file to the module cache after exactly those rewrites, scans the
+copies for any clock read, randomness source or processor count left in
+place (one counted exception: the `time.Until` of the mixed ticket
+purchase's trickle timer, `wallet/createtx.go`, which paces publication
+and writes nothing), and checks the sources in every package outside
+the standard library the copies reach against the hand audit in its
+header (`TestDependencyAuditIsCurrent`): the audit's table names each
+source by file, enclosing function and what it is, so a dependency change
+that adds, removes, moves to another function or replaces a source fails
+until the audit is repeated. A change that leaves a function's sources as
+they were but changes what reaches them passes the test; the audit's
+reasons are re-read by hand on every pin move or dependency bump.
+
+The wallet session (section 2, "The wallet session") now runs the copy
+over the runner's database handle. Its rules, operations and result shapes
+are unchanged. Two things differ from the unmodified package it ran
+before:
+
+- The address rows `SyncAccountToAddrIndex` writes carry `seam.Now()`
+  from the udb copy itself, so the `walletdb` interposer that rewrote
+  their add time is removed. The session's handle is still wrapped, only
+  so that the wallet's `Close` leaves the runner's handle open.
+- `wallet.Open` opens its `Manager` with the udb copy, which draws the
+  32-byte passphrase-hasher key (`wallet/udb/addressmanager.go:2783`) from
+  the seeded stream instead of the operating system's. Every
+  `wallet.open` record therefore carries `drawn` 32, as every
+  `wallet.close` record (the copied udb's `Open`) already did, and the
+  stream stands 32 bytes further on after it. The key stays in memory and
+  reaches no result and no database.
+
+The second point changes the frozen vector of corpus script
+`18-wallet-addresses`
+(`crates/purse-export-check/tests/data/opvectors/18-wallet-addresses.opv`)
+in its three `wallet.open` result lines, each of which gains
+`"drawn":32`; every other line and the final export beside it are byte
+for byte as before, and the regenerator reproduces the file. No other
+frozen file changes. No comparison with the Rust runner reads `drawn` for
+`wallet.*` operations: the Rust runner refuses them (its skip list
+names `18-wallet-addresses`), and a random store operation without a
+`rand` key right after a wallet operation is already a script fault there
+(addendum of 2026-11-24).
+
+Why: the wallet operations of Phase 4 (input selection, transaction
+creation, ticket purchase) draw in the wallet package and in `txauthor`,
+and their `drawn` and `~r` values are to be compared exactly; with the
+unmodified package those draws would come from the operating system. The
+draws of a mixed purchase in the unmodified mixing client stay with the
+operating system (open item 1).

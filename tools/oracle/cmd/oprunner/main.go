@@ -263,6 +263,12 @@
 //	  LockedOutpoint,                        wallet.locked_outpoint,
 //	  ResetLockedOutpoints,                  wallet.reset_locked_outpoints,
 //	  LockedOutpoints                        wallet.locked_outpoints (sorted)
+//	Wallet.SignTransaction (with           wallet.sign_transaction (ops_wallet_sign.go;
+//	  dcrutil.DecodeWIF, NewWIF for the      the per-input errors and the call's error
+//	  supplied keys), CreateSignature,       both recorded), wallet.create_signature,
+//	  SignHashes, SignMessage,               wallet.sign_hashes, wallet.sign_message,
+//	  VerifyMessage, AccountXpub (derived    wallet.verify_message; no draw (RFC 6979)
+//	  addresses in a session)
 //
 // Not covered, and why:
 //

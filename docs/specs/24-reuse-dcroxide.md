@@ -1303,7 +1303,8 @@ its string (quirk Q-6).
    `WIF is not for the network identified by ` followed by Go's `%#04x`
    rendering of the **expected** two bytes (`wif.go:37-40`). By Go's `fmt`
    rules for a byte array that is `0x` and the four hex digits, `0x22de` on
-   mainnet; this was derived, not executed (open question O-6).
+   mainnet; this was derived, not executed (open question O-6; confirmed by
+   the oracle on 2026-11-30).
 5. Switch on `decoded[2]`:
    - 0: private key = `decoded[3..35]`; public key = compressed
      `PrivKeyFromBytes(key).PubKey()` (the key is reduced modulo N, no error);
@@ -1830,6 +1831,11 @@ sentinel as a distinct, comparable variant with the text above as its
   (`ecdsa.rs:619`), so the wallet applies `n` first. `SignCompact` and
   `RecoverCompact` are only ever given a 32-byte `chainhash.HashB` result
   (`wallet/wallet.go:2030`, `:2044`).
+  *Confirmed by the oracle (2026-11-30): the wallet's signing scripts sign
+  hashes of 0, 1, 31, 32, 33 and 64 bytes, the group order and 32 bytes of
+  0xff through `SignHashes` on four networks, Go's signatures equal to
+  `purse-wallet`'s, which normalizes as above before dcroxide's `sign`
+  (`crates/purse-udb/tests/wallet_sign.rs`).*
 - **Q-32. Three websocket replies bypass `MarshalResponse`.** They marshal a
   `dcrjson.Response` struct whose `Jsonrpc` field was never set, so the
   reply begins `{"jsonrpc":"","result":` — an empty version string where
@@ -2129,10 +2135,34 @@ estimate.
 - **O-5.** Are the strings in `dcroxide_txscript::sign::SignError` equal to
   the Go sign package's error strings for every path dcrwallet can reach?
   Settle by an oracle differential on failing inputs.
+
+  *Settled for the wallet's signing calls (2026-11-30): the oracle runner's
+  `wallet.sign_transaction` and `wallet.create_signature` (ADR-0002, addendum
+  "Signing") run dcrwallet's `SignTransaction` and `CreateSignature` over
+  failing inputs on four networks, and every text reached, dcrd's sign package
+  through dcroxide's `SignError` (`can't sign unknown transactions`, the key
+  and script lookups' errors passed through) and the signature hash's
+  (`attempt to sign single input at index <i> >= <n> outputs`, a script parse
+  error), equals Go's (`crates/purse-udb/tests/wallet_sign.rs`,
+  `signing_scripts_match_go`, frozen in `wallet_sign_vectors.txt`). The
+  wallet's key sources always answer with ECDSA keys, so the `SignError`
+  paths of other key types are reached only by a library caller's own key
+  database; those stay with `purse-txauthor`'s own vectors and recorded
+  divergences (QK-0682, QK-0745, QK-0746) and are not compared here.*
 - **O-6.** Exact text of `ErrWrongWIFNetwork` (derived as
   `WIF is not for the network identified by 0x22de` on mainnet) and the
   public key bytes `edwards.PrivKeyFromScalar` yields for a given 32-byte
   scalar. Settle through the oracle.
+
+  *Settled (2026-11-30): `purse-dcrutil`'s frozen WIF vectors
+  (`crates/purse-dcrutil/tests/data/wif_vectors.txt`, from the `dcrutil`
+  oracle) hold `DecodeWIF`'s wrong-network text for every network id and the
+  public key of each Ed25519 WIF Go encodes, equal to `purse-dcrutil`'s; and
+  the wallet's signing scripts decode a WIF of another network in
+  `wallet.sign_transaction` on each of the four networks, Go's text equal to
+  dcr-purse's: `WIF is not for the network identified by 0x22de` (mainnet),
+  `0x230e` (testnet3), `0x2307` (simnet) and `0x22fe` (regnet), Go's `%#04x`
+  of the expected id as derived above.*
 - **O-7.** Which Go release is the reference for behaviour dcr-purse takes
   from Go's standard library (decision D-6)?
 - **O-8.** Does the handshake of `dcroxide-node/src/socks.rs` equal

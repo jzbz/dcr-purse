@@ -12,11 +12,12 @@ use std::cell::RefCell;
 
 use dcroxide_chaincfg::Params;
 use dcroxide_dcrec::secp256k1::ReducedPrivateKey;
-use dcroxide_txscript::SIG_HASH_ALL;
 use dcroxide_txscript::sign::{KeyDb, ScriptDb, SignError, SignatureType, sign_tx_output};
 use dcroxide_txscript::stdaddr::{Address, AddressParamsV0};
+use dcroxide_txscript::{SIG_HASH_ALL, SigHashType};
 use dcroxide_wire::MsgTx;
 use purse_errors::AnyError;
+use zeroize::Zeroizing;
 
 use crate::author::AuthoredTx;
 
@@ -40,6 +41,9 @@ pub trait SecretsSource {
     /// Go's error, `cannot sign tx input: private key is zero`; for ECDSA,
     /// which Go signs with, with `invalid privkey` (QK-0682). An Ed25519
     /// key is the 64-byte seed and public key, as in Go.
+    ///
+    /// The signing loop wipes the bytes of a secp256k1 key once it has read
+    /// them; an Ed25519 key is handed to dcroxide's signer as it is.
     fn get_key(&mut self, addr: &Address) -> Result<(Vec<u8>, SignatureType, bool), AnyError>;
     /// The redeem script for the pay-to-script-hash address `addr` (Go
     /// `GetScript`).
@@ -111,14 +115,19 @@ const SCHNORR_ZERO_KEY: &str = "cannot sign tx input: private key is zero";
 ///
 /// A key that reduces to zero is an error for Schnorr, with Go's text. For
 /// ECDSA Go signs with it, for the point at infinity; that is not
-/// reproduced (ADR-0012 Rule 7, QK-0682): the key is passed on unchanged and
-/// dcroxide refuses it with `invalid privkey`.
+/// reproduced (ADR-0012 Rule 7, QK-0682): a copy of the key is passed on
+/// and dcroxide refuses it with `invalid privkey`.
+///
+/// The `Vec` the source handed over is wiped when this returns, whichever
+/// way; the one returned, which dcroxide's `KeyDb` trait takes, is dropped
+/// by dcroxide unwiped (`docs/PARITY.md`, `purse-wallet` signing).
 fn go_secp_key(key: Vec<u8>, sig_type: SignatureType) -> Result<Vec<u8>, &'static str> {
+    let key = Zeroizing::new(key);
     match ReducedPrivateKey::from_bytes(&key) {
         ReducedPrivateKey::Key(k) => Ok(k.serialize().to_vec()),
         ReducedPrivateKey::Zero => match sig_type {
             SignatureType::SchnorrSecp256k1 => Err(SCHNORR_ZERO_KEY),
-            _ => Ok(key),
+            _ => Ok(key.to_vec()),
         },
     }
 }
@@ -250,6 +259,56 @@ where
         }
     }
     Ok(())
+}
+
+/// Signs input `idx` of `tx`, spending the previous output script
+/// `pk_script`, with any hash type, keys and redeem scripts looked up in
+/// `secrets`, and merges the result with the input's existing signature
+/// script `previous_script` (dcrd `sign.SignTxOutput` with one
+/// [`SecretsSource`] as both its `KeyDB` and its `ScriptDB`, as
+/// dcrwallet's `SignTransaction` passes one value as both).
+///
+/// The keys are read as [`add_all_input_scripts`] reads them (see
+/// [`SecretsSource::get_key`]), and the network's address prefixes are
+/// taken from `secrets` once per call, as Go's caller passes its
+/// `ChainParams()` once per input.
+///
+/// # Errors
+///
+/// As one input of [`add_all_input_scripts`]: a lookup's own error,
+/// unchanged; the signer's text; [`INVALID_PUBKEY_SCRIPT`] and
+/// [`NESTED_SCRIPT_HASH_MERGE`] where Go panics or recurses without end
+/// (QK-0745, QK-0746); and, where a signature hash is computed for an
+/// `idx` past the inputs under `SigHashAnyOneCanPay` and dcrd slices out
+/// of range, dcroxide's `cannot sign input <idx> of a transaction with
+/// <n> inputs: the input index is out of range` (dcroxide QK-0035).
+pub fn sign_tx_input<S>(
+    tx: &MsgTx,
+    idx: usize,
+    pk_script: &[u8],
+    hash_type: SigHashType,
+    secrets: &mut S,
+    previous_script: &[u8],
+    is_treasury_enabled: bool,
+) -> Result<Vec<u8>, AnyError>
+where
+    S: SecretsSource + ?Sized,
+{
+    let params = Prefixes::of(secrets.chain_params());
+    let lookups = Lookups(RefCell::new(secrets));
+    let (mut kdb, mut sdb) = (&lookups, &lookups);
+    sign_tx_output(
+        &params,
+        tx,
+        idx,
+        pk_script,
+        hash_type,
+        &mut kdb,
+        &mut sdb,
+        previous_script,
+        is_treasury_enabled,
+    )
+    .map_err(into_any_error)
 }
 
 impl AuthoredTx {

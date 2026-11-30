@@ -1310,3 +1310,113 @@ set of 8 of them (`wallet_lock_genvectors.txt`, replayed by
 `TestLockedOutpointAmountRoundTrip` (`ops_wallet_lock_test.go`), check
 the options, the log capture, the backend and the amount conversion
 without the Rust side.
+
+## Addendum, 2026-11-30 — Signing
+
+Brief Phase 4's signing slice (slice P8 of
+[PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md); `purse-wallet`'s `sign.rs`, `secrets.rs` and `message.rs`) adds five
+operations to the wallet session (`tools/oracle/cmd/oprunner/ops_wallet_sign.go`;
+the Rust runner's `crates/purse-udb/tests/support/runner/signops.rs`), each
+one call of the copied wallet package (`wallet/wallet.go:1975-2063`,
+`:4773-4948`):
+
+- **`wallet.sign_transaction`** `{tx, hash_type?, prev_scripts?, keys?,
+  redeem_scripts?, label?}`: `Wallet.SignTransaction` over a copy of the
+  transaction the label `tx` names (`tx.build`, `tx.raw`, or an earlier
+  `sign_transaction`'s `label`). `hash_type` is a byte, `SigHashAll` (1) by
+  default, any value passed through. `prev_scripts` is the
+  `additionalPrevScripts` map: `{outpoint, script}` (hex) or `{outpoint,
+  pay}`, `pay` an address reference that resolves without the wallet (an
+  encoded address, `ref` or `p2sh`; a derived one is a script fault), keyed
+  by the outpoint's hash, index and tree as Go's map is. `keys` is the
+  `additionalKeysByAddress` map, built as dcrwallet's `signrawtransaction`
+  builds it (`internal/rpc/jsonrpc/methods.go:5031-5068`): each entry a WIF
+  string, decoded for the wallet's network (`dcrutil.DecodeWIF`), or
+  `{key, scheme}`, encoded (`dcrutil.NewWIF`), then keyed by the encoding of
+  its public key address for its signature type and by that address's
+  pubkey-hash form; a decoding or encoding error is the operation's result.
+  Absent, the map is nil; an empty list gives an empty map, which Go treats
+  as nil. `redeem_scripts` (hex) is `p2shRedeemScriptsByAddress`, keyed by
+  each script's P2SH address, as `signrawtransaction` keys it. The result is
+  `{tx, hash, errors, fatal, keys?}`: the transaction as the call left it
+  (Go changes it in place, also when it fails), its hash, the per-input
+  `SignatureError`s in Go's order as `{input, kind, text}`, and the call's
+  own error (`null` when none), since Go returns both; `keys` lists each key
+  argument's WIF encoding, in order. With `label`, the signed transaction is
+  recorded under it as `tx.build` records a transaction (the injected clock
+  as its received time), for a later signing or, after the session, the
+  store.
+- **`wallet.create_signature`** `{tx, index, addr, hash_type?, prev_script |
+  prev_pay}`: `Wallet.CreateSignature` of input `index` (any uint32; nothing
+  checks it against the inputs, as in Go) by `addr`'s key, over the hex
+  script or the payment script of the address `prev_pay`; the result is
+  `{sig, pubkey}`.
+- **`wallet.sign_hashes`** `{hashes, addr}`: `Wallet.SignHashes`, each hash
+  hex of any length (spec 24 quirk Q-31); `{sigs, pubkey}`.
+- **`wallet.sign_message`** `{msg, addr}`: `Wallet.SignMessage`; the compact
+  signature as hex (the JSON-RPC reply's base64 is Phase 7's).
+- **`wallet.verify_message`** `{msg, sig, addr}`: the package function
+  `VerifyMessage` with the script's network; a boolean.
+
+**Addresses in the session.** The runner's `Manager` is closed during a
+session, so a derived address `{acct, branch, index}` resolves through the
+session's wallet: `Wallet.AccountXpub` (the account's extended public key
+under the operation `wallet.AccountXpub`), then its branch and index
+children, as `AccountBranchExtendedPubKey` and `Child` derive them outside
+a session; an account the wallet does not hold is the operation's result
+(`<op> addr: AccountXpub: wallet.AccountXpub: item does not exist: no
+account 7`). `AccountXpub` draws nothing: `Open` has loaded every account.
+
+**Draws.** Signing is RFC 6979 deterministic: none of the five calls
+draws or reads the clock on either side (`purse-wallet`'s
+`signing_draws_nothing` and `message_signing_draws_nothing`), and
+`check_wallet_draws` holds every count of the signing sessions equal.
+`sign_transaction`'s `label` reads the injected clock for the received
+time it records, which no result of a session shows.
+
+**Divergences**, each kept out of the corpus and run by a test that shows
+Go's record beside dcr-purse's, every other record of its script equal
+(`crates/purse-udb/tests/wallet_sign.rs`): QK-0201, the supplied WIFs Go
+prints in the missing-key error, redacted
+(`missing_supplied_key_redacts_the_wifs_go_prints`); QK-0493, a previous
+output index past the outputs of a stored transaction, where Go panics
+(`previous_output_past_the_outputs_is_an_error_where_go_panics`);
+`CreateSignature` past the inputs under `SigHashAnyOneCanPay`, where Go
+panics (spec 08 §13 item 11,
+`create_signature_past_the_inputs_with_anyonecanpay_is_invalid_where_go_panics`);
+and QK-0682 in the four signing calls, a zero key the address manager holds,
+with which Go signs (`SignTransaction` then also returns Go's fatal check
+failure, which dcr-purse's does not; `a_zero_key_is_refused_where_go_signs`).
+PARITY.md, `purse-wallet` signing, items (1) to (3) and (6).
+
+**Tests.** The signing scripts `crates/purse-udb/tests/data/signscripts`:
+`01-sign-simnet` to `04-sign-mainnet`, the same operations on the four
+networks (152 operations, 153 on mainnet, 115 of them signing operations,
+116 on mainnet: P2PKH, P2PK, P2SH multisig from the store and supplied, a
+partial multisig completed by a supplied key, every hash type and two
+invalid ones, a locked wallet, an account with its own passphrase, imported
+keys locked and unlocked, missing previous transactions, `SigHashSingle`
+past the outputs over failing scripts (two failing with different texts,
+the last one fatal), supplied keys of all three
+signature types, malformed, wrong-checksum and other-network WIFs, the
+README key of `cmd/treasurykey` with types 0 and 2, `CreateSignature` with
+every hash type and past the inputs, `SignHashes` over hash lengths 0 to
+64, and `VerifyMessage` over valid, foreign and malformed signatures,
+all nine `RecoverCompact` texts included), and `05-sign-watching` (24
+operations on a watching-only wallet, supplied keys signing for it). They
+run against Go in `signing_scripts_match_go`, every record, checkpoint
+export and final export equal, and are frozen in
+`tests/data/wallet_sign_vectors.txt` (633 records), replayed by
+`replay_signing_vectors`; `supported_operations_are_gos_and_all_exercised`
+(`crates/purse-udb/tests/oracle.rs`) counts them with the hand-written
+corpus. The verify operations check signatures a run of
+the oracle's `wallet.sign_message` produced when the scripts were written;
+both sides reproduce them. The Go runner's own test,
+`TestKeyWIFsKeyedAsSignRawTransaction` (`ops_wallet_sign_test.go`), checks
+the key map's keys and a wrong-network WIF's text without the Rust side.
+The Phase 0 corpus gains `20-wallet-sign` (31 operations, every signing
+operation; `crates/purse-export-check/tests/data/opscripts`), so that the
+corpus still runs the whole vocabulary (`corpus_covers_the_vocabulary`);
+the Rust runner takes it whole, so `go_corpus_scripts_match_go` runs 15 of
+the 20 scripts whole, 653 records equal. It is not one of the six frozen vectors; the
+signing scripts above are frozen in `purse-udb`.

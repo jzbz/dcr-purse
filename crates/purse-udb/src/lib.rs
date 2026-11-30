@@ -633,10 +633,11 @@
 //!   (`extend_count_in_a_group_is_plain_extends`).
 //! - The Phase 0 Go corpus (`crates/purse-export-check/tests/data/opscripts`,
 //!   ADR-0002 section 6, item 3): `go_corpus_scripts_match_go`
-//!   (`tests/oracle.rs`) runs 14 of its 19 scripts on both sides, every
+//!   (`tests/oracle.rs`) runs 15 of its 20 scripts on both sides, every
 //!   record and the exports equal (`03-locking`'s final export once Go's is
 //!   edited to state QK-0761; `19-wallet-lock`, the wallet session's lock
-//!   operations, joined the corpus on 2026-11-29). The Rust runner refuses
+//!   operations, joined the corpus on 2026-11-29, and `20-wallet-sign`, its
+//!   signing operations, on 2026-11-30). The Rust runner refuses
 //!   the other five, each named with the operation it refuses and the
 //!   reason (`tests/support/gocorpus.rs`, `SKIPPED`): random store operations
 //!   without `rand` after the address manager drew (`09-balances-selection`,

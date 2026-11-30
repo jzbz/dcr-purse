@@ -1075,6 +1075,16 @@ Any `addr` type is accepted; only its string form is compared, so a pay-to-pubke
 address can never verify. The function reports `(false, nil)` for a well-formed signature by a
 different key and `(false, err)` for a malformed signature.
 
+*Ported and checked against Go (2026-11-30): `purse_wallet::Wallet::sign_hashes`, `sign_message`
+and `purse_wallet::verify_message` (`crates/purse-wallet/src/message.rs`), with the oracle runner's
+`wallet.sign_hashes`, `sign_message` and `verify_message` (ADR-0002, addendum "Signing") equal to
+Go on four networks and a watching-only wallet: the hash lengths of step 2, the errors of each
+step (unwrapped for `SignHashes`), all nine `RecoverCompact` texts (the point-at-infinity text from
+a signature built from the message hash, r the x coordinate of e*G and s = 1, which any message and
+address reach), `false` for a pay-to-pubkey or script address and for a signature marked
+uncompressed. A key of zero the address manager holds
+is refused where Go signs (QK-0682; PARITY.md, `purse-wallet` signing, item (6)).*
+
 ### 5.13 Accounts
 
 `RenameAccount(ctx, account, newName)` (`:2115`–`2132`): one `Update` calling

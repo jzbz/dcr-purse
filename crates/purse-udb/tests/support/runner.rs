@@ -83,6 +83,7 @@ use purse_udb::txstore::{TxRecord, TxStore};
 
 pub mod auxops;
 pub mod groups;
+pub mod signops;
 mod txops;
 pub mod walletops;
 
@@ -250,6 +251,11 @@ pub const SUPPORTED: &[&str] = &[
     "wallet.locked_outpoint",
     "wallet.reset_locked_outpoints",
     "wallet.locked_outpoints",
+    "wallet.sign_transaction",
+    "wallet.create_signature",
+    "wallet.sign_hashes",
+    "wallet.sign_message",
+    "wallet.verify_message",
 ];
 
 /// The `@exporter` meta of this runner's exports.
@@ -1230,6 +1236,7 @@ impl Runner {
             }
             other if txops::handles(other) => self.tx_op(cx, &a)?,
             other if auxops::handles(other) => self.aux_op(cx, &a)?,
+            other if signops::handles(other) => self.sign_op(&a)?,
             other if walletops::handles(other) => self.wallet_op(&a)?,
             other => {
                 return Err(fault(format!(

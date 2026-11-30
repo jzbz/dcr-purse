@@ -12,6 +12,11 @@ repository.workspace = true
 # The wallet's network parameters (dcrwallet's `*chaincfg.Params`), and the
 # address prefixes `LockedOutpoints` extracts addresses with.
 dcroxide-chaincfg.workspace = true
+# `ecdsa::sign`, `sign_compact` and `recover_compact` for SignHashes,
+# SignMessage and VerifyMessage, and the reduced private key the address
+# manager returns. Already in the graph through purse-udb, the same
+# revision and features.
+dcroxide-dcrec.workspace = true
 # Block and transaction hashes: the outpoint lock set's keys and the
 # NetworkBackend's arguments.
 dcroxide-chainhash.workspace = true
@@ -47,6 +52,16 @@ purse-store = { path = "../purse-store" }
 # The address manager and the transaction store (dcrwallet's
 # `wallet/udb`), and wallet creation (`Initialize`, `InitializeWatchOnly`).
 purse-udb = { path = "../purse-udb" }
+# The signing loop's `SecretsSource` trait, which the wallet's secrets
+# sources implement, and its bridge to dcroxide's `sign_tx_output`
+# (`sign_tx_input`) that `SignTransaction` signs each input with. Already
+# in the graph through purse-udb.
+purse-txauthor.workspace = true
+# The key bytes CreateSignature and signP2PKHMsgTx copy out of the address
+# manager are wiped on drop (the copies SignTransaction and the secrets
+# sources hand purse-txauthor are wiped there). Already in the graph
+# (purse-udb, purse-snacl), the same release and features.
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 # Seeded generators for the property tests.

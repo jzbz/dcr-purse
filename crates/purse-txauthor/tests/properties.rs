@@ -20,7 +20,7 @@ use common::*;
 use dcroxide_crypto::rand::Prng;
 use dcroxide_txscript::sign::SignatureType;
 use dcroxide_txscript::stdaddr::{self, Address};
-use dcroxide_txscript::{Engine, ScriptFlags};
+use dcroxide_txscript::{Engine, SIG_HASH_ALL, ScriptFlags};
 use dcroxide_wire::{MsgTx, OutPoint, TxOut};
 use purse_dcrutil::Amount;
 use purse_errors::{AnyError, Kind};
@@ -353,7 +353,15 @@ fn signed_inputs_verify() {
             params: params.clone(),
             keys,
         };
+        let unsigned = tx.clone();
         add_all_input_scripts(&mut tx, &prev, &mut secrets).expect("signed");
+        // `sign_tx_input` with SigHashAll and treasury rules signs each
+        // input as the loop does.
+        for (i, script) in prev.iter().enumerate() {
+            let one = sign_tx_input(&unsigned, i, script, SIG_HASH_ALL, &mut secrets, &[], true)
+                .expect("signed one");
+            assert_eq!(one, tx.tx_in[i].signature_script, "input {i} of {n}");
+        }
         for (i, script) in prev.iter().enumerate() {
             let mut engine = Engine::new(script, &tx, i, flags, 0).expect("engine");
             engine

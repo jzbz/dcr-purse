@@ -248,6 +248,18 @@ var RepoTable = Table{
 			Note: "operation scripts written by hand: the inputs of addrmgr_opvectors.txt, not outputs of Go",
 		},
 		{
+			Crate: "purse-udb", Files: []string{"signscripts/*.json"},
+			Kind: KindSelf,
+			Note: "the wallet session's signing scripts, the inputs of wallet_sign_vectors.txt: written by hand, but for the compact signatures their verify_message operations check, which a run of the oracle's wallet.sign_message produced (RFC 6979, so the same on every run and on the Rust side)",
+		},
+		{
+			Crate: "purse-udb", Files: []string{"wallet_sign_vectors.txt"},
+			Kind: KindGoGenerated, Commands: []string{"oprunner"},
+			Regenerate: "PURSE_UDB_REGEN=1 PURSE_REQUIRE_ORACLE=1 cargo test -p purse-udb --test wallet_sign -- --ignored regenerate_signing_vectors",
+			PinCheck:   "crates/purse-udb/tests/wallet_sign.rs `vectors_are_the_signing_corpus` (through `read_vectors`)",
+			Note:       "Go's records of the signing scripts (signscripts/*.json) through the runner's copy of dcrwallet's wallet package, with the covered digests of each checkpoint export and final export",
+		},
+		{
 			Crate: "purse-udb", Files: []string{"wallet_lines.txt"},
 			Kind: KindGoGenerated, Commands: []string{"hdkeychain"},
 			Regenerate: "PURSE_HD_REGEN=1 PURSE_REQUIRE_ORACLE=1 cargo test --release -p purse-udb --test wallet_diff -- --ignored regenerate_wallet_vectors",

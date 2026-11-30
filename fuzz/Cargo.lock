@@ -713,6 +713,7 @@ dependencies = [
  "purse-txauthor",
  "purse-txrules",
  "purse-udb",
+ "purse-wallet",
  "sntrup4591761",
 ]
 
@@ -786,6 +787,7 @@ dependencies = [
  "purse-dcrutil",
  "purse-errors",
  "purse-txrules",
+ "zeroize",
 ]
 
 [[package]]
@@ -824,6 +826,27 @@ dependencies = [
  "purse-txrules",
  "sha2",
  "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "purse-wallet"
+version = "0.1.0"
+dependencies = [
+ "dcroxide-chaincfg",
+ "dcroxide-chainhash",
+ "dcroxide-dcrec",
+ "dcroxide-gcs",
+ "dcroxide-stake",
+ "dcroxide-txscript",
+ "dcroxide-wire",
+ "purse-dcrutil",
+ "purse-errors",
+ "purse-hdkeychain",
+ "purse-snacl",
+ "purse-store",
+ "purse-txauthor",
+ "purse-udb",
  "zeroize",
 ]
 

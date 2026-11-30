@@ -21,6 +21,7 @@
 //! | `(*AuthoredTx).RandomizeChangePosition` | [`AuthoredTx::randomize_change_position`], [`AuthoredTx::randomize_change_position_with`] |
 //! | `SecretsSource` | [`SecretsSource`] |
 //! | `AddAllInputScripts`, `(*AuthoredTx).AddAllInputScripts` | [`add_all_input_scripts`], [`AuthoredTx::add_all_input_scripts`] |
+//! | dcrd `sign.SignTxOutput` over a `SecretsSource`, any hash type (dcrwallet's `SignTransaction`) | [`sign_tx_input`] |
 //! | `generatedTxVersion` | [`GENERATED_TX_VERSION`] |
 //! | the global `rand.Int32N` | `dcroxide_crypto::rand::int32n`, [`Prng::int32n`](dcroxide_crypto::rand::Prng::int32n) |
 //!
@@ -108,6 +109,7 @@ pub use author::{
     new_unsigned_transaction,
 };
 pub use random::{randomize_output_position, randomize_output_position_with};
+pub use sign::sign_tx_input;
 pub use sign::{
     INVALID_PUBKEY_SCRIPT, NESTED_SCRIPT_HASH_MERGE, SecretsSource, add_all_input_scripts,
 };

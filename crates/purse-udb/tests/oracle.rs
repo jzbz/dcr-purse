@@ -155,7 +155,8 @@
 //! refused operation of each script it refuses (`support::gocorpus`,
 //! `SKIPPED`, with a reason each), but `15-rollback-bookkeeping`, which
 //! `tests/groups.rs` and `tests/frozen.rs` pin. Its `19-wallet-lock` runs
-//! the wallet session's lock operations below, whole.
+//! the wallet session's lock operations below, whole, and its
+//! `20-wallet-sign` the signing operations (`tests/wallet_sign.rs`), whole.
 //!
 //! The wallet session's configuration, lock state and outpoint locks
 //! (ADR-0002, addendum of 2026-11-29; `purse-wallet` under the Rust
@@ -232,7 +233,7 @@ fn hand_written_scripts_match_go() {
 #[test]
 fn go_corpus_scripts_match_go() {
     let corpus = go_corpus();
-    assert_eq!(corpus.len(), 19, "the Phase 0 Go corpus");
+    assert_eq!(corpus.len(), 20, "the Phase 0 Go corpus");
     for s in SKIPPED {
         assert!(
             corpus.iter().any(|(n, _)| n == s.name),
@@ -289,7 +290,7 @@ fn go_corpus_scripts_match_go() {
     );
     assert_eq!(whole + SKIPPED.len(), corpus.len());
     // The counts PARITY.md and ADR-0002 record.
-    assert_eq!((whole, ops, before), (14, 622, 69), "Go corpus counts");
+    assert_eq!((whole, ops, before), (15, 653, 69), "Go corpus counts");
 }
 
 /// [`support::compare::differential`] for a script whose final exports
@@ -373,12 +374,14 @@ fn state_conversion_removes_account_key(
 }
 
 /// Every operation the Rust runner implements is one of Go's, and the
-/// hand-written corpus runs every one of them; every operation of Go's
-/// vocabulary is implemented or named in [`PENDING`] with its reason.
+/// hand-written corpus runs every one of them (the signing operations in
+/// the signing scripts, `support::compare::sign_corpus`); every operation
+/// of Go's vocabulary is implemented or named in [`PENDING`] with its
+/// reason.
 #[test]
 fn supported_operations_are_gos_and_all_exercised() {
     let mut used = BTreeSet::new();
-    for (_, s) in corpus() {
+    for (_, s) in corpus().into_iter().chain(support::compare::sign_corpus()) {
         for op in s["ops"].as_array().expect("ops") {
             used.insert(op["op"].as_str().expect("op").to_owned());
         }

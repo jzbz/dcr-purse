@@ -2448,6 +2448,24 @@ client would add an M and is optional.
     Schnorr-typed (type byte 2) WIF vector exists in the repository. A Go
     oracle run of `dcrutil.NewWIF` for the README private key on all four
     networks with types 0 and 2 would supply both.
+
+    *Settled (2026-11-30): the wallet's signing scripts
+    (`crates/purse-udb/tests/data/signscripts`) encode the README private key
+    with `dcrutil.NewWIF` on all four networks with types 0 and 2 (the
+    `keys` of `wallet.sign_transaction`, ADR-0002 addendum "Signing") and
+    decode the README's WIF on mainnet, Go's answers equal to `purse-dcrutil`'s.
+    Go's type-0 mainnet WIF is the README's,
+    `PmQeT3VmoxDRjgsfwVJLV13ioNyxmd9XuQmQu86UPiQQAn5XkRfLN`, so its checksum
+    `60531a6b` is right; its type-2 WIFs are
+    `PmQiLXrEi1vH699K6u7VizxMzvpC14SwbALh3LammWPiBZ4nioiFr` (mainnet),
+    `PtWYbybXtRJFguywySkSbDJuNsfqK8XxUyYbJCPQK5MtM4xHbLdPn` (testnet3),
+    `PsUVByU1bCDqj6MrbaDgLe6Ey8dRkHc4PqTEPHCyee1cN6dvqGF6K` (simnet) and
+    `Pr9GWq1mVcqbVKhjgbY8JUXPaticsmqcrNUdDF7roDhpxZf8GCa3e` (regnet), with
+    type 0 on testnet3, simnet and regnet
+    `PtWUiVF4zMbQLTiJp2wHMDQGBKqc5hEYoDyK9yu6wHNaLHy5MNsTA`,
+    `PsURJV7Yh8WzNe6DSAQX6eBbmaoCWrJei5sxF4igGr2JMKeiScAj5` and
+    `Pr9CdLfJbZ8k8sS6XBiy4UckPLtPeLYDAcuM52dZRRiWwnfs48BnF`
+    (frozen in `crates/purse-udb/tests/data/wallet_sign_vectors.txt`).*
 13. UNVERIFIED in this spec: what `importprivkey` does with the signature
     type of a Schnorr-typed WIF (whether the address manager stores it,
     ignores it or rejects it). `dcrutil.DecodeWIF` accepts it; the answer

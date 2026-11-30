@@ -112,7 +112,7 @@ pub fn session_allows(in_session: bool, name: &str) -> Result<(), String> {
 }
 
 impl Runner {
-    fn wallet(&self) -> &Wallet {
+    pub(super) fn wallet(&self) -> &Wallet {
         &self.session.as_ref().expect("a wallet session").wallet
     }
 

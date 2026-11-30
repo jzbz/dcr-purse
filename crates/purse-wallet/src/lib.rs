@@ -36,6 +36,14 @@
 //! | `deployments.Querier` | [`DeploymentsQuerier`], [`NetworkBackend::deployments_querier`] | ported (the hook; the activation checks that use it come later) |
 //! | `mixing.Message` | [`MixMessage`] | the eight `wire.MsgMix*` messages |
 //! | upstream `mockNetwork` (`network_test.go`) | `tests/upstream_network.rs` | ported (test code) |
+//! | `SignTransaction`, `SignatureError` | [`Wallet::sign_transaction`], [`SignatureError`] | ported (spec 08 Q7 reproduced; the WIF values of QK-0201 redacted; an error for QK-0493's panic) |
+//! | `CreateSignature` | [`Wallet::create_signature`] | ported (an index past the inputs: a signature without `SigHashAnyOneCanPay`, an `Invalid` error with it) |
+//! | `secretSource` (`createtx.go`), `SecretsSource`, `Wallet.SecretsSource` | crate-internal, [`SecretsSource`], [`Wallet::secrets_source`] | ported (`purse_txauthor::SecretsSource`) |
+//! | `signP2PKHMsgTx` | [`Wallet::sign_p2pkh_msg_tx`] | ported (QK-0266 reproduced; the previous outputs taken as `TxOut`s; a zero key refused, QK-0682) |
+//! | `validateMsgTx`, `validateTxInput`, `sanityVerifyFlags`, `scriptVersionAssumed` | [`validate_msg_tx`], [`validate_tx_input`], [`SANITY_VERIFY_FLAGS`], [`SCRIPT_VERSION_ASSUMED`] | ported (Go's error log line not written: no logger before Phase 8) |
+//! | `SignHashes` | [`Wallet::sign_hashes`] | ported (hashes of any length, as dcrd's `ecdsa.Sign` reads them: [`normalize_hash`]; a zero key refused, QK-0682) |
+//! | `SignMessage` | [`Wallet::sign_message`] | ported (a zero key refused, QK-0682) |
+//! | `VerifyMessage` | [`verify_message`] | ported (dcrd's `RecoverCompact` texts: [`recover_compact_error_text`]) |
 //!
 //! # Concurrency
 //!
@@ -70,6 +78,25 @@
 //!   where Go returns with it the outpoints collected before the failure
 //!   (QK-0179).
 //!
+//! - [`Wallet::sign_transaction`] redacts the WIF values Go prints in its
+//!   missing-key error (QK-0201) and returns an error where Go indexes a
+//!   previous transaction's outputs past their end and panics (QK-0493);
+//!   [`Wallet::create_signature`] returns an `Invalid` error where Go's
+//!   signature hash slices past the inputs under `SigHashAnyOneCanPay` and
+//!   panics. `sign_transaction` signs through `purse_txauthor`'s bridge,
+//!   inheriting its QK-0682, QK-0745 and QK-0746 divergences;
+//!   `create_signature` signs with dcroxide's `raw_tx_in_signature`
+//!   directly.
+//! - Every signing call refuses a key of zero the address manager holds,
+//!   with which Go signs (QK-0682, as `purse_txauthor` refuses it):
+//!   [`Wallet::sign_hashes`], [`Wallet::sign_message`] and
+//!   [`Wallet::create_signature`] return `invalid privkey`;
+//!   [`Wallet::sign_p2pkh_msg_tx`] returns `txscript.SignatureScript:
+//!   invalid privkey` where Go signs the input and returns nil;
+//!   [`Wallet::sign_transaction`] records it for the input and leaves the
+//!   input unsigned and unchecked, so the engine failure Go reports for
+//!   the input it signed, which is also Go's fatal error, is absent.
+//!
 //! Reproduced until Phase 7 (OQ10, spec 06 §13 Q2: `Lock` is to cancel
 //! an armed timeout from Phase 7, decided 2026-11-29): a timeout armed
 //! before [`Wallet::lock`] is not cancelled by it and locks the wallet
@@ -103,18 +130,48 @@
 //! each other: Go's `Open` draws a hasher key for each account with its
 //! own passphrase, which this crate's opening does not (ADR-0002, addendum
 //! of 2026-11-29, "Draws"). Timed unlocks are not in the differential.
+//!
+//! Signing (`tests/sign.rs`, `tests/message.rs`) is checked against the
+//! pinned source and specs 06 and 08: every script class and hash type,
+//! the supplied maps, the locked, imported-key and watching-only cases,
+//! spec 08 Q7 reproduced, the two outcomes of `CreateSignature` past the
+//! inputs, hash lengths and every `RecoverCompact` failure, and property
+//! tests that every input the wallet signs verifies in dcroxide's script
+//! engine and every message signature verifies for its address only. The
+//! operation-script differential runs `SignTransaction`, `CreateSignature`,
+//! `SignHashes`, `SignMessage` and `VerifyMessage` through Go's runner and
+//! the Rust runner (ADR-0002, addendum "Signing";
+//! `crates/purse-udb/tests/wallet_sign.rs`) on all four networks and a
+//! watching-only wallet, every record equal but for the divergences above,
+//! each shown beside Go's record. No operation runs `signP2PKHMsgTx`,
+//! `validateMsgTx`, `validateTxInput` or the secrets sources themselves
+//! (their key and script lookups are `SignTransaction`'s address-manager
+//! path); they, and the QK-0682 refusal of [`Wallet::sign_p2pkh_msg_tx`],
+//! are checked against the pinned source only.
 
 mod ctx;
 mod lock;
+mod message;
 mod network;
 mod scripted;
+mod secrets;
+mod sign;
 mod wallet;
 
 pub use ctx::{CANCELED, Cancel, Ctx};
 pub use lock::{LockEvent, LockLog, Timeout};
+pub use message::{
+    SIGNED_MESSAGE_MAGIC, ZERO_KEY_TEXT, message_hash, normalize_hash, recover_compact_error_text,
+    verify_message,
+};
 pub use network::{
     AgendaInfo, DeploymentsQuerier, ERR_OFFLINE_NETWORK_BACKEND, FilterProof, MixMessage,
     NetworkBackend, OfflineNetworkBackend, RescanSave,
 };
 pub use scripted::{FilterLoad, NOT_SCRIPTED_TEXT, ScriptedBackend, ScriptedError};
+pub use secrets::SecretsSource;
+pub use sign::{
+    PREV_OUTPUT_OUT_OF_RANGE, PrevScripts, REDACTED, SANITY_VERIFY_FLAGS, SCRIPT_VERSION_ASSUMED,
+    SignatureError, outpoint_key, validate_msg_tx, validate_tx_input,
+};
 pub use wallet::{Config, LockedOutpoint, Wallet, create, create_watch_only};

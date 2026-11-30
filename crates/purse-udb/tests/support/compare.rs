@@ -533,9 +533,20 @@ pub fn covered_lines(pe: &str, profile: Profile) -> Vec<(String, Vec<String>)> {
 
 /// The hand-written scripts, by file name.
 pub fn corpus() -> Vec<(String, Value)> {
-    let dir = data_dir().join("opscripts");
+    scripts_in("opscripts")
+}
+
+/// The hand-written signing scripts of the wallet session
+/// (`tests/data/signscripts`, `tests/wallet_sign.rs`), by file name.
+pub fn sign_corpus() -> Vec<(String, Value)> {
+    scripts_in("signscripts")
+}
+
+/// The scripts of `tests/data/<sub>`, by file name, in name order.
+fn scripts_in(sub: &str) -> Vec<(String, Value)> {
+    let dir = data_dir().join(sub);
     let mut names: Vec<_> = std::fs::read_dir(&dir)
-        .expect("opscripts")
+        .unwrap_or_else(|e| panic!("{sub}: {e}"))
         .map(|e| e.expect("entry").path())
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .collect();

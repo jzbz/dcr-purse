@@ -839,6 +839,7 @@ dependencies = [
  "purse-testutil",
  "purse-txrules",
  "sha2",
+ "zeroize",
 ]
 
 [[package]]
@@ -894,6 +895,7 @@ version = "0.1.0"
 dependencies = [
  "dcroxide-chaincfg",
  "dcroxide-chainhash",
+ "dcroxide-dcrec",
  "dcroxide-gcs",
  "dcroxide-stake",
  "dcroxide-txscript",
@@ -904,8 +906,10 @@ dependencies = [
  "purse-snacl",
  "purse-store",
  "purse-testutil",
+ "purse-txauthor",
  "purse-udb",
  "redb",
+ "zeroize",
 ]
 
 [[package]]

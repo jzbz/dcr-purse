@@ -36,6 +36,10 @@ purse-dcrutil.workspace = true
 purse-errors.workspace = true
 # The size estimates, the relay fee and the dust rule the loop is built on.
 purse-txrules.workspace = true
+# The key bytes a SecretsSource hands the signing bridge are wiped once
+# read. Already in the graph (dcroxide-dcrec, purse-snacl), the same
+# release and features.
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 # Outpoint hashes in the test input sources.

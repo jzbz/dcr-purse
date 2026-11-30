@@ -78,7 +78,9 @@
 // The wallet session (wallet.open to wallet.close, ops_wallet.go) runs the
 // wallet copy over the same database handle, so the address rows its udb
 // writes carry seam.Now() and its Manager's passphrase-hasher key comes
-// from the seeded stream, as the copied udb's own do.
+// from the seeded stream, as the copied udb's own do. Its configuration,
+// lock state and outpoint-lock operations, and the recording network
+// backend wallet.open may install, are ops_wallet_lock.go's.
 //
 // # Every nondeterminism source the operations reach
 //
@@ -103,6 +105,9 @@
 //	  SyncAccountToAddrIndex)
 //	passphrase-hasher key of the wallet    addressmanager.go:2783, from        seeded stream (32 bytes
 //	  session's Manager                      wallet.Open's udb.Open            at each wallet.open)
+//	passphrase-hasher key of each account  addressmanager.go:512, from         seeded stream (32 bytes
+//	  with its own passphrase, loaded by     wallet.Open's                     per such account at
+//	  wallet.Open for the address buffers    AccountExtendedPubKey             each wallet.open)
 //	error separator                        errors/errors.go:27 (":\n\t")      the daemon's ":: "
 //	received time a Go caller passes       callers' time.Now()                 tx.build: "received" or
 //	  (NewTxRecordFromMsgTx)                                                   the injected clock
@@ -114,8 +119,11 @@
 //
 // No other source is reached: hdkeychain.GenerateSeed (operating system
 // randomness) is never called, since scripts supply the seed; of the wallet
-// package only opening and address issuance are in the vocabulary: opening
-// draws its Manager's passphrase-hasher key and issuance draws nothing (the
+// package only opening, address issuance, the configuration, the lock
+// state and the outpoint locks are in the vocabulary: opening draws its
+// Manager's passphrase-hasher key and the hasher key of each account with
+// a passphrase of its own, which it loads for the address buffers, so the
+// account locks find every account cached; the rest draw nothing (the
 // package's other draws, coin selection shuffles, change position and
 // jitter, are outside it). The stream and the seam are process-global; the
 // runner executes one script at a time on one goroutine, so the order of
@@ -234,14 +242,27 @@
 //	  TicketAgendaPreference                 udb.ticket_agenda_preference
 //
 // Of dcrwallet's wallet package, the address issuance udb does not have
-// (the gap-limit policy, wallet/addresses.go:505-649), with no network
-// backend:
+// (the gap-limit policy, wallet/addresses.go:505-649), and the wallet's
+// configuration, passphrase lock state and outpoint locks
+// (ops_wallet_lock.go), with no network backend or the recording one:
 //
-//	wallet.OpenDB, wallet.Open             wallet.open (gap_limit)
+//	wallet.OpenDB, wallet.Open,            wallet.open (gap_limit, relay_fee,
+//	  Wallet.SetNetworkBackend               allow_high_fees, account_gap_limit,
+//	                                         watch_last, backend)
 //	Wallet.NewExternalAddress,             wallet.new_external_address,
 //	  NewInternalAddress with                wallet.new_internal_address (policy)
 //	  WithGapPolicyError, -Ignore, -Wrap
 //	Wallet.BIP0044BranchNextIndexes        wallet.branch_next_indexes
+//	Wallet.RelayFee, SetRelayFee,          wallet.relay_fee, wallet.set_relay_fee,
+//	  AllowsHighFees, GapLimit,              wallet.allows_high_fees, wallet.gap_limit,
+//	  InitialHeight, WatchingOnly            wallet.initial_height, wallet.watching_only
+//	Wallet.Unlock (nil timeout), Lock,     wallet.unlock, wallet.lock,
+//	  Locked                                 wallet.locked
+//	Wallet.UnlockAccount, LockAccount      wallet.unlock_account, wallet.lock_account
+//	Wallet.LockOutpoint, UnlockOutpoint,   wallet.lock_outpoint, wallet.unlock_outpoint,
+//	  LockedOutpoint,                        wallet.locked_outpoint,
+//	  ResetLockedOutpoints,                  wallet.reset_locked_outpoints,
+//	  LockedOutpoints                        wallet.locked_outpoints (sorted)
 //
 // Not covered, and why:
 //
@@ -298,7 +319,7 @@ func cmdVocabulary(json.RawMessage) (any, error) {
 		map[string]any{"op": "view", "tx": "read", "calls": "(a group in one walletdb.View)"},
 		map[string]any{"op": "rt.checkpoint", "tx": "none", "calls": "walletdb.DB.Copy, then the logical export"},
 		map[string]any{"op": "rt.reopen", "tx": "none", "calls": "Manager.Close, walletdb.Open, Open"},
-		map[string]any{"op": "wallet.open", "tx": "wallet", "calls": "wallet.OpenDB, wallet.Open, then Manager.Close of the copied udb"},
+		map[string]any{"op": "wallet.open", "tx": "wallet", "calls": "wallet.OpenDB, wallet.Open, Wallet.SetNetworkBackend, then Manager.Close of the copied udb"},
 		map[string]any{"op": "wallet.close", "tx": "wallet", "calls": "Open of the copied udb"},
 	}
 	for _, name := range names {

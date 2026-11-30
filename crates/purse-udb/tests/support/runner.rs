@@ -84,6 +84,7 @@ use purse_udb::txstore::{TxRecord, TxStore};
 pub mod auxops;
 pub mod groups;
 mod txops;
+pub mod walletops;
 
 use groups::{Cx, Rtx};
 
@@ -230,6 +231,25 @@ pub const SUPPORTED: &[&str] = &[
     "udb.set_ticket_agenda_preference",
     "udb.default_agenda_preference",
     "udb.ticket_agenda_preference",
+    "wallet.open",
+    "wallet.close",
+    "wallet.relay_fee",
+    "wallet.set_relay_fee",
+    "wallet.allows_high_fees",
+    "wallet.gap_limit",
+    "wallet.initial_height",
+    "wallet.watching_only",
+    "wallet.network_backend",
+    "wallet.unlock",
+    "wallet.lock",
+    "wallet.locked",
+    "wallet.unlock_account",
+    "wallet.lock_account",
+    "wallet.lock_outpoint",
+    "wallet.unlock_outpoint",
+    "wallet.locked_outpoint",
+    "wallet.reset_locked_outpoints",
+    "wallet.locked_outpoints",
 ];
 
 /// The `@exporter` meta of this runner's exports.
@@ -294,8 +314,13 @@ pub fn error_value(err: &AnyError) -> Value {
 /// The runner's state.
 struct Runner {
     path: PathBuf,
-    store: Option<Store>,
+    /// The store, shared with the wallet session's [`purse_wallet::Wallet`]
+    /// while one is open.
+    store: Option<Arc<Store>>,
     mgr: Option<Manager>,
+    /// The open wallet session (`wallet.open` to `wallet.close`,
+    /// `runner/walletops.rs`), `None` outside one.
+    session: Option<walletops::Session>,
     chain: ChainParams,
     pub_pass: Vec<u8>,
     /// The private passphrase the export's `[privcheck]` uses: none for a
@@ -538,7 +563,10 @@ impl Runner {
     fn store(&self) -> &Store {
         // A group holds the store while its members run, and its members
         // reach it only through the group's transaction (`groups.rs`).
-        self.store.as_ref().expect("store open, outside a group")
+        self.store
+            .as_ref()
+            .expect("store open, outside a group")
+            .as_ref()
     }
 
     fn mgr(&self) -> &Manager {
@@ -694,9 +722,11 @@ impl Runner {
         drop(self.mgr.take());
         self.converted_live = false;
         if let Some(s) = self.store.take() {
-            s.close().map_err(|e| fault(format!("close store: {e}")))?;
+            close_store(s)?;
         }
-        self.store = Some(Store::open(&self.path).map_err(|e| fault(format!("open store: {e}")))?);
+        self.store = Some(Arc::new(
+            Store::open(&self.path).map_err(|e| fault(format!("open store: {e}")))?,
+        ));
         let rng = source(&mut self.rng, &self.drawn);
         let opened = self.view(cx, |tx| {
             Manager::open(tx, &self.chain, &self.pub_pass, rng, Limits::DEFAULT)
@@ -719,6 +749,7 @@ impl Runner {
             .ok_or_else(|| fault("an operation needs an op name"))?
             .to_owned();
         let a = Args { op: &name, map };
+        walletops::session_allows(self.session.is_some(), &name)?;
         // Go's address manager, runtime and wallet operations may draw from
         // the injected stream; the runner's draw from another, so the store's
         // stream no longer stands where Go's does.
@@ -1199,6 +1230,7 @@ impl Runner {
             }
             other if txops::handles(other) => self.tx_op(cx, &a)?,
             other if auxops::handles(other) => self.aux_op(cx, &a)?,
+            other if walletops::handles(other) => self.wallet_op(&a)?,
             other => {
                 return Err(fault(format!(
                     "operation {other:?} is not ported to purse-udb yet"
@@ -1519,8 +1551,9 @@ fn run_with(script: &Value, dir: &Path, corrupt: Option<Corruption>) -> Result<R
     }
     let mut runner = Runner {
         path,
-        store: Some(store),
+        store: Some(Arc::new(store)),
         mgr: None,
+        session: None,
         chain,
         pub_pass,
         priv_pass: match wallet_key {
@@ -1611,10 +1644,15 @@ fn run_with(script: &Value, dir: &Path, corrupt: Option<Corruption>) -> Result<R
         }
     }
 
+    if runner.session.is_some() {
+        return Err(fault(
+            "the script ends with a wallet session open (wallet.close missing)",
+        ));
+    }
     let text = runner.export_now("final export")?;
     drop(runner.mgr.take());
     if let Some(s) = runner.store.take() {
-        s.close().map_err(|e| fault(format!("close store: {e}")))?;
+        close_store(s)?;
     }
     Ok(Run {
         results,
@@ -1622,6 +1660,14 @@ fn run_with(script: &Value, dir: &Path, corrupt: Option<Corruption>) -> Result<R
         checkpoints: runner.checkpoints,
         setup_drawn,
     })
+}
+
+/// Closes the runner's store, which no wallet session holds any more.
+fn close_store(s: Arc<Store>) -> Result<(), String> {
+    Arc::try_unwrap(s)
+        .map_err(|_| fault("close store: a wallet session still holds it"))?
+        .close()
+        .map_err(|e| fault(format!("close store: {e}")))
 }
 
 /// What the setup creates the wallet from.

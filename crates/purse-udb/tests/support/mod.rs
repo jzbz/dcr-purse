@@ -21,6 +21,7 @@ pub mod ptrgen;
 pub mod runner;
 pub mod sweep;
 pub mod txgen;
+pub mod walletgen;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

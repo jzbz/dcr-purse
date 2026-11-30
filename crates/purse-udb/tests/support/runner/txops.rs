@@ -330,7 +330,7 @@ impl Runner {
     }
 
     /// Go's `argOutpoint`: `{tx, index, tree?}`, `tx` a hash reference.
-    fn arg_outpoint(&self, a: &Args<'_>, key: &str) -> Result<OutPoint, String> {
+    pub(super) fn arg_outpoint(&self, a: &Args<'_>, key: &str) -> Result<OutPoint, String> {
         let what = format!("{} {key}", a.op);
         self.outpoint_ref(a.value(key)?, &what)
     }

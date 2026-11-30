@@ -37,7 +37,7 @@ defined way, and none defines it:
 - ADR-0001 repeats its audit at every pin move
   (`docs/adr/0001-logical-export-format.md:868`); ADR-0002 regenerates the
   runner's copies of udb and the wallet package
-  (`docs/adr/0002-operation-script-format.md:698-701`, and its addendum
+  (`docs/adr/0002-operation-script-format.md:730-733`, and its addendum
   "The wallet session runs the wallet copy").
 - Spec 23 §5.4.2 item 3: oracle versions move only when the pin moves
   (`docs/specs/23-upstream-tests-oracle-plan.md:1398`); spec 25 carries
@@ -125,7 +125,7 @@ not counted).
   TestCopiesAreVerbatim`; `snacl.go` replaced by hand). The header of
   `copies_test.go` lists a hand audit of the unmodified dependencies the
   copies call, which a move repeats; ADR-0002 requires the same
-  (`docs/adr/0002-operation-script-format.md:580-588`).
+  (`docs/adr/0002-operation-script-format.md:598-606`).
   `TestDependencyAuditIsCurrent` in the same file scans those
   dependencies again and fails unless it finds exactly the sources the
   audit's table lists; on a failure it prints the table entry for what it

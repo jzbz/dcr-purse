@@ -268,9 +268,15 @@ arguments (`?` optional). Results are in section 4.
 | `udb.tspend_policies`, `vsp_tspend_policies`, `treasury_key_policies`, `vsp_treasury_key_policies` | — |
 | `udb.set_default_agenda_preference` / `default_agenda_preference` | version, agenda, choice / version, agenda |
 | `udb.set_ticket_agenda_preference` / `ticket_agenda_preference` | ticket, version, agenda, choice / ticket, version, agenda |
-| `wallet.open` | gap_limit? (default 20, `wallet.DefaultGapLimit`, `wallet/addresses.go:385`) (top level only) |
+| `wallet.open` | gap_limit? (default 20, `wallet.DefaultGapLimit`, `wallet/addresses.go:385`), relay_fee?, allow_high_fees?, account_gap_limit?, watch_last?, backend? (addendum of 2026-11-29) (top level only) |
 | `wallet.new_external_address`, `wallet.new_internal_address` | account, policy? (`error`, `ignore` or `wrap`; absent passes no option, Go's zero policy, which is `error`) |
 | `wallet.branch_next_indexes` | account |
+| `wallet.relay_fee`, `allows_high_fees`, `gap_limit`, `initial_height`, `watching_only`, `network_backend`, `lock`, `locked`, `reset_locked_outpoints` | — (addendum of 2026-11-29) |
+| `wallet.set_relay_fee` | fee |
+| `wallet.unlock` | pass |
+| `wallet.unlock_account` / `lock_account` | account, pass / account |
+| `wallet.lock_outpoint`, `unlock_outpoint`, `locked_outpoint` | outpoint |
+| `wallet.locked_outpoints` | account? (an account name; default `""`) |
 | `wallet.close` | — (top level only) |
 | `rt.clock_set` / `rt.clock_advance` | unix / seconds |
 | `rt.checkpoint` | name (not `final`; top level only) |
@@ -566,6 +572,12 @@ Per operation (`—` is `null`):
 | `udb.default_agenda_preference`, `ticket_agenda_preference` | string |
 | `wallet.new_external_address`, `new_internal_address` | `{addr, accountname, path}`; `path` is `{account, branch, child}` as `BIP0044Address.Path` returns it (account 0 for an imported xpub account, `wallet/addresses.go:298-304`) |
 | `wallet.branch_next_indexes` | `{external, internal}` |
+| `wallet.relay_fee`, `gap_limit`, `initial_height` | integer (the relay fee in atoms per kB) |
+| `wallet.allows_high_fees`, `watching_only`, `locked`, `locked_outpoint` | boolean |
+| `wallet.unlock` | list of the info lines the wallet package logged during the call |
+| `wallet.set_relay_fee`, `lock`, `unlock_account`, `lock_account`, `lock_outpoint`, `unlock_outpoint`, `reset_locked_outpoints` | — |
+| `wallet.locked_outpoints` | list of `{amount, txid, vout, tree}` (amount in atoms), sorted by txid, then vout |
+| `wallet.network_backend` | string: `"recording"` (the backend `wallet.open` installed); with no backend, the error of kind `NoPeers`; any other backend is a runner fault |
 
 ### 5. Determinism rules
 
@@ -676,13 +688,27 @@ of each but `15-rollback-bookkeeping` run on both sides with every record
 and the exports equal (67 records). Not compared on the Rust side: the
 operations from the refused one on in `09-balances-selection`,
 `11-multisig`, `12-policies` and `18-wallet-addresses` (the last holds
-the `wallet.*` operations), and those exports.
+the `wallet.*` operations), and those exports. *(2026-11-29: the Rust
+runner runs `wallet.open` and `wallet.close` since the addendum "The
+wallet's configuration, lock state and outpoint locks", so
+`18-wallet-addresses` is refused at its op 4, `wallet.branch_next_indexes`,
+and its prefix, closed with a `wallet.close` the test appends, runs on
+both sides: 4 records compared without Go (167 in all) and 5 against Go
+(69 before the refusals). The corpus gains `19-wallet-lock`, which runs
+every operation that addendum adds, so that the corpus still runs the
+whole vocabulary (`corpus_covers_the_vocabulary`); the Rust runner takes
+it whole, so `go_corpus_scripts_match_go` runs 14 of the 19 scripts
+whole, 622 records and every checkpoint and final export equal. It is not
+one of the six frozen vectors: the addendum's own scripts and generated
+set are frozen in `purse-udb`.)*
 
 ## Consequences
 
 - Phase 3's operation-script differential has its Go half: a corpus that
   runs every operation (18 hand-written scripts, together covering the
-  whole vocabulary, and generated scripts) and six frozen vectors. The same
+  whole vocabulary, and generated scripts; *19 since 2026-11-29, with
+  `19-wallet-lock` for the wallet session's lock operations*) and six
+  frozen vectors. The same
   scripts can build the wallet shapes ADR-0013 Open point 6 (Proposed;
   *decided as proposed, project owner, 2026-11-22*) assigns to them.
   *As built (2026-11-28): the Rust side runs the corpus and the vectors as
@@ -1072,7 +1098,10 @@ before:
   `wallet.open` record therefore carries `drawn` 32, as every
   `wallet.close` record (the copied udb's `Open`) already did, and the
   stream stands 32 bytes further on after it. The key stays in memory and
-  reaches no result and no database.
+  reaches no result and no database. *(2026-11-29: `Open` also draws 32
+  bytes for each account with a passphrase of its own, which it loads
+  for the address buffers, so `drawn` is 32 only on a wallet without
+  one, as in `18-wallet-addresses`; next addendum, "Draws".)*
 
 The second point changes the frozen vector of corpus script
 `18-wallet-addresses`
@@ -1084,7 +1113,12 @@ frozen file changes. No comparison with the Rust runner reads `drawn` for
 `wallet.*` operations: the Rust runner refuses them (its skip list
 names `18-wallet-addresses`), and a random store operation without a
 `rand` key right after a wallet operation is already a script fault there
-(addendum of 2026-11-24).
+(addendum of 2026-11-24). *(2026-11-29: since the next addendum the Rust
+runner runs the session but not its address issuance, so
+`18-wallet-addresses` stays on its skip list, refused at its op 4, and
+only its prefix runs on both sides; those records go through
+`comparable`, which removes `drawn`, and the session's counts are checked
+beside each other by `check_wallet_draws`, next addendum, "Draws".)*
 
 Why: the wallet operations of Phase 4 (input selection, transaction
 creation, ticket purchase) draw in the wallet package and in `txauthor`,
@@ -1092,3 +1126,187 @@ and their `drawn` and `~r` values are to be compared exactly; with the
 unmodified package those draws would come from the operating system. The
 draws of a mixed purchase in the unmodified mixing client stay with the
 operating system (open item 1).
+
+## Addendum, 2026-11-29 — The wallet's configuration, lock state and outpoint locks
+
+Brief Phase 4's first slice of the wallet package (`purse-wallet`: slice
+P2 of [PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md)) extends the wallet
+session, which runs the wallet copy (previous addendum).
+
+**`wallet.open`** takes, besides `gap_limit`, the other options of
+`wallet.Config` (`wallet/wallet.go:183-204`) that `purse-wallet`'s
+`Config` holds: `relay_fee` (an integer, atoms per kB), `allow_high_fees`
+(a boolean), `account_gap_limit` (an integer, Go's `int`) and
+`watch_last` (a uint32), each Go's zero value when absent, so a script
+without them opens the wallet as before. Of these the slice reads
+`relay_fee` and `allow_high_fees` (`wallet.relay_fee`,
+`wallet.allows_high_fees`). No operation observes `account_gap_limit` or
+`watch_last`: Go keeps them in private fields (`wallet/wallet.go:126-127`,
+set only by `Open`) with no exported reader at the pin, and reads them
+only in account discovery (`wallet/discovery.go:421`, `:546`),
+`watchHDAddrs` (`wallet/wallet.go:1004`) and `NextAccount`
+(`wallet/wallet.go:2141`), none of which this slice ports or calls. Both
+runners pass them to `Open`, and either could pass any value without a
+record changing; they become observable with the operations that reach
+that code (account discovery, the address watcher, `NextAccount`), and
+reading them before that would take reflection on the Go side. Then
+`backend`, `none` (the default: no network backend,
+so `NetworkBackend` answers `NoPeers`) or `recording`, which installs,
+through `SetNetworkBackend` (`wallet/network.go:72-78`), a backend that
+records `PublishTransactions` and `LoadTxFilter` calls, answers
+`StakeDifficulty` with 0 and `Synced` with `(false, 0)` as upstream's
+`mockNetwork` does (`wallet/network_test.go:22-40`), and answers
+`scriptedBackend.<Method>: not scripted` for `Blocks`, `CFiltersV2`,
+`Rescan` and `PublishMixMessages`; with a cancelled context every method
+but `Synced` and `WrapContext` returns the context's error and records
+nothing: `purse-wallet`'s `ScriptedBackend` with nothing
+scripted (each runner's own tests check that, `TestRecordingBackend` and
+`scripted_backend_honours_a_cancelled_context`, since no script can
+cancel the session's context). `wallet.network_backend` (Go's
+`Wallet.NetworkBackend`) shows which was applied: `"recording"` when the
+backend is the one `wallet.open` installed, and with none Go's error,
+kind `NoPeers`, `wallet.NetworkBackend: Decred network is unreachable`;
+any other backend is a runner fault. No other operation of this slice
+reaches the backend; the operations that read its records come with the
+wallet calls that reach it (P3 on).
+
+**New session operations** (`tools/oracle/cmd/oprunner/ops_wallet_lock.go`;
+the Rust runner's `crates/purse-udb/tests/support/runner/walletops.rs`),
+each one call: `wallet.relay_fee`, `set_relay_fee`, `allows_high_fees`,
+`gap_limit`, `initial_height` and `watching_only` (the configuration;
+`set_relay_fee` takes any integer, as Go does); `wallet.network_backend`
+(above); `wallet.unlock`, `lock`, `locked`, `unlock_account` and
+`lock_account` (the passphrase lock,
+`wallet/wallet.go:1712-1867`); `wallet.lock_outpoint`, `unlock_outpoint`,
+`locked_outpoint`, `reset_locked_outpoints` and `locked_outpoints` (the
+outpoint lock set, `wallet/wallet.go:4250-4354`). An outpoint argument is
+the `{tx, index, tree?}` reference of section 2; the set's key is the hash
+and index, so the tree is read and ignored, as `LockOutpoint` ignores it.
+`wallet.locked_outpoints` takes an optional account name (`""` and `"*"`
+mean every account) and returns Go's `TransactionInput`s, which Go
+answers in map order, as a list sorted by the map's key with the hash in
+display order (section 3, "Map order"): by txid, then vout. (`purse-wallet`
+itself sorts by the key in its own encoding, the hash in internal byte
+order, ADR-0012 Rule 3(a), and the Rust runner sorts its list again.)
+Each amount is converted back from Go's coins to atoms
+(`dcrutil.NewAmount`). That round trip is exact for every amount of
+magnitude up to `dcrutil.MaxAmount` (21e14 atoms, under 2^51). In
+outline: `ToCoin` rounds `a / 1e8` once and `NewAmount` rounds the
+product by 1e8 once (both constants are exact in float64), each off by at
+most 2^-53 of its value, so the product `y` is within
+`a * (2^-52 + 2^-106)`, under 0.47, of `a`; `y` is a multiple of the
+float64 spacing `s` at `y`, which below 2^51 is a power of two of at most
+0.25, so `y <= a + 0.5 - s`; `y + 0.5` then rounds to at least `a` and
+below `a + 1` (it could reach `a + 1` only from within half a spacing of
+it), and `NewAmount`'s truncation gives `a`; with the product and the
+addition fused into one rounding, `y + 0.5` is within 0.24 of `a + 0.5`
+and the same holds. It is not exact for every amount below 2^53:
+3355522459647913 atoms come back one atom high. `TestLockedOutpointAmountRoundTrip`
+(`ops_wallet_lock_test.go`) checks the first and last 200,000 amounts up
+to `MaxAmount`, their negatives, a million random amounts up to it, and
+that counterexample. Slice P2 names the lock state and the
+locked-outpoint set, not the five configuration readers or
+`network_backend`; they are added because
+`set_relay_fee`, `wallet.open`'s `gap_limit`, `relay_fee` and
+`allow_high_fees` and its backend argument are otherwise observable by
+nothing in the slice (`account_gap_limit` and `watch_last` stay
+unobserved, above).
+
+**`wallet.unlock`** passes a nil timeout. A timeout channel would arm a
+goroutine that locks the wallet at a time no script orders, and a
+pending one would never be released; timed unlocks are covered by the
+port of upstream's `TestLocking` and `purse-wallet`'s own tests, which
+drive the timeout through channels. Its record is the list of lines the
+wallet package logged at info level during the call (an empty list when
+none): the Go runner installs a logger with `wallet.UseLogger` that keeps
+info lines only while an unlock runs, and the Rust runner reads
+`purse-wallet`'s lock-log hook (`Wallet::set_lock_log`), so the
+differential compares the lock state's log lines (spec 06 §5.10, QK-0145)
+for the rows a nil timeout reaches. A failing unlock's record is its
+error; its lines are not recorded.
+
+**Draws.** Of this addendum's operations only `wallet.open` draws, and
+in Go it draws more than the 32-byte passphrase-hasher key of its
+`Manager` that the previous addendum names: `Open` builds the address
+buffers of every BIP0044 account and every imported account
+(`wallet/wallet.go:5456-5494`), loading each into the `Manager`'s cache
+through `AccountExtendedPubKey`, and the copied udb's `loadAccountInfo`
+draws a 32-byte hasher key for each account with a passphrase of its own
+(`wallet/udb/addressmanager.go:510-517`). Go's `wallet.open` record
+therefore carries `drawn` 32 × (1 + k), k being the number of accounts
+with their own passphrase: 96 in scripts `60` to `63` (account 2 and the
+imported voting account), 64 in `64` and in `19-wallet-lock`.
+`UnlockAccount` and `LockAccount` load their account too, but `Open` has
+cached every account by then, and `Unlock` draws nothing (it hashes the
+passphrase under the key drawn at open and derives the master key from
+stored parameters), so no other operation of the session draws;
+`wallet.close` draws the 32 bytes of the copied udb's `Open`, as before.
+dcr-purse draws the hasher key at open (32 bytes, `Manager::open` through
+`Wallet::open`) and makes no per-account draw, hashing account
+passphrases under the manager's key (PARITY.md, `purse-udb`; spec 02
+section 12 hazard 3). The records are compared through `comparable`,
+which removes `drawn` (section 6; open item 2: the address manager's
+draws stay masked until Phase 4, where they are to follow Go's draw
+order exactly, item 2's note of 2026-11-29). Beside that,
+`check_wallet_draws` (`crates/purse-udb/tests/support/compare.rs`) sets
+the counts side by side wherever the records of a script holding a
+session are compared with Go's. Live: `support::compare::differential`,
+which the hand-written corpus, the Phase 0 corpus and the generated
+scripts go through, and `differential_stating` in
+`crates/purse-udb/tests/oracle.rs`; `wallet_lock_inherits_lock_all`'s two
+scripts of QK-0160, whose divergent records draw nothing on either side;
+and the regenerators, before they write a vector. Frozen: purse-udb's
+own session vectors, and the part of `purse-export-check`'s
+`18-wallet-addresses` the Rust runner takes, which opens a session
+(`19-wallet-lock` has no frozen vector of its own; it runs live). The
+other tests that compare records themselves run no session, and a
+script that also holds a group is not checked (no session script holds
+one). Go's `wallet.open` must draw 32 × (1 + k) and dcr-purse's 32, k
+followed from the script's records, and every other operation of the
+session, `wallet.close` included, the same count on both sides, a
+successful `mgr.set_account_passphrase` aside: Go draws a 32-byte hasher
+key there that dcr-purse does not (PARITY.md, `purse-udb`), and the
+check only follows the account it changes, so that draw stays masked
+inside a session as every count outside one is (no session script
+calls it). Go's extra draws move its stream on; in the scripts of this addendum nothing
+after a session puts a drawn value into a result or an export, so Go's
+records differ from those of the unmodified package only in the `drawn`
+of `wallet.open` and every export is the same. *That is today's
+difference, pinned by the check until the Phase 4 slice that aligns the
+address manager's draws after setup with Go's draw order (open item 2,
+placed in Phase 4: decided, project owner, 2026-11-29; PHASE3-EXIT.md,
+"Verdict", item 2); that slice changes the check with the draws. No draw
+changes before it.*
+
+**Session rules**, unchanged, are now enforced by both runners: the Rust
+runner refuses a session operation outside a session, any other operation
+than the session's, `rt.checkpoint` and the clock inside one, and a script
+ending inside one, as script faults with Go's texts.
+
+**Divergence.** `purse-wallet`'s `Lock` goes through `Manager::lock` and
+so inherits QK-0160's recorded divergence (PARITY.md, `purse-wallet`
+item (1)): on a locked or watching-only wallet with an account opened by
+its own passphrase, Go's `Lock` leaves the account unlocked and a later
+`LockAccount` succeeds, where dcr-purse's refuses it. The generated
+scripts draw no such lock; `wallet_lock_inherits_lock_all`
+(`crates/purse-udb/tests/oracle.rs`) pins the divergence on both sides.
+
+**Tests.** Hand-written scripts `60-wallet-lock` to `63-wallet-lock-mainnet`
+(the same operations on simnet, regnet, testnet3 and mainnet: 109
+operations each) and `64-wallet-lock-watching` (24), run against Go by
+`hand_written_scripts_match_go` and frozen with the corpus
+(`addrmgr_opvectors.txt`); generated scripts on the four networks in turn
+(`crates/purse-udb/tests/support/walletgen.rs`,
+`generated_wallet_lock_scripts_match_go`, `PURSE_UDB_WALLET_SCRIPTS`;
+every session ends by locking an output of the script's ticket purchase
+and listing every account's locked outpoints, so each script reports a
+locked output of the stake tree whatever the seed, which both the live
+test and `wallet_lock_vectors_report_the_stake_tree` check), and a frozen
+set of 8 of them (`wallet_lock_genvectors.txt`, replayed by
+`replay_wallet_lock_vectors`); and the Phase 0 corpus script
+`19-wallet-lock` (55 operations), run whole against Go by
+`go_corpus_scripts_match_go`. The Go runner's own tests,
+`TestWalletOpenOptionsAndLockOps`, `TestRecordingBackend` and
+`TestLockedOutpointAmountRoundTrip` (`ops_wallet_lock_test.go`), check
+the options, the log capture, the backend and the amount conversion
+without the Rust side.

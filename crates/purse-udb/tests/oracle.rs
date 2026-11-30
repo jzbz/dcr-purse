@@ -9,7 +9,10 @@
 //!
 //! 1. every operation's record must be equal: the same value, or an error
 //!    of the same kind and text (`drawn` aside: the two sides' random
-//!    streams are not aligned yet, ADR-0002 open item 2);
+//!    streams are not aligned yet, ADR-0002 open item 2, placed in Phase
+//!    4; the wallet session's counts are set side by side by
+//!    `support::compare::check_wallet_draws`, which pins today's
+//!    difference until then);
 //! 2. the two final logical exports must be equal, section by section,
 //!    under the masked observable profile (ADR-0001 section 8: sealed
 //!    values, salts and digests masked, write-only fields projected out),
@@ -151,7 +154,17 @@
 //! every script the Rust runner takes, whole, and the part before the
 //! refused operation of each script it refuses (`support::gocorpus`,
 //! `SKIPPED`, with a reason each), but `15-rollback-bookkeeping`, which
-//! `tests/groups.rs` and `tests/frozen.rs` pin.
+//! `tests/groups.rs` and `tests/frozen.rs` pin. Its `19-wallet-lock` runs
+//! the wallet session's lock operations below, whole.
+//!
+//! The wallet session's configuration, lock state and outpoint locks
+//! (ADR-0002, addendum of 2026-11-29; `purse-wallet` under the Rust
+//! runner's `runner/walletops.rs`) run as the hand-written scripts `60` to
+//! `64` (the four networks and a watching-only wallet) and as generated
+//! scripts (`support::walletgen`, `generated_wallet_lock_scripts_match_go`,
+//! `PURSE_UDB_WALLET_SCRIPTS`), every record and export equal;
+//! `wallet_lock_inherits_lock_all` pins `purse-wallet`'s inherited QK-0160
+//! divergence, which the generated scripts never draw.
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -184,6 +197,7 @@ use support::txgen::{
     CMS_OPS, CREDIT_OPS, SELECT_OPS, TX_OPS, generate_txstore, generate_txstore_cms,
     generate_txstore_credits, generate_txstore_select, group_txstore,
 };
+use support::walletgen::{WALLET_GEN_OPS, generate_wallet_lock, stake_tree_reports};
 
 #[test]
 fn hand_written_scripts_match_go() {
@@ -218,7 +232,7 @@ fn hand_written_scripts_match_go() {
 #[test]
 fn go_corpus_scripts_match_go() {
     let corpus = go_corpus();
-    assert_eq!(corpus.len(), 18, "the Phase 0 Go corpus");
+    assert_eq!(corpus.len(), 19, "the Phase 0 Go corpus");
     for s in SKIPPED {
         assert!(
             corpus.iter().any(|(n, _)| n == s.name),
@@ -275,20 +289,24 @@ fn go_corpus_scripts_match_go() {
     );
     assert_eq!(whole + SKIPPED.len(), corpus.len());
     // The counts PARITY.md and ADR-0002 record.
-    assert_eq!((whole, ops, before), (13, 567, 67), "Go corpus counts");
+    assert_eq!((whole, ops, before), (14, 622, 69), "Go corpus counts");
 }
 
 /// [`support::compare::differential`] for a script whose final exports
 /// differ by a recorded divergence: every record and checkpoint export is
-/// compared, then the final exports once `state` has edited Go's to state
-/// the divergence (and checked it). Returns the number of records.
+/// compared, and the bytes drawn in a wallet session set side by side
+/// (`check_wallet_draws`; its one script, `03-locking`, opens none), then
+/// the final exports once `state` has edited Go's to state the divergence
+/// (and checked it). Returns the number of records.
 fn differential_stating(
     o: &mut purse_testutil::Oracle,
     what: &str,
     script: &Value,
     state: impl Fn(&mut purse_export_check::Export, &purse_export_check::Export),
 ) -> usize {
-    use support::compare::{check_record, compare_checkpoints, compare_parsed, go_checkpoints};
+    use support::compare::{
+        check_record, check_wallet_draws, compare_checkpoints, compare_parsed, go_checkpoints,
+    };
     let dir = scratch("diff-stating");
     let (go, go_pe) = go_run(o, script, &dir.join("go"));
     let rust = runner::run(script, &dir.join("rust"))
@@ -297,6 +315,7 @@ fn differential_stating(
     for (g, r) in go.iter().zip(&rust.results) {
         check_record(what, g, r);
     }
+    check_wallet_draws(what, script, &go, &rust.results);
     compare_checkpoints(
         what,
         &go_checkpoints(&go, &dir.join("go")),
@@ -400,14 +419,14 @@ fn supported_operations_are_gos_and_all_exercised() {
 
 /// The operations of Go's vocabulary the Rust runner does not implement
 /// yet, each with the reason. No address manager (`mgr.`) or transaction
-/// store (`store.`) operation is pending.
+/// store (`store.`) operation is pending; of the wallet session, the
+/// address issuance operations are (the address buffers, brief Phase 4,
+/// P3).
 const PENDING: &[(&str, &str)] = &[
     (
         "udb.needs_migration",
         "dcr-purse reads no dcrwallet database (ADR-0013)",
     ),
-    ("wallet.open", "the wallet package (brief Phases 4 and 5)"),
-    ("wallet.close", "the wallet package (brief Phases 4 and 5)"),
     (
         "wallet.new_external_address",
         "the wallet package (brief Phases 4 and 5)",
@@ -1459,6 +1478,173 @@ fn lock_drops_account_keys_on_a_locked_wallet() {
             assert_eq!(comparable(g), comparable(rr), "{what}: op {i}");
         }
         support::compare::compare_exports(what, &go_pe, &rust.export);
+    }
+}
+
+/// The wallet session's configuration, lock state and outpoint locks
+/// (ADR-0002, addendum of 2026-11-29): generated scripts
+/// (`support::walletgen`, `PURSE_UDB_WALLET_SCRIPTS`, default 8) on the
+/// four networks in turn, every record, checkpoint export and final export
+/// equal, every drawn session operation run at least once over the
+/// default count, and every script reporting a locked output of the stake
+/// tree (its tree and amount compared; `support::walletgen`,
+/// `STAKE_TREE_PROBE`).
+#[test]
+fn generated_wallet_lock_scripts_match_go() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let count: usize = std::env::var("PURSE_UDB_WALLET_SCRIPTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let mut rng = SplitMix64::from_env("purse-udb-wallet-lock-generated");
+    let mut ops = 0;
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut errors: BTreeMap<String, usize> = BTreeMap::new();
+    let mut networks: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stake_entries = 0;
+    for id in 0..count {
+        let script = generate_wallet_lock(&mut rng, id);
+        let results = differential(&mut o, &format!("generated wallet {id}: {script}"), &script);
+        ops += results.len();
+        let stake = stake_tree_reports(&results);
+        assert!(
+            stake >= 1,
+            "generated wallet {id}: no locked output of the stake tree reported"
+        );
+        stake_entries += stake;
+        *networks
+            .entry(
+                script["setup"]["network"]
+                    .as_str()
+                    .expect("network")
+                    .to_owned(),
+            )
+            .or_default() += 1;
+        for r in &results {
+            let op = r["op"].as_str().expect("op").to_owned();
+            if r.get("err").is_some() {
+                *errors.entry(op.clone()).or_default() += 1;
+            }
+            *seen.entry(op).or_default() += 1;
+        }
+    }
+    eprintln!(
+        "{count} generated wallet session scripts, {ops} operations equal; networks {networks:?}; \
+         by operation {seen:?}; errors {errors:?}; {stake_entries} locked outpoints of the \
+         stake tree reported"
+    );
+    if count >= 8 {
+        assert_eq!(networks.len(), 4, "all four networks");
+        for op in WALLET_GEN_OPS {
+            assert!(seen.contains_key(*op), "{op} never drawn");
+        }
+    }
+}
+
+/// QK-0160 at the wallet level (PARITY.md, `purse-wallet`, item (1)):
+/// `Wallet.Lock` of a wallet that is locked, or watching-only, after
+/// `UnlockAccount` opened an account with its own passphrase. Go's `Lock`
+/// discards its manager's refusal and leaves the account unlocked, so a
+/// later `LockAccount` succeeds; `purse-wallet`'s `Lock` goes through
+/// `Manager::lock`, which drops every account key on every call, so the
+/// same `LockAccount` is refused, the account being locked already. Every
+/// other record and the exports are equal, and the bytes each side draws in
+/// the session are set side by side by `support::compare::check_wallet_draws`
+/// (Go's `wallet.open` draws 96 bytes in the first script, two accounts
+/// having a passphrase of their own, and 64 in the second; dcr-purse's 32
+/// in both). The generated wallet session scripts never draw such a lock
+/// (`support::walletgen`).
+#[test]
+fn wallet_lock_inherits_lock_all() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let vote = 0x8000_0000_u32;
+    let key = |i: u32| {
+        json!({"seed": "2626262626262626262626262626262626262626262626262626262626262626",
+               "path": ["44'", "115'", format!("{i}'")]})
+    };
+    let seed_script = json!({
+        "format": "purse-opscript 1",
+        "name": "QK-0160 through Wallet.Lock: a locked wallet",
+        "setup": {"network": "simnet", "seed": "000102030405060708090a0b0c0d0e0f",
+                  "pubpass": "public", "privpass": "private",
+                  "rand": "6262626262626262626262626262626262626262626262626262626262626262",
+                  "clock": 1_795_600_000},
+        "ops": [
+            {"op": "mgr.unlock", "pass": "private"},
+            {"op": "mgr.new_account", "name": "one"},
+            {"op": "mgr.set_account_passphrase", "account": 1, "pass": "one-pass"},
+            {"op": "mgr.import_voting_account", "name": "vote", "pass": "abc", "xpriv": key(1)},
+            {"op": "mgr.lock"},
+            {"op": "wallet.open"},
+            {"op": "wallet.unlock_account", "account": 1, "pass": "one-pass"},
+            {"op": "wallet.unlock_account", "account": vote, "pass": "abc"},
+            // 8: Lock of the locked wallet.
+            {"op": "wallet.lock"},
+            {"op": "wallet.locked"},
+            // 10 and 11: the divergent records.
+            {"op": "wallet.lock_account", "account": 1},
+            {"op": "wallet.lock_account", "account": vote},
+            // 12 onwards: locked on both sides.
+            {"op": "wallet.lock_account", "account": 1},
+            {"op": "wallet.unlock", "pass": "private"},
+            {"op": "wallet.unlock_account", "account": 1, "pass": "one-pass"},
+            {"op": "wallet.lock"},
+            {"op": "wallet.lock_account", "account": 1},
+            {"op": "wallet.close"},
+        ],
+    });
+    let watch_script = json!({
+        "format": "purse-opscript 1",
+        "name": "QK-0160 through Wallet.Lock: a watching-only wallet",
+        "setup": {"network": "simnet",
+                  "xpub": {"seed": "2222222222222222222222222222222222222222222222222222222222222222",
+                           "path": ["44'", "115'", "0'"]},
+                  "pubpass": "public", "privpass": "",
+                  "rand": "6363636363636363636363636363636363636363636363636363636363636363",
+                  "clock": 1_795_600_000},
+        "ops": [
+            {"op": "mgr.import_voting_account", "name": "vote", "pass": "abc", "xpriv": key(3)},
+            {"op": "wallet.open"},
+            {"op": "wallet.unlock_account", "account": vote, "pass": "abc"},
+            // 3: Lock of the watching-only wallet.
+            {"op": "wallet.lock"},
+            // 4: the divergent record.
+            {"op": "wallet.lock_account", "account": vote},
+            {"op": "wallet.lock_account", "account": vote},
+            {"op": "wallet.close"},
+        ],
+    });
+    for (script, divergent) in [(seed_script, &[10, 11][..]), (watch_script, &[4][..])] {
+        let what = script["name"].as_str().expect("name").to_owned();
+        let dir = scratch("wallet-lock-all");
+        let (go, go_pe) = go_run(&mut o, &script, &dir.join("go"));
+        let rust = runner::run(&script, &dir.join("rust"))
+            .unwrap_or_else(|e| panic!("{what}: Rust runner: {e}"));
+        let r = &rust.results;
+        assert_eq!(go.len(), r.len(), "{what}: record count");
+        for &i in divergent {
+            assert_eq!(go[i]["op"], "wallet.lock_account", "{what}: op {i}");
+            assert!(go[i].get("err").is_none(), "{what}: Go op {i}: {}", go[i]);
+            assert_eq!(r[i]["err"]["kind"], "Locked", "{what}: op {i}: {}", r[i]);
+            assert_eq!(
+                r[i]["err"]["text"], "wallet locked: account is already locked",
+                "{what}: op {i}"
+            );
+        }
+        for (i, (g, rr)) in go.iter().zip(r).enumerate() {
+            if !divergent.contains(&i) {
+                assert_eq!(comparable(g), comparable(rr), "{what}: op {i}");
+            }
+        }
+        // The divergent records draw nothing on either side, so the
+        // session's counts are checked over every record.
+        support::compare::check_wallet_draws(&what, &script, &go, r);
+        support::compare::compare_exports(&what, &go_pe, &rust.export);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

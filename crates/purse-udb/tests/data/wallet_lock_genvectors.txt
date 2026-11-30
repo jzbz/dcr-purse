@@ -1,0 +1,431 @@
+# Generated operation-script vectors of purse-udb's wallet session (records in
+# the format of docs/adr/0002-operation-script-format.md).
+#
+# The scripts are tests/support/walletgen.rs's, from the fixed seed 0x5eedf40200000d01
+# (crates/purse-udb/tests/frozen.rs, wallet_lock_set). Every result line is a line of
+# the results.jsonl that tools/oracle/cmd/oprunner, built with go1.27.4, wrote
+# for the script line above it, running dcrwallet 54b85b336077587eaf20112dc695355ce06fc76e's wallet/udb and wallet;
+# each covered line is the SHA-256 of what the export comparison compares in Go's
+# final export (tests/support/compare.rs, covered_digest: the metas, then every
+# section the Rust producer covers under the masked observable profile).
+# Regenerate with:
+#   PURSE_UDB_REGEN=1 PURSE_REQUIRE_ORACLE=1 cargo test -p purse-udb --test frozen \
+#       -- --ignored regenerate_wallet_lock_vectors
+# which also checks that the Rust runner agrees. Do not edit by hand.
+# scripts: 8
+# entries: 390
+# body-sha256: 3a3688e81ba0c6650689e034bfe442d452503018ada6aef9f3a17d4e0c1ba74d
+name wallet generated 0
+script {"format":"purse-opscript 1","name":"generated wallet session 0","ops":[{"op":"mgr.unlock","pass":"pässwörd ✓"},{"name":"second","op":"mgr.new_account"},{"name":"third","op":"mgr.new_account"},{"account":1,"op":"mgr.set_account_passphrase","pass":"b"},{"account":2,"op":"mgr.set_account_passphrase","pass":"own ✓"},{"label":"s1","op":"mgr.import_script","script":"512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f951ae"},{"name":"vote0","op":"mgr.import_voting_account","pass":"v","xpriv":{"path":["44'","115'","7'"],"seed":"43b4917a0cc101e01eadb944732ff6fcccc00644aa219bc9b692e4a08cc9fa9558f271319b2243a92c16d598555853b051b2874c940a70863cf600"}},{"account":0,"branch":0,"index":2,"op":"mgr.sync_account_to_addr_index"},{"account":1,"branch":0,"index":2,"op":"mgr.sync_account_to_addr_index"},{"op":"mgr.lock"},{"count":1,"op":"store.extend_main_chain"},{"inputs":[{"prev":{"index":0,"tx":"bb1ee10509c8f3f3ef913cc507b52565317396aa41e7901aafca59a1b5a7c09d"},"value":100000}],"label":"t1","op":"tx.build","outputs":[{"pay":{"acct":2,"branch":0,"index":4},"value":1000},{"pay":{"acct":1,"branch":0,"index":4},"value":2000},{"pay":{"acct":2,"branch":0,"index":3},"value":3000},{"pay":{"acct":0,"branch":0,"index":1},"value":4000},{"pay":{"acct":1,"branch":0,"index":1},"value":5000},{"pay":{"ref":"s1"},"value":777}]},{"inputs":[{"prev":{"index":0,"tx":"ba6b9bf0475490b5025f30e9e9b163cd81d270e129aba83dde609f391f5d8107"},"value":1100}],"label":"t2","op":"tx.build","outputs":[{"pay":{"acct":0,"branch":0,"index":0},"tag":"sstx","value":1000},{"commitment":{"amount":1100,"pay":{"acct":0,"branch":0,"index":0}},"value":0},{"pay":{"acct":0,"branch":0,"index":0},"tag":"sstxchange","value":0}]},{"op":"store.insert_mem_pool_tx","tx":"t1"},{"op":"store.insert_mem_pool_tx","tx":"t2"},{"account_gap_limit":0,"gap_limit":26,"op":"wallet.open","relay_fee":114633},{"op":"wallet.unlock_outpoint","outpoint":{"index":2,"tx":"t1"}},{"op":"wallet.unlock","pass":"pässwörd ✓"},{"account":2147483648,"op":"wallet.lock_account"},{"op":"wallet.lock_outpoint","outpoint":{"index":2,"tx":"t1"}},{"op":"wallet.unlock_outpoint","outpoint":{"index":4,"tx":"t1"}},{"account":"missing","op":"wallet.locked_outpoints"},{"op":"wallet.network_backend"},{"account":2147483648,"op":"wallet.lock_account"},{"op":"wallet.unlock_outpoint","outpoint":{"index":3,"tx":"t2"}},{"account":0,"op":"wallet.unlock_account","pass":"x"},{"op":"wallet.unlock_outpoint","outpoint":{"index":0,"tx":"t1"}},{"op":"wallet.network_backend"},{"account":"missing","op":"wallet.locked_outpoints"},{"op":"wallet.unlock_outpoint","outpoint":{"index":0,"tx":"t2"}},{"op":"wallet.lock_outpoint","outpoint":{"index":4,"tree":1,"tx":"t2"}},{"op":"wallet.lock_outpoint","outpoint":{"index":1,"tx":"t2"}},{"account":"*","op":"wallet.locked_outpoints"},{"op":"wallet.close"}],"setup":{"clock":1795600000,"network":"simnet","privpass":"pässwörd ✓","pubpass":"public","rand":"e561c63283400c5ef2d0305e2fe347cf459563afb9a7892f98ec9ab3c0a5ca96","seed":"43b4917a0cc101e01eadb944732ff6fcccc00644aa219bc9b692e4a08cc9fa9558f271319b2243a92c16d598555853b051b2874c940a70863cf6"}}
+result {"i":0,"ok":null,"op":"mgr.unlock"}
+result {"drawn":48,"i":1,"ok":1,"op":"mgr.new_account"}
+result {"drawn":48,"i":2,"ok":2,"op":"mgr.new_account"}
+result {"drawn":72,"i":3,"ok":null,"op":"mgr.set_account_passphrase"}
+result {"drawn":72,"i":4,"ok":null,"op":"mgr.set_account_passphrase"}
+result {"drawn":24,"i":5,"ok":{"account":2147483647,"addr":"ScorpgLrqfyCCnuiGFAMcnzCMoT6gkZdQFa","addrhash":"8ec3b98cabb12c5cea905225ed4413cc96ffe90a","imported":true,"internal":false,"kind":"script","multisig":false,"script":"512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f951ae","scriptversion":0},"op":"mgr.import_script"}
+result {"drawn":88,"i":6,"ok":2147483648,"op":"mgr.import_voting_account"}
+result {"i":7,"ok":null,"op":"mgr.sync_account_to_addr_index"}
+result {"i":8,"ok":null,"op":"mgr.sync_account_to_addr_index"}
+result {"i":9,"ok":null,"op":"mgr.lock"}
+result {"i":10,"ok":{"hash":"a5c0108d56253d6827317ae2a95268e59a2764c469e37f7a3b0cf290c4f67df1","height":1},"op":"store.extend_main_chain"}
+result {"i":11,"ok":{"hash":"72c58385b1cd5cedb67ca9daeabda30b1787e5b1d401094b6a67fadd2273974e","tx":"01000000019dc0a7b5a159caaf1a90e741aa9673316525b507c53c91eff3f3c80905e11ebb0000000000ffffffff06e80300000000000000001976a914a68804a1541a1520f3ceceff67fe31c88d5844ea88acd00700000000000000001976a914d42e9e3cd22e291c1c8bbe75ac3a724c3f9d237b88acb80b00000000000000001976a914eccb0276695734a6016612ed1460347a1e41055c88aca00f00000000000000001976a91421d3909bd6c7b11255cf642fcd86c3d7e024c75888ac881300000000000000001976a91462abaacb1c0ad76315a496c7af69b8ae85c9904788ac0903000000000000000017a9148ec3b98cabb12c5cea905225ed4413cc96ffe90a87000000000000000001a08601000000000000000000ffffffff00","type":"regular"},"op":"tx.build"}
+result {"i":12,"ok":{"hash":"7601c4510bac4322bf00a1fbfed87b2cd737f89adc7563db3d931857b8ef2154","tx":"010000000107815d1f399f60de3da8ab29e170d281cd63b1e9e9305f02b5905447f09b6bba0000000000ffffffff03e80300000000000000001aba76a914544daee6c2c3b37165448095aea5320502d4e6dc88ac00000000000000000000206a1e544daee6c2c3b37165448095aea5320502d4e6dc4c040000000000000058000000000000000000001abd76a914544daee6c2c3b37165448095aea5320502d4e6dc88ac0000000000000000014c0400000000000000000000ffffffff00","type":"ticket"},"op":"tx.build"}
+result {"i":13,"ok":null,"op":"store.insert_mem_pool_tx"}
+result {"i":14,"ok":null,"op":"store.insert_mem_pool_tx"}
+result {"drawn":128,"i":15,"ok":null,"op":"wallet.open"}
+result {"i":16,"ok":null,"op":"wallet.unlock_outpoint"}
+result {"i":17,"ok":["The wallet has been unlocked without a time limit"],"op":"wallet.unlock"}
+result {"err":{"kind":"Locked","text":"wallet locked: account is already locked"},"i":18,"op":"wallet.lock_account"}
+result {"i":19,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":20,"ok":null,"op":"wallet.unlock_outpoint"}
+result {"i":21,"ok":[],"op":"wallet.locked_outpoints"}
+result {"err":{"kind":"NoPeers","text":"wallet.NetworkBackend: Decred network is unreachable"},"i":22,"op":"wallet.network_backend"}
+result {"err":{"kind":"Locked","text":"wallet locked: account is already locked"},"i":23,"op":"wallet.lock_account"}
+result {"i":24,"ok":null,"op":"wallet.unlock_outpoint"}
+result {"err":{"kind":"Crypto","text":"encryption/decryption error: account is not encrypted with a unique passphrase"},"i":25,"op":"wallet.unlock_account"}
+result {"i":26,"ok":null,"op":"wallet.unlock_outpoint"}
+result {"err":{"kind":"NoPeers","text":"wallet.NetworkBackend: Decred network is unreachable"},"i":27,"op":"wallet.network_backend"}
+result {"i":28,"ok":[],"op":"wallet.locked_outpoints"}
+result {"i":29,"ok":null,"op":"wallet.unlock_outpoint"}
+result {"i":30,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":31,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":32,"ok":[{"amount":3000,"tree":0,"txid":"72c58385b1cd5cedb67ca9daeabda30b1787e5b1d401094b6a67fadd2273974e","vout":2},{"amount":0,"tree":1,"txid":"7601c4510bac4322bf00a1fbfed87b2cd737f89adc7563db3d931857b8ef2154","vout":1}],"op":"wallet.locked_outpoints"}
+result {"drawn":32,"i":33,"ok":null,"op":"wallet.close"}
+covered a796751f84532623233c7ee8a234042cef36f8b45cb3af1f16bea9c5e458acd3
+name wallet generated 1
+script {"format":"purse-opscript 1","name":"generated wallet session 1","ops":[{"op":"mgr.unlock","pass":"private"},{"name":"second","op":"mgr.new_account"},{"name":"third","op":"mgr.new_account"},{"account":1,"op":"mgr.set_account_passphrase","pass":"a"},{"account":2,"op":"mgr.set_account_passphrase","pass":"b"},{"label":"s1","op":"mgr.import_script","script":"512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f951ae"},{"account":2,"branch":0,"index":3,"op":"mgr.sync_account_to_addr_index"},{"op":"mgr.lock"},{"count":3,"op":"store.extend_main_chain"},{"inputs":[{"prev":{"index":0,"tx":"a98ae845428364731d35f9679be6dde5487ce44a47fa382a4a1f5ff8f0eb1074"},"value":100000}],"label":"t1","op":"tx.build","outputs":[{"pay":{"acct":1,"branch":0,"index":4},"value":1000},{"pay":{"acct":0,"branch":0,"index":2},"value":2000},{"pay":{"acct":2,"branch":0,"index":2},"value":3000},{"pay":{"acct":0,"branch":0,"index":4},"value":4000},{"pay":{"ref":"s1"},"value":777}]},{"inputs":[{"prev":{"index":0,"tx":"02f03e796937733572cb8090911e960ede67e06f182cdc2ff3f3434c22a34383"},"value":1100}],"label":"t2","op":"tx.build","outputs":[{"pay":{"acct":0,"branch":0,"index":0},"tag":"sstx","value":1000},{"commitment":{"amount":1100,"pay":{"acct":0,"branch":0,"index":0}},"value":0},{"pay":{"acct":0,"branch":0,"index":0},"tag":"sstxchange","value":0}]},{"op":"store.insert_mem_pool_tx","tx":"t1"},{"op":"store.insert_mem_pool_tx","tx":"t2"},{"backend":"none","op":"wallet.open","relay_fee":15043,"watch_last":5},{"op":"wallet.locked"},{"op":"wallet.lock_outpoint","outpoint":{"index":0,"tree":1,"tx":"407a9b1cb8d4fca7eb4dbe040c59fe20b269b120fd39d8aaa3bdcf7da85e4e25"}},{"account":"missing","op":"wallet.locked_outpoints"},{"account":2,"op":"wallet.lock_account"},{"op":"wallet.unlock","pass":"private"},{"op":"wallet.unlock_outpoint","outpoint":{"index":2,"tree":1,"tx":"t1"}},{"op":"wallet.lock_outpoint","outpoint":{"index":6,"tree":1,"tx":"t2"}},{"op":"wallet.gap_limit"},{"op":"wallet.relay_fee"},{"op":"wallet.lock_outpoint","outpoint":{"index":4,"tx":"t1"}},{"op":"wallet.lock_outpoint","outpoint":{"index":0,"tx":"t1"}},{"op":"wallet.lock_outpoint","outpoint":{"index":0,"tree":1,"tx":"t2"}},{"account":"*","op":"wallet.locked_outpoints"},{"op":"wallet.close"},{"op":"mgr.is_locked"},{"account_gap_limit":17,"allow_high_fees":false,"backend":"none","gap_limit":6,"op":"wallet.open","relay_fee":195027,"watch_last":8},{"account":1,"op":"wallet.unlock_account","pass":"a"},{"op":"wallet.unlock","pass":"private"},{"op":"wallet.relay_fee"},{"op":"wallet.watching_only"},{"op":"wallet.initial_height"},{"account":1,"op":"wallet.lock_account"},{"op":"wallet.initial_height"},{"op":"wallet.locked"},{"op":"wallet.reset_locked_outpoints"},{"op":"wallet.locked"},{"account":1,"op":"wallet.lock_account"},{"op":"wallet.watching_only"},{"op":"wallet.locked"},{"op":"wallet.unlock_outpoint","outpoint":{"index":2,"tree":1,"tx":"t2"}},{"op":"wallet.relay_fee"},{"op":"wallet.lock_outpoint","outpoint":{"index":0,"tree":1,"tx":"t2"}},{"account":"*","op":"wallet.locked_outpoints"},{"op":"wallet.close"},{"op":"mgr.is_locked"},{"allow_high_fees":false,"gap_limit":4,"op":"wallet.open"},{"op":"wallet.lock_outpoint","outpoint":{"index":3,"tx":"t1"}},{"op":"wallet.allows_high_fees"},{"op":"wallet.locked"},{"account":1,"op":"wallet.lock_account"},{"op":"wallet.reset_locked_outpoints"},{"account":1,"op":"wallet.lock_account"},{"account":2147483649,"op":"wallet.lock_account"},{"op":"wallet.network_backend"},{"op":"wallet.watching_only"},{"op":"wallet.lock_outpoint","outpoint":{"index":0,"tree":1,"tx":"t2"}},{"account":"*","op":"wallet.locked_outpoints"},{"op":"wallet.close"}],"setup":{"clock":1795600000,"network":"regnet","privpass":"private","pubpass":"public","rand":"4b097d3fa3cabe63cd769aaebfee101394c54ebf97723c8c6d0a81698900e8d6","seed":"9e30efe49ef3ddc936a2d063df38589900"}}
+result {"i":0,"ok":null,"op":"mgr.unlock"}
+result {"drawn":48,"i":1,"ok":1,"op":"mgr.new_account"}
+result {"drawn":48,"i":2,"ok":2,"op":"mgr.new_account"}
+result {"drawn":72,"i":3,"ok":null,"op":"mgr.set_account_passphrase"}
+result {"drawn":72,"i":4,"ok":null,"op":"mgr.set_account_passphrase"}
+result {"drawn":24,"i":5,"ok":{"account":2147483647,"addr":"RcTrMube4ip1AD4VhhL4QUojHYJjudsbN4N","addrhash":"8ec3b98cabb12c5cea905225ed4413cc96ffe90a","imported":true,"internal":false,"kind":"script","multisig":false,"script":"512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f951ae","scriptversion":0},"op":"mgr.import_script"}
+result {"i":6,"ok":null,"op":"mgr.sync_account_to_addr_index"}
+result {"i":7,"ok":null,"op":"mgr.lock"}
+result {"i":8,"ok":{"hash":"4460070226493b7a770fa7486cce6f1c4b1a75e93d027b767417e6264c25d159","height":3},"op":"store.extend_main_chain"}
+result {"i":9,"ok":{"hash":"cdaa687fdb0f668e51af3a21a5d8b0036a651c60a331d545a9507dfd35b3f083","tx":"01000000017410ebf0f85f1f4a2a38fa474ae47c48e5dde69b67f9351d7364834245e88aa90000000000ffffffff05e80300000000000000001976a914cd8b19bf5a0d4931dde3d311486f984c3c8f30f488acd00700000000000000001976a9145107fa1c16d613c1f07a34a2bd59cf622f62ef1388acb80b00000000000000001976a914c66b88d2274c5e4ebac2d3e5dc0f15c8957fda9e88aca00f00000000000000001976a91446afdd6487d0f0ae08d43380cca7a0b0b8f6281e88ac0903000000000000000017a9148ec3b98cabb12c5cea905225ed4413cc96ffe90a87000000000000000001a08601000000000000000000ffffffff00","type":"regular"},"op":"tx.build"}
+result {"i":10,"ok":{"hash":"81eecb24a94bb3d442ac80aaf9480e13149dd858a9ed7c02bc6f5af43763dece","tx":"01000000018343a3224c43f3f32fdc2c186fe067de0e961e919080cb7235733769793ef0020000000000ffffffff03e80300000000000000001aba76a914b9c3faa1c7a4058333fd692842656b9cbfe0214088ac00000000000000000000206a1eb9c3faa1c7a4058333fd692842656b9cbfe021404c040000000000000058000000000000000000001abd76a914b9c3faa1c7a4058333fd692842656b9cbfe0214088ac0000000000000000014c0400000000000000000000ffffffff00","type":"ticket"},"op":"tx.build"}
+result {"i":11,"ok":null,"op":"store.insert_mem_pool_tx"}
+result {"i":12,"ok":null,"op":"store.insert_mem_pool_tx"}
+result {"drawn":96,"i":13,"ok":null,"op":"wallet.open"}
+result {"i":14,"ok":true,"op":"wallet.locked"}
+result {"i":15,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":16,"ok":[],"op":"wallet.locked_outpoints"}
+result {"err":{"kind":"Locked","text":"wallet locked: account is already locked"},"i":17,"op":"wallet.lock_account"}
+result {"i":18,"ok":["The wallet has been unlocked without a time limit"],"op":"wallet.unlock"}
+result {"i":19,"ok":null,"op":"wallet.unlock_outpoint"}
+result {"i":20,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":21,"ok":20,"op":"wallet.gap_limit"}
+result {"i":22,"ok":15043,"op":"wallet.relay_fee"}
+result {"i":23,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":24,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":25,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":26,"ok":[{"amount":1000,"tree":1,"txid":"81eecb24a94bb3d442ac80aaf9480e13149dd858a9ed7c02bc6f5af43763dece","vout":0},{"amount":1000,"tree":0,"txid":"cdaa687fdb0f668e51af3a21a5d8b0036a651c60a331d545a9507dfd35b3f083","vout":0},{"amount":777,"tree":0,"txid":"cdaa687fdb0f668e51af3a21a5d8b0036a651c60a331d545a9507dfd35b3f083","vout":4}],"op":"wallet.locked_outpoints"}
+result {"drawn":32,"i":27,"ok":null,"op":"wallet.close"}
+result {"i":28,"ok":true,"op":"mgr.is_locked"}
+result {"drawn":96,"i":29,"ok":null,"op":"wallet.open"}
+result {"i":30,"ok":null,"op":"wallet.unlock_account"}
+result {"i":31,"ok":["The wallet has been unlocked without a time limit"],"op":"wallet.unlock"}
+result {"i":32,"ok":195027,"op":"wallet.relay_fee"}
+result {"i":33,"ok":false,"op":"wallet.watching_only"}
+result {"i":34,"ok":3,"op":"wallet.initial_height"}
+result {"i":35,"ok":null,"op":"wallet.lock_account"}
+result {"i":36,"ok":3,"op":"wallet.initial_height"}
+result {"i":37,"ok":false,"op":"wallet.locked"}
+result {"i":38,"ok":null,"op":"wallet.reset_locked_outpoints"}
+result {"i":39,"ok":false,"op":"wallet.locked"}
+result {"err":{"kind":"Locked","text":"wallet locked: account is already locked"},"i":40,"op":"wallet.lock_account"}
+result {"i":41,"ok":false,"op":"wallet.watching_only"}
+result {"i":42,"ok":false,"op":"wallet.locked"}
+result {"i":43,"ok":null,"op":"wallet.unlock_outpoint"}
+result {"i":44,"ok":195027,"op":"wallet.relay_fee"}
+result {"i":45,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":46,"ok":[{"amount":1000,"tree":1,"txid":"81eecb24a94bb3d442ac80aaf9480e13149dd858a9ed7c02bc6f5af43763dece","vout":0}],"op":"wallet.locked_outpoints"}
+result {"drawn":32,"i":47,"ok":null,"op":"wallet.close"}
+result {"i":48,"ok":true,"op":"mgr.is_locked"}
+result {"drawn":96,"i":49,"ok":null,"op":"wallet.open"}
+result {"i":50,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":51,"ok":false,"op":"wallet.allows_high_fees"}
+result {"i":52,"ok":true,"op":"wallet.locked"}
+result {"err":{"kind":"Locked","text":"wallet locked: account is already locked"},"i":53,"op":"wallet.lock_account"}
+result {"i":54,"ok":null,"op":"wallet.reset_locked_outpoints"}
+result {"err":{"kind":"Locked","text":"wallet locked: account is already locked"},"i":55,"op":"wallet.lock_account"}
+result {"err":{"kind":"NotExist","text":"item does not exist: no account 2147483649"},"i":56,"op":"wallet.lock_account"}
+result {"err":{"kind":"NoPeers","text":"wallet.NetworkBackend: Decred network is unreachable"},"i":57,"op":"wallet.network_backend"}
+result {"i":58,"ok":false,"op":"wallet.watching_only"}
+result {"i":59,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":60,"ok":[{"amount":1000,"tree":1,"txid":"81eecb24a94bb3d442ac80aaf9480e13149dd858a9ed7c02bc6f5af43763dece","vout":0}],"op":"wallet.locked_outpoints"}
+result {"drawn":32,"i":61,"ok":null,"op":"wallet.close"}
+covered fa3afde810a9e3a94eca6849c3f783184601be02f97c3383d249eb39cfec8439
+name wallet generated 2
+script {"format":"purse-opscript 1","name":"generated wallet session 2","ops":[{"op":"mgr.unlock","pass":"pässwörd ✓"},{"account":0,"op":"mgr.set_account_passphrase","pass":"b"},{"label":"s1","op":"mgr.import_script","script":"512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f951ae"},{"op":"mgr.lock"},{"count":2,"op":"store.extend_main_chain"},{"inputs":[{"prev":{"index":0,"tx":"95369edfe283356ccdfdbeeedb1e5899cabe03fdc37346e975e7f890ce9c5504"},"value":100000}],"label":"t1","op":"tx.build","outputs":[{"pay":{"acct":0,"branch":0,"index":2},"value":1000},{"pay":{"acct":0,"branch":0,"index":3},"value":2000},{"pay":{"ref":"s1"},"value":777}]},{"inputs":[{"prev":{"index":0,"tx":"7f398923c2c2d83de6cd8587b3b5aed83740d50fd510af0d985be75effb3f49f"},"value":1100}],"label":"t2","op":"tx.build","outputs":[{"pay":{"acct":0,"branch":0,"index":0},"tag":"sstx","value":1000},{"commitment":{"amount":1100,"pay":{"acct":0,"branch":0,"index":0}},"value":0},{"pay":{"acct":0,"branch":0,"index":0},"tag":"sstxchange","value":0}]},{"block":"tip","op":"store.insert_mined_tx","tx":"t1"},{"op":"store.insert_mem_pool_tx","tx":"t2"},{"account_gap_limit":4,"allow_high_fees":false,"backend":"recording","gap_limit":5,"op":"wallet.open"},{"account":"missing","op":"wallet.locked_outpoints"},{"account":0,"op":"wallet.lock_account"},{"account":0,"op":"wallet.unlock_account","pass":"b"},{"op":"wallet.locked"},{"op":"wallet.lock_outpoint","outpoint":{"index":0,"tx":"t2"}},{"account":0,"op":"wallet.lock_account"},{"op":"wallet.unlock_outpoint","outpoint":{"index":3,"tx":"t1"}},{"op":"wallet.locked"},{"op":"wallet.watching_only"},{"op":"wallet.lock_outpoint","outpoint":{"index":2,"tx":"t2"}},{"account":"*","op":"wallet.locked_outpoints"},{"op":"wallet.close"}],"setup":{"clock":1795600000,"network":"testnet3","privpass":"pässwörd ✓","pubpass":"public","rand":"7cb559eb85bde4ef49ca598e6d82ae4289c2a1fe74cda9c1c2797c07c2367890","seed":"82c86868187cfa09b82740e73c7e07307aeb"}}
+result {"i":0,"ok":null,"op":"mgr.unlock"}
+result {"drawn":72,"i":1,"ok":null,"op":"mgr.set_account_passphrase"}
+result {"drawn":24,"i":2,"ok":{"account":2147483647,"addr":"TckXgTynKuwvNZKnjmaKWd3PeS6CX4RUuLE","addrhash":"8ec3b98cabb12c5cea905225ed4413cc96ffe90a","imported":true,"internal":false,"kind":"script","multisig":false,"script":"512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f951ae","scriptversion":0},"op":"mgr.import_script"}
+result {"i":3,"ok":null,"op":"mgr.lock"}
+result {"i":4,"ok":{"hash":"64215094b5e4ea97401363fc42d03cc59178a116f42b8ad3308fe36bb96852b7","height":2},"op":"store.extend_main_chain"}
+result {"i":5,"ok":{"hash":"067825e252343e585729a06ab0369b0a8b9d0ed1c0d36b7c61939c2b7eb54b62","tx":"010000000104559cce90f8e775e94673c3fd03beca99581edbeebefdcd6c3583e2df9e36950000000000ffffffff03e80300000000000000001976a914b5c9b50a2208b816eb2bbd6694495cb1593be7a588acd00700000000000000001976a9148d15821048a5e25efb05a19fbe75660f25347f7588ac0903000000000000000017a9148ec3b98cabb12c5cea905225ed4413cc96ffe90a87000000000000000001a08601000000000000000000ffffffff00","type":"regular"},"op":"tx.build"}
+result {"i":6,"ok":{"hash":"fbbe6ad9d0653b4a73aa75644676cfc965d2267368b1623c26b918fb5870318d","tx":"01000000019ff4b3ff5ee75b980daf10d50fd54037d8aeb5b38785cde63dd8c2c22389397f0000000000ffffffff03e80300000000000000001aba76a9146c95a331c127d6f690e60dd79851d76447f3f35588ac00000000000000000000206a1e6c95a331c127d6f690e60dd79851d76447f3f3554c040000000000000058000000000000000000001abd76a9146c95a331c127d6f690e60dd79851d76447f3f35588ac0000000000000000014c0400000000000000000000ffffffff00","type":"ticket"},"op":"tx.build"}
+result {"i":7,"ok":null,"op":"store.insert_mined_tx"}
+result {"i":8,"ok":null,"op":"store.insert_mem_pool_tx"}
+result {"drawn":64,"i":9,"ok":null,"op":"wallet.open"}
+result {"i":10,"ok":[],"op":"wallet.locked_outpoints"}
+result {"err":{"kind":"Locked","text":"wallet locked: account is already locked"},"i":11,"op":"wallet.lock_account"}
+result {"i":12,"ok":null,"op":"wallet.unlock_account"}
+result {"i":13,"ok":true,"op":"wallet.locked"}
+result {"i":14,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":15,"ok":null,"op":"wallet.lock_account"}
+result {"i":16,"ok":null,"op":"wallet.unlock_outpoint"}
+result {"i":17,"ok":true,"op":"wallet.locked"}
+result {"i":18,"ok":false,"op":"wallet.watching_only"}
+result {"i":19,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":20,"ok":[{"amount":1000,"tree":1,"txid":"fbbe6ad9d0653b4a73aa75644676cfc965d2267368b1623c26b918fb5870318d","vout":0},{"amount":0,"tree":1,"txid":"fbbe6ad9d0653b4a73aa75644676cfc965d2267368b1623c26b918fb5870318d","vout":2}],"op":"wallet.locked_outpoints"}
+result {"drawn":32,"i":21,"ok":null,"op":"wallet.close"}
+covered c8be7f9c6a0efdf40286cc4ec80ea6ba3b8e1777cb11f75958faab1ac15d4a5c
+name wallet generated 3
+script {"format":"purse-opscript 1","name":"generated wallet session 3","ops":[{"op":"mgr.unlock","pass":"p"},{"account":0,"op":"mgr.set_account_passphrase","pass":"a"},{"label":"s1","op":"mgr.import_script","script":"512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f951ae"},{"name":"vote0","op":"mgr.import_voting_account","pass":"v","xpriv":{"path":["44'","42'","7'"],"seed":"2c66c66f9a529652c5be125059bf2f6d2e89ea686a1658747d429a00"}},{"op":"mgr.lock"},{"count":1,"op":"store.extend_main_chain"},{"inputs":[{"prev":{"index":0,"tx":"1b9ef5e9d4cecf8ac9ad4c98b948ab1299295601601fe1540e5703d74df04a25"},"value":100000}],"label":"t1","op":"tx.build","outputs":[{"pay":{"acct":0,"branch":0,"index":4},"value":1000},{"pay":{"acct":0,"branch":0,"index":4},"value":2000},{"pay":{"acct":0,"branch":0,"index":1},"value":3000},{"pay":{"acct":0,"branch":0,"index":3},"value":4000},{"pay":{"ref":"s1"},"value":777}]},{"inputs":[{"prev":{"index":0,"tx":"228da9c5409faa08492748161ff2af2c6c5031f14623a7743b6315980a6c3038"},"value":1100}],"label":"t2","op":"tx.build","outputs":[{"pay":{"acct":0,"branch":0,"index":0},"tag":"sstx","value":1000},{"commitment":{"amount":1100,"pay":{"acct":0,"branch":0,"index":0}},"value":0},{"pay":{"acct":0,"branch":0,"index":0},"tag":"sstxchange","value":0}]},{"block":"tip","op":"store.insert_mined_tx","tx":"t1"},{"op":"store.insert_mem_pool_tx","tx":"t2"},{"account_gap_limit":14,"allow_high_fees":true,"backend":"recording","gap_limit":11,"op":"wallet.open","relay_fee":16912},{"op":"wallet.initial_height"},{"account":2147483648,"op":"wallet.unlock_account","pass":"v"},{"op":"wallet.reset_locked_outpoints"},{"op":"wallet.unlock","pass":"wrong"},{"op":"wallet.watching_only"},{"op":"wallet.unlock_outpoint","outpoint":{"index":0,"tx":"t1"}},{"op":"wallet.unlock","pass":"p"},{"op":"wallet.lock_outpoint","outpoint":{"index":0,"tx":"t1"}},{"account":2147483648,"op":"wallet.unlock_account","pass":"v"},{"op":"wallet.lock_outpoint","outpoint":{"index":1,"tx":"t1"}},{"account":0,"op":"wallet.lock_account"},{"op":"wallet.locked"},{"op":"wallet.lock_outpoint","outpoint":{"index":2,"tx":"t2"}},{"account":"*","op":"wallet.locked_outpoints"},{"op":"wallet.close"},{"op":"mgr.is_locked"}],"setup":{"clock":1795600000,"network":"mainnet","privpass":"p","pubpass":"public","rand":"be30c2cf8e3196f753e970a4c0c4343cd61d4cc58144c4518008922725bc239d","seed":"2c66c66f9a529652c5be125059bf2f6d2e89ea686a1658747d429a"}}
+result {"i":0,"ok":null,"op":"mgr.unlock"}
+result {"drawn":72,"i":1,"ok":null,"op":"mgr.set_account_passphrase"}
+result {"drawn":24,"i":2,"ok":{"account":2147483647,"addr":"DckUTUrGw7tpGCeRvNxAN4284L8GxTmf4gY","addrhash":"8ec3b98cabb12c5cea905225ed4413cc96ffe90a","imported":true,"internal":false,"kind":"script","multisig":false,"script":"512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f951ae","scriptversion":0},"op":"mgr.import_script"}
+result {"drawn":88,"i":3,"ok":2147483648,"op":"mgr.import_voting_account"}
+result {"i":4,"ok":null,"op":"mgr.lock"}
+result {"i":5,"ok":{"hash":"bb6ca0bc767aeb3653a42e9d6ec928acff6f90978c5b8e37e929814cd5498fe0","height":1},"op":"store.extend_main_chain"}
+result {"i":6,"ok":{"hash":"0c139cf4c3ea4eb2fde9c50698779fc94093dbc6b372aa24b0aa73366476feea","tx":"0100000001254af04dd703570e54e11f600156299912ab48b9984cadc98acfced4e9f59e1b0000000000ffffffff05e80300000000000000001976a914b1b085f932e26857a7ed22cdfebc22ed1cfa465e88acd00700000000000000001976a914b1b085f932e26857a7ed22cdfebc22ed1cfa465e88acb80b00000000000000001976a91457e30f32c8d6edd05545c9fc8faa537f29bf2bcb88aca00f00000000000000001976a91447ece3ed5b72d92a18dabc180c0988ebdcc2aac588ac0903000000000000000017a9148ec3b98cabb12c5cea905225ed4413cc96ffe90a87000000000000000001a08601000000000000000000ffffffff00","type":"regular"},"op":"tx.build"}
+result {"i":7,"ok":{"hash":"a48384b5156718f31bb96385ceb919bb517439ec31ea95e79a92f2b93a285c89","tx":"010000000138306c0a9815633b74a72346f131506c2caff21f1648274908aa9f40c5a98d220000000000ffffffff03e80300000000000000001aba76a914269db96ab1685ffcf3e8f6c00014e84ff633fd8088ac00000000000000000000206a1e269db96ab1685ffcf3e8f6c00014e84ff633fd804c040000000000000058000000000000000000001abd76a914269db96ab1685ffcf3e8f6c00014e84ff633fd8088ac0000000000000000014c0400000000000000000000ffffffff00","type":"ticket"},"op":"tx.build"}
+result {"i":8,"ok":null,"op":"store.insert_mined_tx"}
+result {"i":9,"ok":null,"op":"store.insert_mem_pool_tx"}
+result {"drawn":96,"i":10,"ok":null,"op":"wallet.open"}
+result {"i":11,"ok":1,"op":"wallet.initial_height"}
+result {"i":12,"ok":null,"op":"wallet.unlock_account"}
+result {"i":13,"ok":null,"op":"wallet.reset_locked_outpoints"}
+result {"err":{"kind":"Passphrase","text":"wallet.Unlock: invalid passphrase:: secretkey.DeriveKey"},"i":14,"op":"wallet.unlock"}
+result {"i":15,"ok":false,"op":"wallet.watching_only"}
+result {"i":16,"ok":null,"op":"wallet.unlock_outpoint"}
+result {"i":17,"ok":["The wallet has been unlocked without a time limit"],"op":"wallet.unlock"}
+result {"i":18,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":19,"ok":null,"op":"wallet.unlock_account"}
+result {"i":20,"ok":null,"op":"wallet.lock_outpoint"}
+result {"err":{"kind":"Locked","text":"wallet locked: account is already locked"},"i":21,"op":"wallet.lock_account"}
+result {"i":22,"ok":false,"op":"wallet.locked"}
+result {"i":23,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":24,"ok":[{"amount":1000,"tree":0,"txid":"0c139cf4c3ea4eb2fde9c50698779fc94093dbc6b372aa24b0aa73366476feea","vout":0},{"amount":2000,"tree":0,"txid":"0c139cf4c3ea4eb2fde9c50698779fc94093dbc6b372aa24b0aa73366476feea","vout":1},{"amount":0,"tree":1,"txid":"a48384b5156718f31bb96385ceb919bb517439ec31ea95e79a92f2b93a285c89","vout":2}],"op":"wallet.locked_outpoints"}
+result {"drawn":32,"i":25,"ok":null,"op":"wallet.close"}
+result {"i":26,"ok":true,"op":"mgr.is_locked"}
+covered 46cb0cf7ecb1cb1e511f3e6936ca817b908488c6485b4377b88376f68f253702
+name wallet generated 4
+script {"format":"purse-opscript 1","name":"generated wallet session 4","ops":[{"account":0,"branch":0,"index":3,"op":"mgr.sync_account_to_addr_index"},{"count":1,"op":"store.extend_main_chain"},{"inputs":[{"prev":{"index":0,"tx":"4651d3cbcaffe8ca36e79a6982618019e1e4b273865a65c3db7f11b95cff42c9"},"value":100000}],"label":"t1","op":"tx.build","outputs":[{"pay":{"acct":0,"branch":0,"index":0},"value":1000},{"pay":{"acct":0,"branch":0,"index":0},"value":2000},{"pay":{"acct":0,"branch":0,"index":3},"value":3000},{"pay":{"acct":0,"branch":0,"index":4},"value":4000}]},{"inputs":[{"prev":{"index":0,"tx":"2b5e570074196a491725913752bd6d0744e45772e46d61460ab52745311f86a8"},"value":1100}],"label":"t2","op":"tx.build","outputs":[{"pay":{"acct":0,"branch":0,"index":0},"tag":"sstx","value":1000},{"commitment":{"amount":1100,"pay":{"acct":0,"branch":0,"index":0}},"value":0},{"pay":{"acct":0,"branch":0,"index":0},"tag":"sstxchange","value":0}]},{"op":"store.insert_mem_pool_tx","tx":"t1"},{"op":"store.insert_mem_pool_tx","tx":"t2"},{"account_gap_limit":11,"backend":"recording","gap_limit":25,"op":"wallet.open"},{"account":"imported","op":"wallet.locked_outpoints"},{"op":"wallet.unlock","pass":""},{"op":"wallet.unlock_outpoint","outpoint":{"index":2,"tx":"t1"}},{"op":"wallet.reset_locked_outpoints"},{"op":"wallet.network_backend"},{"account":"*","op":"wallet.locked_outpoints"},{"op":"wallet.lock_outpoint","outpoint":{"index":2,"tx":"t1"}},{"op":"wallet.initial_height"},{"op":"wallet.lock_outpoint","outpoint":{"index":0,"tree":1,"tx":"t1"}},{"op":"wallet.lock_outpoint","outpoint":{"index":1,"tx":"t1"}},{"op":"wallet.lock_outpoint","outpoint":{"index":2,"tx":"t1"}},{"account":"missing","op":"wallet.locked_outpoints"},{"op":"wallet.lock_outpoint","outpoint":{"index":2,"tx":"t2"}},{"account":"*","op":"wallet.locked_outpoints"},{"op":"wallet.close"},{"op":"wallet.open","watch_last":7},{"op":"wallet.unlock","pass":""},{"account":2147483647,"op":"wallet.unlock_account","pass":""},{"account":2147483648,"op":"wallet.lock_account"},{"op":"wallet.unlock","pass":"wrong"},{"op":"wallet.locked"},{"fee":573286,"op":"wallet.set_relay_fee"},{"op":"wallet.locked_outpoint","outpoint":{"index":5,"tx":"b507401d89aa702b0ef72aa007efcb419a894338f82b45c545f81b43fba7d37e"}},{"op":"wallet.initial_height"},{"op":"wallet.relay_fee"},{"op":"wallet.relay_fee"},{"op":"wallet.unlock","pass":""},{"op":"wallet.relay_fee"},{"op":"wallet.unlock_outpoint","outpoint":{"index":4,"tx":"b507401d89aa702b0ef72aa007efcb419a894338f82b45c545f81b43fba7d37e"}},{"account":"imported","op":"wallet.locked_outpoints"},{"op":"wallet.unlock","pass":""},{"op":"wallet.relay_fee"},{"op":"wallet.lock"},{"op":"wallet.lock"},{"op":"wallet.relay_fee"},{"op":"wallet.lock_outpoint","outpoint":{"index":2,"tx":"t2"}},{"account":"*","op":"wallet.locked_outpoints"},{"op":"wallet.close"},{"op":"mgr.is_locked"}],"setup":{"clock":1795600000,"network":"simnet","privpass":"","pubpass":"public","rand":"b7c5ed287333dac62eeca3e98a0c1e4169bf08a115e8656459f6ef7926d69d02","xpub":{"path":["44'","115'","0'"],"seed":"9c5fcf11d3179b9e114b790cdc0229debd48ef23bd78cba7bd7db55b470af877c1a741"}}}
+result {"i":0,"ok":null,"op":"mgr.sync_account_to_addr_index"}
+result {"i":1,"ok":{"hash":"a5c0108d56253d6827317ae2a95268e59a2764c469e37f7a3b0cf290c4f67df1","height":1},"op":"store.extend_main_chain"}
+result {"i":2,"ok":{"hash":"752ea4dc901ba51792d5292e3bd5317f93b8d7c0ac95e1aa83b9da3adf9eb171","tx":"0100000001c942ff5cb9117fdbc3655a8673b2e4e119806182699ae736cae8ffcacbd351460000000000ffffffff04e80300000000000000001976a91491fa9b8e58987657243ab5946564fd275ae9360888acd00700000000000000001976a91491fa9b8e58987657243ab5946564fd275ae9360888acb80b00000000000000001976a91416de8a312f601d93ca5d6bdf2d21a52b0b5c001088aca00f00000000000000001976a914b2935d4e4d7a77c8e18eeba9cb68a43efcb1bea088ac000000000000000001a08601000000000000000000ffffffff00","type":"regular"},"op":"tx.build"}
+result {"i":3,"ok":{"hash":"ff3bb91042c4ab68aa3bbf37307168ab00794938e6bab6c3d4a30dd7101244a4","tx":"0100000001a8861f314527b50a46616de47257e444076dbd5237912517496a197400575e2b0000000000ffffffff03e80300000000000000001aba76a91491fa9b8e58987657243ab5946564fd275ae9360888ac00000000000000000000206a1e91fa9b8e58987657243ab5946564fd275ae936084c040000000000000058000000000000000000001abd76a91491fa9b8e58987657243ab5946564fd275ae9360888ac0000000000000000014c0400000000000000000000ffffffff00","type":"ticket"},"op":"tx.build"}
+result {"i":4,"ok":null,"op":"store.insert_mem_pool_tx"}
+result {"i":5,"ok":null,"op":"store.insert_mem_pool_tx"}
+result {"drawn":32,"i":6,"ok":null,"op":"wallet.open"}
+result {"i":7,"ok":[],"op":"wallet.locked_outpoints"}
+result {"err":{"kind":"WatchingOnly","text":"wallet.Unlock: watching only wallet: watching wallets can not be unlocked"},"i":8,"op":"wallet.unlock"}
+result {"i":9,"ok":null,"op":"wallet.unlock_outpoint"}
+result {"i":10,"ok":null,"op":"wallet.reset_locked_outpoints"}
+result {"i":11,"ok":"recording","op":"wallet.network_backend"}
+result {"i":12,"ok":[],"op":"wallet.locked_outpoints"}
+result {"i":13,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":14,"ok":1,"op":"wallet.initial_height"}
+result {"i":15,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":16,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":17,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":18,"ok":[],"op":"wallet.locked_outpoints"}
+result {"i":19,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":20,"ok":[{"amount":1000,"tree":0,"txid":"752ea4dc901ba51792d5292e3bd5317f93b8d7c0ac95e1aa83b9da3adf9eb171","vout":0},{"amount":2000,"tree":0,"txid":"752ea4dc901ba51792d5292e3bd5317f93b8d7c0ac95e1aa83b9da3adf9eb171","vout":1},{"amount":3000,"tree":0,"txid":"752ea4dc901ba51792d5292e3bd5317f93b8d7c0ac95e1aa83b9da3adf9eb171","vout":2},{"amount":0,"tree":1,"txid":"ff3bb91042c4ab68aa3bbf37307168ab00794938e6bab6c3d4a30dd7101244a4","vout":2}],"op":"wallet.locked_outpoints"}
+result {"drawn":32,"i":21,"ok":null,"op":"wallet.close"}
+result {"drawn":32,"i":22,"ok":null,"op":"wallet.open"}
+result {"err":{"kind":"WatchingOnly","text":"wallet.Unlock: watching only wallet: watching wallets can not be unlocked"},"i":23,"op":"wallet.unlock"}
+result {"err":{"kind":"Crypto","text":"encryption/decryption error: decrypt account 2147483647 pubkey: cryptokey.Decrypt: invalid operation: missing nonce"},"i":24,"op":"wallet.unlock_account"}
+result {"err":{"kind":"NotExist","text":"item does not exist: no account 2147483648"},"i":25,"op":"wallet.lock_account"}
+result {"err":{"kind":"WatchingOnly","text":"wallet.Unlock: watching only wallet: watching wallets can not be unlocked"},"i":26,"op":"wallet.unlock"}
+result {"i":27,"ok":true,"op":"wallet.locked"}
+result {"i":28,"ok":null,"op":"wallet.set_relay_fee"}
+result {"i":29,"ok":false,"op":"wallet.locked_outpoint"}
+result {"i":30,"ok":1,"op":"wallet.initial_height"}
+result {"i":31,"ok":573286,"op":"wallet.relay_fee"}
+result {"i":32,"ok":573286,"op":"wallet.relay_fee"}
+result {"err":{"kind":"WatchingOnly","text":"wallet.Unlock: watching only wallet: watching wallets can not be unlocked"},"i":33,"op":"wallet.unlock"}
+result {"i":34,"ok":573286,"op":"wallet.relay_fee"}
+result {"i":35,"ok":null,"op":"wallet.unlock_outpoint"}
+result {"i":36,"ok":[],"op":"wallet.locked_outpoints"}
+result {"err":{"kind":"WatchingOnly","text":"wallet.Unlock: watching only wallet: watching wallets can not be unlocked"},"i":37,"op":"wallet.unlock"}
+result {"i":38,"ok":573286,"op":"wallet.relay_fee"}
+result {"i":39,"ok":null,"op":"wallet.lock"}
+result {"i":40,"ok":null,"op":"wallet.lock"}
+result {"i":41,"ok":573286,"op":"wallet.relay_fee"}
+result {"i":42,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":43,"ok":[{"amount":0,"tree":1,"txid":"ff3bb91042c4ab68aa3bbf37307168ab00794938e6bab6c3d4a30dd7101244a4","vout":2}],"op":"wallet.locked_outpoints"}
+result {"drawn":32,"i":44,"ok":null,"op":"wallet.close"}
+result {"i":45,"ok":true,"op":"mgr.is_locked"}
+covered ac2588e3ac0dfd374b7e2c41a3cd09473694f622cb351b6656bacc27658b0009
+name wallet generated 5
+script {"format":"purse-opscript 1","name":"generated wallet session 5","ops":[{"op":"mgr.unlock","pass":"p"},{"account":0,"op":"mgr.set_account_passphrase","pass":"own ✓"},{"label":"s1","op":"mgr.import_script","script":"512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f951ae"},{"account":0,"branch":0,"index":1,"op":"mgr.sync_account_to_addr_index"},{"op":"mgr.lock"},{"count":1,"op":"store.extend_main_chain"},{"inputs":[{"prev":{"index":0,"tx":"3553c561ea763ac0808f953cbf237317746bf03ebcf6c8b0015dd1aca6d9a4e6"},"value":100000}],"label":"t1","op":"tx.build","outputs":[{"pay":{"acct":0,"branch":0,"index":1},"value":1000},{"pay":{"acct":0,"branch":0,"index":3},"value":2000},{"pay":{"ref":"s1"},"value":777}]},{"inputs":[{"prev":{"index":0,"tx":"4757eae2543bb9e6e32d69d264e559d7fa453a77854bc1b5c560d57e9fb474a5"},"value":1100}],"label":"t2","op":"tx.build","outputs":[{"pay":{"acct":0,"branch":0,"index":0},"tag":"sstx","value":1000},{"commitment":{"amount":1100,"pay":{"acct":0,"branch":0,"index":0}},"value":0},{"pay":{"acct":0,"branch":0,"index":0},"tag":"sstxchange","value":0}]},{"block":"tip","op":"store.insert_mined_tx","tx":"t1"},{"op":"store.insert_mem_pool_tx","tx":"t2"},{"account_gap_limit":16,"allow_high_fees":false,"backend":"none","op":"wallet.open"},{"account":2147483647,"op":"wallet.unlock_account","pass":"a"},{"op":"wallet.allows_high_fees"},{"account":"imported","op":"wallet.locked_outpoints"},{"op":"wallet.lock_outpoint","outpoint":{"index":4,"tx":"t1"}},{"op":"wallet.unlock","pass":"p"},{"op":"wallet.locked"},{"op":"wallet.watching_only"},{"op":"wallet.lock_outpoint","outpoint":{"index":1,"tx":"t2"}},{"op":"wallet.network_backend"},{"account":0,"op":"wallet.unlock_account","pass":"own ✓"},{"op":"wallet.reset_locked_outpoints"},{"op":"wallet.reset_locked_outpoints"},{"op":"wallet.lock_outpoint","outpoint":{"index":4,"tx":"d12fb3c15604dd415687a99e0cb70b93611f4ea7e85dfcb7fc2e1771d117f453"}},{"fee":755616,"op":"wallet.set_relay_fee"},{"op":"wallet.gap_limit"},{"op":"wallet.locked"},{"op":"wallet.unlock","pass":"p"},{"op":"wallet.lock_outpoint","outpoint":{"index":2,"tx":"t1"}},{"op":"wallet.locked"},{"account":0,"op":"wallet.unlock_account","pass":"own ✓"},{"op":"wallet.lock_outpoint","outpoint":{"index":1,"tx":"t2"}},{"account":"*","op":"wallet.locked_outpoints"},{"op":"wallet.close"},{"op":"mgr.is_locked"},{"allow_high_fees":false,"backend":"none","op":"wallet.open","relay_fee":73919},{"op":"wallet.relay_fee"},{"op":"wallet.lock_outpoint","outpoint":{"index":3,"tx":"t1"}},{"account":0,"op":"wallet.unlock_account","pass":"own ✓"},{"op":"wallet.allows_high_fees"},{"op":"wallet.lock_outpoint","outpoint":{"index":4,"tx":"t1"}},{"op":"wallet.initial_height"},{"account":0,"op":"wallet.unlock_account","pass":"own ✓"},{"op":"wallet.lock_outpoint","outpoint":{"index":4,"tx":"t1"}},{"op":"wallet.unlock_outpoint","outpoint":{"index":1,"tx":"t1"}},{"op":"wallet.watching_only"},{"op":"wallet.lock_outpoint","outpoint":{"index":0,"tx":"t1"}},{"op":"wallet.locked_outpoints"},{"op":"wallet.locked"},{"account":2147483648,"op":"wallet.unlock_account","pass":"a"},{"op":"wallet.reset_locked_outpoints"},{"op":"wallet.lock_outpoint","outpoint":{"index":0,"tx":"t2"}},{"op":"wallet.lock_outpoint","outpoint":{"index":0,"tree":1,"tx":"t1"}},{"op":"wallet.lock_outpoint","outpoint":{"index":1,"tree":1,"tx":"t2"}},{"account":"*","op":"wallet.locked_outpoints"},{"op":"wallet.close"},{"allow_high_fees":false,"gap_limit":18,"op":"wallet.open","relay_fee":171619},{"op":"wallet.reset_locked_outpoints"},{"account":"missing","op":"wallet.locked_outpoints"},{"account":0,"op":"wallet.lock_account"},{"op":"wallet.network_backend"},{"op":"wallet.lock_outpoint","outpoint":{"index":1,"tx":"d12fb3c15604dd415687a99e0cb70b93611f4ea7e85dfcb7fc2e1771d117f453"}},{"account":"default","op":"wallet.locked_outpoints"},{"fee":703353,"op":"wallet.set_relay_fee"},{"op":"wallet.locked"},{"op":"wallet.unlock_outpoint","outpoint":{"index":4,"tx":"d12fb3c15604dd415687a99e0cb70b93611f4ea7e85dfcb7fc2e1771d117f453"}},{"op":"wallet.locked"},{"op":"wallet.locked"},{"op":"wallet.unlock_outpoint","outpoint":{"index":0,"tree":1,"tx":"t1"}},{"op":"wallet.lock_outpoint","outpoint":{"index":3,"tx":"t2"}},{"op":"wallet.locked"},{"account":0,"op":"wallet.unlock_account","pass":"own ✓"},{"op":"wallet.locked_outpoint","outpoint":{"index":2,"tree":1,"tx":"t2"}},{"account":0,"op":"wallet.lock_account"},{"op":"wallet.lock_outpoint","outpoint":{"index":0,"tx":"t2"}},{"account":"*","op":"wallet.locked_outpoints"},{"op":"wallet.close"}],"setup":{"clock":1795600000,"network":"regnet","privpass":"p","pubpass":"public","rand":"7ce44644f2f3aaec8f903db22b2243a5e6c89577d767bebecb69b51b9bcb0fc7","seed":"8544b5221f4e3ddff89fd640af3506852e4f5b09105a5c1bb26d29223811928dc09673b05d7e38397f6192be1a95238cd8"}}
+result {"i":0,"ok":null,"op":"mgr.unlock"}
+result {"drawn":72,"i":1,"ok":null,"op":"mgr.set_account_passphrase"}
+result {"drawn":24,"i":2,"ok":{"account":2147483647,"addr":"RcTrMube4ip1AD4VhhL4QUojHYJjudsbN4N","addrhash":"8ec3b98cabb12c5cea905225ed4413cc96ffe90a","imported":true,"internal":false,"kind":"script","multisig":false,"script":"512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f951ae","scriptversion":0},"op":"mgr.import_script"}
+result {"i":3,"ok":null,"op":"mgr.sync_account_to_addr_index"}
+result {"i":4,"ok":null,"op":"mgr.lock"}
+result {"i":5,"ok":{"hash":"14311a6f8d2d55e54e83923eb417709066f30be44a05701bbf932148b89fc984","height":1},"op":"store.extend_main_chain"}
+result {"i":6,"ok":{"hash":"5ea99d81deaa5a8d5f2c0361457e30017ea134331f5a26f83b67e53591cb1a6d","tx":"0100000001e6a4d9a6acd15d01b0c8f6bc3ef06b74177323bf3c958f80c03a76ea61c553350000000000ffffffff03e80300000000000000001976a91416a0ee589089d409c353f27861550de3121ae7a288acd00700000000000000001976a9141de510ebcca8b91c1a77fadfea84111c65647b2b88ac0903000000000000000017a9148ec3b98cabb12c5cea905225ed4413cc96ffe90a87000000000000000001a08601000000000000000000ffffffff00","type":"regular"},"op":"tx.build"}
+result {"i":7,"ok":{"hash":"bf9a8cb7d6704033924769c8b3d89194b2cf14a710c696641c62b3923f33161a","tx":"0100000001a574b49f7ed560c5b5c14b85773a45fad759e564d2692de3e6b93b54e2ea57470000000000ffffffff03e80300000000000000001aba76a914df786e6cd789933766768659c4e61332574c712b88ac00000000000000000000206a1edf786e6cd789933766768659c4e61332574c712b4c040000000000000058000000000000000000001abd76a914df786e6cd789933766768659c4e61332574c712b88ac0000000000000000014c0400000000000000000000ffffffff00","type":"ticket"},"op":"tx.build"}
+result {"i":8,"ok":null,"op":"store.insert_mined_tx"}
+result {"i":9,"ok":null,"op":"store.insert_mem_pool_tx"}
+result {"drawn":64,"i":10,"ok":null,"op":"wallet.open"}
+result {"err":{"kind":"Crypto","text":"encryption/decryption error: decrypt account 2147483647 pubkey: cryptokey.Decrypt: invalid operation: missing nonce"},"i":11,"op":"wallet.unlock_account"}
+result {"i":12,"ok":false,"op":"wallet.allows_high_fees"}
+result {"i":13,"ok":[],"op":"wallet.locked_outpoints"}
+result {"i":14,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":15,"ok":["The wallet has been unlocked without a time limit"],"op":"wallet.unlock"}
+result {"i":16,"ok":false,"op":"wallet.locked"}
+result {"i":17,"ok":false,"op":"wallet.watching_only"}
+result {"i":18,"ok":null,"op":"wallet.lock_outpoint"}
+result {"err":{"kind":"NoPeers","text":"wallet.NetworkBackend: Decred network is unreachable"},"i":19,"op":"wallet.network_backend"}
+result {"i":20,"ok":null,"op":"wallet.unlock_account"}
+result {"i":21,"ok":null,"op":"wallet.reset_locked_outpoints"}
+result {"i":22,"ok":null,"op":"wallet.reset_locked_outpoints"}
+result {"i":23,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":24,"ok":null,"op":"wallet.set_relay_fee"}
+result {"i":25,"ok":20,"op":"wallet.gap_limit"}
+result {"i":26,"ok":false,"op":"wallet.locked"}
+result {"i":27,"ok":[],"op":"wallet.unlock"}
+result {"i":28,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":29,"ok":false,"op":"wallet.locked"}
+result {"i":30,"ok":null,"op":"wallet.unlock_account"}
+result {"i":31,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":32,"ok":[{"amount":777,"tree":0,"txid":"5ea99d81deaa5a8d5f2c0361457e30017ea134331f5a26f83b67e53591cb1a6d","vout":2},{"amount":0,"tree":1,"txid":"bf9a8cb7d6704033924769c8b3d89194b2cf14a710c696641c62b3923f33161a","vout":1}],"op":"wallet.locked_outpoints"}
+result {"drawn":32,"i":33,"ok":null,"op":"wallet.close"}
+result {"i":34,"ok":true,"op":"mgr.is_locked"}
+result {"drawn":64,"i":35,"ok":null,"op":"wallet.open"}
+result {"i":36,"ok":73919,"op":"wallet.relay_fee"}
+result {"i":37,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":38,"ok":null,"op":"wallet.unlock_account"}
+result {"i":39,"ok":false,"op":"wallet.allows_high_fees"}
+result {"i":40,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":41,"ok":1,"op":"wallet.initial_height"}
+result {"i":42,"ok":null,"op":"wallet.unlock_account"}
+result {"i":43,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":44,"ok":null,"op":"wallet.unlock_outpoint"}
+result {"i":45,"ok":false,"op":"wallet.watching_only"}
+result {"i":46,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":47,"ok":[{"amount":1000,"tree":0,"txid":"5ea99d81deaa5a8d5f2c0361457e30017ea134331f5a26f83b67e53591cb1a6d","vout":0}],"op":"wallet.locked_outpoints"}
+result {"i":48,"ok":true,"op":"wallet.locked"}
+result {"err":{"kind":"NotExist","text":"item does not exist: no account 2147483648"},"i":49,"op":"wallet.unlock_account"}
+result {"i":50,"ok":null,"op":"wallet.reset_locked_outpoints"}
+result {"i":51,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":52,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":53,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":54,"ok":[{"amount":1000,"tree":0,"txid":"5ea99d81deaa5a8d5f2c0361457e30017ea134331f5a26f83b67e53591cb1a6d","vout":0},{"amount":1000,"tree":1,"txid":"bf9a8cb7d6704033924769c8b3d89194b2cf14a710c696641c62b3923f33161a","vout":0},{"amount":0,"tree":1,"txid":"bf9a8cb7d6704033924769c8b3d89194b2cf14a710c696641c62b3923f33161a","vout":1}],"op":"wallet.locked_outpoints"}
+result {"drawn":32,"i":55,"ok":null,"op":"wallet.close"}
+result {"drawn":64,"i":56,"ok":null,"op":"wallet.open"}
+result {"i":57,"ok":null,"op":"wallet.reset_locked_outpoints"}
+result {"i":58,"ok":[],"op":"wallet.locked_outpoints"}
+result {"err":{"kind":"Locked","text":"wallet locked: account is already locked"},"i":59,"op":"wallet.lock_account"}
+result {"err":{"kind":"NoPeers","text":"wallet.NetworkBackend: Decred network is unreachable"},"i":60,"op":"wallet.network_backend"}
+result {"i":61,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":62,"ok":[],"op":"wallet.locked_outpoints"}
+result {"i":63,"ok":null,"op":"wallet.set_relay_fee"}
+result {"i":64,"ok":true,"op":"wallet.locked"}
+result {"i":65,"ok":null,"op":"wallet.unlock_outpoint"}
+result {"i":66,"ok":true,"op":"wallet.locked"}
+result {"i":67,"ok":true,"op":"wallet.locked"}
+result {"i":68,"ok":null,"op":"wallet.unlock_outpoint"}
+result {"i":69,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":70,"ok":true,"op":"wallet.locked"}
+result {"i":71,"ok":null,"op":"wallet.unlock_account"}
+result {"i":72,"ok":false,"op":"wallet.locked_outpoint"}
+result {"i":73,"ok":null,"op":"wallet.lock_account"}
+result {"i":74,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":75,"ok":[{"amount":1000,"tree":1,"txid":"bf9a8cb7d6704033924769c8b3d89194b2cf14a710c696641c62b3923f33161a","vout":0}],"op":"wallet.locked_outpoints"}
+result {"drawn":32,"i":76,"ok":null,"op":"wallet.close"}
+covered f817f9de84245fb5538dddf6d5365383b7f00032cd62039fd672d84fd8f7ef0d
+name wallet generated 6
+script {"format":"purse-opscript 1","name":"generated wallet session 6","ops":[{"op":"mgr.unlock","pass":"private"},{"name":"second","op":"mgr.new_account"},{"account":0,"op":"mgr.set_account_passphrase","pass":"own ✓"},{"account":1,"op":"mgr.set_account_passphrase","pass":"own ✓"},{"label":"s1","op":"mgr.import_script","script":"512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f951ae"},{"name":"vote0","op":"mgr.import_voting_account","pass":"v","xpriv":{"path":["44'","1'","7'"],"seed":"eb3846dfd14d9ebfc5a1ab894eca63d770b27111bd994fce5d3fa6f66c95de272f273e917d00"}},{"name":"vote1","op":"mgr.import_voting_account","pass":"vote ✓","xpriv":{"path":["44'","1'","7'"],"seed":"eb3846dfd14d9ebfc5a1ab894eca63d770b27111bd994fce5d3fa6f66c95de272f273e917d01"}},{"account":0,"branch":0,"index":3,"op":"mgr.sync_account_to_addr_index"},{"account":1,"branch":0,"index":2,"op":"mgr.sync_account_to_addr_index"},{"op":"mgr.lock"},{"count":2,"op":"store.extend_main_chain"},{"inputs":[{"prev":{"index":0,"tx":"8b996953449312686f148ff3598000d761489d086a3111882cb6b7f470c62abe"},"value":100000}],"label":"t1","op":"tx.build","outputs":[{"pay":{"acct":1,"branch":0,"index":0},"value":1000},{"pay":{"acct":1,"branch":0,"index":3},"value":2000},{"pay":{"ref":"s1"},"value":777}]},{"inputs":[{"prev":{"index":0,"tx":"2435f5349e25d0835107fac2056de7862ae240c2a686a7cde6d65d3ef414989c"},"value":1100}],"label":"t2","op":"tx.build","outputs":[{"pay":{"acct":0,"branch":0,"index":0},"tag":"sstx","value":1000},{"commitment":{"amount":1100,"pay":{"acct":0,"branch":0,"index":0}},"value":0},{"pay":{"acct":0,"branch":0,"index":0},"tag":"sstxchange","value":0}]},{"block":"tip","op":"store.insert_mined_tx","tx":"t1"},{"op":"store.insert_mem_pool_tx","tx":"t2"},{"allow_high_fees":false,"backend":"recording","op":"wallet.open","relay_fee":36968,"watch_last":5},{"op":"wallet.allows_high_fees"},{"fee":348492,"op":"wallet.set_relay_fee"},{"account":0,"op":"wallet.unlock_account","pass":""},{"op":"wallet.locked_outpoint","outpoint":{"index":4,"tree":1,"tx":"t1"}},{"op":"wallet.locked_outpoint","outpoint":{"index":3,"tx":"t2"}},{"account":"imported","op":"wallet.locked_outpoints"},{"account":0,"op":"wallet.unlock_account","pass":"a"},{"account":0,"op":"wallet.unlock_account","pass":"a"},{"op":"wallet.unlock_outpoint","outpoint":{"index":1,"tx":"t1"}},{"op":"wallet.lock_outpoint","outpoint":{"index":2,"tx":"t2"}},{"account":"*","op":"wallet.locked_outpoints"},{"op":"wallet.close"},{"allow_high_fees":false,"op":"wallet.open","watch_last":9},{"op":"wallet.locked"},{"op":"wallet.allows_high_fees"},{"account":2147483649,"op":"wallet.lock_account"},{"account":"second","op":"wallet.locked_outpoints"},{"op":"wallet.unlock_outpoint","outpoint":{"index":1,"tx":"t1"}},{"op":"wallet.unlock","pass":"private"},{"account":2147483648,"op":"wallet.unlock_account","pass":"a"},{"op":"wallet.unlock","pass":"private"},{"op":"wallet.unlock_outpoint","outpoint":{"index":0,"tree":1,"tx":"t1"}},{"fee":136060,"op":"wallet.set_relay_fee"},{"op":"wallet.reset_locked_outpoints"},{"op":"wallet.lock_outpoint","outpoint":{"index":1,"tx":"t2"}},{"account":"*","op":"wallet.locked_outpoints"},{"op":"wallet.close"}],"setup":{"clock":1795600000,"network":"testnet3","privpass":"private","pubpass":"public","rand":"bc63b7eab8f5415618f8b336a1ed3fc5138ed5161ab82bb5293d735e36f3b6fc","seed":"eb3846dfd14d9ebfc5a1ab894eca63d770b27111bd994fce5d3fa6f66c95de272f273e917d"}}
+result {"i":0,"ok":null,"op":"mgr.unlock"}
+result {"drawn":48,"i":1,"ok":1,"op":"mgr.new_account"}
+result {"drawn":72,"i":2,"ok":null,"op":"mgr.set_account_passphrase"}
+result {"drawn":72,"i":3,"ok":null,"op":"mgr.set_account_passphrase"}
+result {"drawn":24,"i":4,"ok":{"account":2147483647,"addr":"TckXgTynKuwvNZKnjmaKWd3PeS6CX4RUuLE","addrhash":"8ec3b98cabb12c5cea905225ed4413cc96ffe90a","imported":true,"internal":false,"kind":"script","multisig":false,"script":"512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f951ae","scriptversion":0},"op":"mgr.import_script"}
+result {"drawn":88,"i":5,"ok":2147483648,"op":"mgr.import_voting_account"}
+result {"drawn":88,"i":6,"ok":2147483649,"op":"mgr.import_voting_account"}
+result {"i":7,"ok":null,"op":"mgr.sync_account_to_addr_index"}
+result {"i":8,"ok":null,"op":"mgr.sync_account_to_addr_index"}
+result {"i":9,"ok":null,"op":"mgr.lock"}
+result {"i":10,"ok":{"hash":"64215094b5e4ea97401363fc42d03cc59178a116f42b8ad3308fe36bb96852b7","height":2},"op":"store.extend_main_chain"}
+result {"i":11,"ok":{"hash":"85ef832bb93502928ded3fc15314f9b1d5d5ddd06e15b24f754cf1c935020bc9","tx":"0100000001be2ac670f4b7b62c8811316a089d4861d7008059f38f146f681293445369998b0000000000ffffffff03e80300000000000000001976a914ced08da375917d5a6fb79076333bd04e7a2f064f88acd00700000000000000001976a91445369af82b20a27cbe8abab2c54adc4886562be988ac0903000000000000000017a9148ec3b98cabb12c5cea905225ed4413cc96ffe90a87000000000000000001a08601000000000000000000ffffffff00","type":"regular"},"op":"tx.build"}
+result {"i":12,"ok":{"hash":"b7dc61e75a589480f123f6ee22aa0aae80587860b9aa1ea0c712a5ac1a256a13","tx":"01000000019c9814f43e5dd6e6cda786a6c240e22a86e76d05c2fa075183d0259e34f535240000000000ffffffff03e80300000000000000001aba76a9146b68a2a9a565d390a1328f586b35e2b53d1589e588ac00000000000000000000206a1e6b68a2a9a565d390a1328f586b35e2b53d1589e54c040000000000000058000000000000000000001abd76a9146b68a2a9a565d390a1328f586b35e2b53d1589e588ac0000000000000000014c0400000000000000000000ffffffff00","type":"ticket"},"op":"tx.build"}
+result {"i":13,"ok":null,"op":"store.insert_mined_tx"}
+result {"i":14,"ok":null,"op":"store.insert_mem_pool_tx"}
+result {"drawn":160,"i":15,"ok":null,"op":"wallet.open"}
+result {"i":16,"ok":false,"op":"wallet.allows_high_fees"}
+result {"i":17,"ok":null,"op":"wallet.set_relay_fee"}
+result {"err":{"kind":"Passphrase","text":"invalid passphrase"},"i":18,"op":"wallet.unlock_account"}
+result {"i":19,"ok":false,"op":"wallet.locked_outpoint"}
+result {"i":20,"ok":false,"op":"wallet.locked_outpoint"}
+result {"i":21,"ok":[],"op":"wallet.locked_outpoints"}
+result {"err":{"kind":"Passphrase","text":"invalid passphrase"},"i":22,"op":"wallet.unlock_account"}
+result {"err":{"kind":"Passphrase","text":"invalid passphrase"},"i":23,"op":"wallet.unlock_account"}
+result {"i":24,"ok":null,"op":"wallet.unlock_outpoint"}
+result {"i":25,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":26,"ok":[{"amount":0,"tree":1,"txid":"b7dc61e75a589480f123f6ee22aa0aae80587860b9aa1ea0c712a5ac1a256a13","vout":2}],"op":"wallet.locked_outpoints"}
+result {"drawn":32,"i":27,"ok":null,"op":"wallet.close"}
+result {"drawn":160,"i":28,"ok":null,"op":"wallet.open"}
+result {"i":29,"ok":true,"op":"wallet.locked"}
+result {"i":30,"ok":false,"op":"wallet.allows_high_fees"}
+result {"err":{"kind":"Locked","text":"wallet locked: account is already locked"},"i":31,"op":"wallet.lock_account"}
+result {"i":32,"ok":[],"op":"wallet.locked_outpoints"}
+result {"i":33,"ok":null,"op":"wallet.unlock_outpoint"}
+result {"i":34,"ok":["The wallet has been unlocked without a time limit"],"op":"wallet.unlock"}
+result {"err":{"kind":"Passphrase","text":"invalid passphrase"},"i":35,"op":"wallet.unlock_account"}
+result {"i":36,"ok":[],"op":"wallet.unlock"}
+result {"i":37,"ok":null,"op":"wallet.unlock_outpoint"}
+result {"i":38,"ok":null,"op":"wallet.set_relay_fee"}
+result {"i":39,"ok":null,"op":"wallet.reset_locked_outpoints"}
+result {"i":40,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":41,"ok":[{"amount":0,"tree":1,"txid":"b7dc61e75a589480f123f6ee22aa0aae80587860b9aa1ea0c712a5ac1a256a13","vout":1}],"op":"wallet.locked_outpoints"}
+result {"drawn":32,"i":42,"ok":null,"op":"wallet.close"}
+covered d62bbf3a4c9f7edb0e31d28e21f7438cd20f11fc280a0ac8de10282928f8b314
+name wallet generated 7
+script {"format":"purse-opscript 1","name":"generated wallet session 7","ops":[{"op":"mgr.unlock","pass":"private"},{"name":"second","op":"mgr.new_account"},{"name":"third","op":"mgr.new_account"},{"account":2,"op":"mgr.set_account_passphrase","pass":"own ✓"},{"label":"s1","op":"mgr.import_script","script":"512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f951ae"},{"name":"vote0","op":"mgr.import_voting_account","pass":"v","xpriv":{"path":["44'","42'","7'"],"seed":"a12b87fb7c27a6b699b0025cd71ecbe0fcdcb82c4c435c23903fffbde9092f3eced7a8432ca562a60f2386d300"}},{"name":"vote1","op":"mgr.import_voting_account","pass":"vote ✓","xpriv":{"path":["44'","42'","7'"],"seed":"a12b87fb7c27a6b699b0025cd71ecbe0fcdcb82c4c435c23903fffbde9092f3eced7a8432ca562a60f2386d301"}},{"account":0,"branch":0,"index":1,"op":"mgr.sync_account_to_addr_index"},{"account":1,"branch":0,"index":3,"op":"mgr.sync_account_to_addr_index"},{"account":2,"branch":0,"index":3,"op":"mgr.sync_account_to_addr_index"},{"op":"mgr.lock"},{"count":2,"op":"store.extend_main_chain"},{"inputs":[{"prev":{"index":0,"tx":"43ca1c9d5f94b9810f1ed71861b4c78c6f443cce71e10e45d40ebd6dfcd46cad"},"value":100000}],"label":"t1","op":"tx.build","outputs":[{"pay":{"acct":1,"branch":0,"index":2},"value":1000},{"pay":{"acct":0,"branch":0,"index":0},"value":2000},{"pay":{"acct":1,"branch":0,"index":0},"value":3000},{"pay":{"acct":1,"branch":0,"index":1},"value":4000},{"pay":{"ref":"s1"},"value":777}]},{"inputs":[{"prev":{"index":0,"tx":"6637d928c92f9acef459f2744895e4e59b9ba4b9790b2f0fd6dfe4b0db9fb893"},"value":1100}],"label":"t2","op":"tx.build","outputs":[{"pay":{"acct":0,"branch":0,"index":0},"tag":"sstx","value":1000},{"commitment":{"amount":1100,"pay":{"acct":0,"branch":0,"index":0}},"value":0},{"pay":{"acct":0,"branch":0,"index":0},"tag":"sstxchange","value":0}]},{"block":"tip","op":"store.insert_mined_tx","tx":"t1"},{"op":"store.insert_mem_pool_tx","tx":"t2"},{"allow_high_fees":true,"backend":"none","gap_limit":10,"op":"wallet.open","watch_last":9},{"fee":57195,"op":"wallet.set_relay_fee"},{"op":"wallet.lock_outpoint","outpoint":{"index":3,"tree":1,"tx":"t2"}},{"op":"wallet.locked_outpoint","outpoint":{"index":3,"tx":"45146c2c988be169f691b50c5dc3258d9456895b4dc658ade4e8f3e97e571af1"}},{"account":0,"op":"wallet.lock_account"},{"op":"wallet.watching_only"},{"account":"third","op":"wallet.locked_outpoints"},{"op":"wallet.lock_outpoint","outpoint":{"index":1,"tx":"t2"}},{"account":"*","op":"wallet.locked_outpoints"},{"op":"wallet.close"},{"backend":"recording","op":"wallet.open"},{"op":"wallet.relay_fee"},{"account":0,"op":"wallet.unlock_account","pass":""},{"op":"wallet.watching_only"},{"op":"wallet.locked"},{"account":2147483649,"op":"wallet.unlock_account","pass":"vote ✓"},{"op":"wallet.lock_outpoint","outpoint":{"index":6,"tree":1,"tx":"45146c2c988be169f691b50c5dc3258d9456895b4dc658ade4e8f3e97e571af1"}},{"op":"wallet.locked_outpoint","outpoint":{"index":5,"tx":"t1"}},{"op":"wallet.unlock","pass":""},{"op":"wallet.lock_outpoint","outpoint":{"index":1,"tx":"t1"}},{"account":2,"op":"wallet.lock_account"},{"account":"missing","op":"wallet.locked_outpoints"},{"op":"wallet.locked"},{"account":2147483648,"op":"wallet.lock_account"},{"account":2,"op":"wallet.lock_account"},{"op":"wallet.reset_locked_outpoints"},{"op":"wallet.reset_locked_outpoints"},{"op":"wallet.initial_height"},{"op":"wallet.reset_locked_outpoints"},{"fee":598972,"op":"wallet.set_relay_fee"},{"op":"wallet.reset_locked_outpoints"},{"account":2,"op":"wallet.lock_account"},{"op":"wallet.lock_outpoint","outpoint":{"index":0,"tx":"t2"}},{"account":"*","op":"wallet.locked_outpoints"},{"op":"wallet.close"},{"account_gap_limit":11,"backend":"none","op":"wallet.open","relay_fee":139354,"watch_last":9},{"op":"wallet.locked"},{"op":"wallet.unlock","pass":"private"},{"op":"wallet.lock_outpoint","outpoint":{"index":6,"tree":1,"tx":"t1"}},{"op":"wallet.lock_outpoint","outpoint":{"index":5,"tx":"t1"}},{"op":"wallet.locked"},{"op":"wallet.unlock_outpoint","outpoint":{"index":0,"tree":1,"tx":"t1"}},{"fee":673998,"op":"wallet.set_relay_fee"},{"account":2147483649,"op":"wallet.unlock_account","pass":"vote ✓"},{"account":2147483648,"op":"wallet.unlock_account","pass":"v"},{"op":"wallet.reset_locked_outpoints"},{"op":"wallet.locked_outpoint","outpoint":{"index":5,"tree":1,"tx":"t1"}},{"account":2,"op":"wallet.lock_account"},{"account":"vote1","op":"wallet.locked_outpoints"},{"op":"wallet.locked"},{"account":"imported","op":"wallet.locked_outpoints"},{"account":0,"op":"wallet.lock_account"},{"op":"wallet.relay_fee"},{"fee":135342,"op":"wallet.set_relay_fee"},{"op":"wallet.locked"},{"op":"wallet.locked_outpoint","outpoint":{"index":5,"tree":1,"tx":"t1"}},{"op":"wallet.gap_limit"},{"op":"wallet.watching_only"},{"account":2,"op":"wallet.unlock_account","pass":"own ✓"},{"account":"missing","op":"wallet.locked_outpoints"},{"op":"wallet.lock_outpoint","outpoint":{"index":0,"tx":"t2"}},{"account":"*","op":"wallet.locked_outpoints"},{"op":"wallet.close"}],"setup":{"clock":1795600000,"network":"mainnet","privpass":"private","pubpass":"public","rand":"38e868f5ee7ae78166f6474d62846184796802eadaf5e94decf6e4775b68b6ef","seed":"a12b87fb7c27a6b699b0025cd71ecbe0fcdcb82c4c435c23903fffbde9092f3eced7a8432ca562a60f2386d3"}}
+result {"i":0,"ok":null,"op":"mgr.unlock"}
+result {"drawn":48,"i":1,"ok":1,"op":"mgr.new_account"}
+result {"drawn":48,"i":2,"ok":2,"op":"mgr.new_account"}
+result {"drawn":72,"i":3,"ok":null,"op":"mgr.set_account_passphrase"}
+result {"drawn":24,"i":4,"ok":{"account":2147483647,"addr":"DckUTUrGw7tpGCeRvNxAN4284L8GxTmf4gY","addrhash":"8ec3b98cabb12c5cea905225ed4413cc96ffe90a","imported":true,"internal":false,"kind":"script","multisig":false,"script":"512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f951ae","scriptversion":0},"op":"mgr.import_script"}
+result {"drawn":88,"i":5,"ok":2147483648,"op":"mgr.import_voting_account"}
+result {"drawn":88,"i":6,"ok":2147483649,"op":"mgr.import_voting_account"}
+result {"i":7,"ok":null,"op":"mgr.sync_account_to_addr_index"}
+result {"i":8,"ok":null,"op":"mgr.sync_account_to_addr_index"}
+result {"i":9,"ok":null,"op":"mgr.sync_account_to_addr_index"}
+result {"i":10,"ok":null,"op":"mgr.lock"}
+result {"i":11,"ok":{"hash":"eb0abc97ae4c7db6a94cb0c9d3886773d231d044e987bfd5677100664746b3d5","height":2},"op":"store.extend_main_chain"}
+result {"i":12,"ok":{"hash":"24f4bf5a8017b42b629d4182afcf514a74cffe924475753ad697b141c9f3d4be","tx":"0100000001ad6cd4fc6dbd0ed4450ee171ce3c446f8cc7b46118d71e0f81b9945f9d1cca430000000000ffffffff05e80300000000000000001976a9144a6d0471c53611959298045f041fb648e1cc602788acd00700000000000000001976a9149c6bce0731c4610c6087e1bbbdf33420e807f83988acb80b00000000000000001976a9146899c5afe9e35b39b13305b908261c6ceb4cdf8388aca00f00000000000000001976a91482d647f0a11b757bea21da43c24920ccd626127188ac0903000000000000000017a9148ec3b98cabb12c5cea905225ed4413cc96ffe90a87000000000000000001a08601000000000000000000ffffffff00","type":"regular"},"op":"tx.build"}
+result {"i":13,"ok":{"hash":"29e652a5807cfbf46860d485163ddd209228f61c7d919a3c871cad18de60d7e1","tx":"010000000193b89fdbb0e4dfd60f2f0b79b9a49b9be5e4954874f259f4ce9a2fc928d937660000000000ffffffff03e80300000000000000001aba76a9149c6bce0731c4610c6087e1bbbdf33420e807f83988ac00000000000000000000206a1e9c6bce0731c4610c6087e1bbbdf33420e807f8394c040000000000000058000000000000000000001abd76a9149c6bce0731c4610c6087e1bbbdf33420e807f83988ac0000000000000000014c0400000000000000000000ffffffff00","type":"ticket"},"op":"tx.build"}
+result {"i":14,"ok":null,"op":"store.insert_mined_tx"}
+result {"i":15,"ok":null,"op":"store.insert_mem_pool_tx"}
+result {"drawn":128,"i":16,"ok":null,"op":"wallet.open"}
+result {"i":17,"ok":null,"op":"wallet.set_relay_fee"}
+result {"i":18,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":19,"ok":false,"op":"wallet.locked_outpoint"}
+result {"err":{"kind":"Crypto","text":"encryption/decryption error: account is not encrypted with a unique passphrase"},"i":20,"op":"wallet.lock_account"}
+result {"i":21,"ok":false,"op":"wallet.watching_only"}
+result {"i":22,"ok":[],"op":"wallet.locked_outpoints"}
+result {"i":23,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":24,"ok":[{"amount":0,"tree":1,"txid":"29e652a5807cfbf46860d485163ddd209228f61c7d919a3c871cad18de60d7e1","vout":1}],"op":"wallet.locked_outpoints"}
+result {"drawn":32,"i":25,"ok":null,"op":"wallet.close"}
+result {"drawn":128,"i":26,"ok":null,"op":"wallet.open"}
+result {"i":27,"ok":0,"op":"wallet.relay_fee"}
+result {"err":{"kind":"Crypto","text":"encryption/decryption error: account is not encrypted with a unique passphrase"},"i":28,"op":"wallet.unlock_account"}
+result {"i":29,"ok":false,"op":"wallet.watching_only"}
+result {"i":30,"ok":true,"op":"wallet.locked"}
+result {"i":31,"ok":null,"op":"wallet.unlock_account"}
+result {"i":32,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":33,"ok":false,"op":"wallet.locked_outpoint"}
+result {"err":{"kind":"Passphrase","text":"wallet.Unlock: invalid passphrase:: secretkey.DeriveKey"},"i":34,"op":"wallet.unlock"}
+result {"i":35,"ok":null,"op":"wallet.lock_outpoint"}
+result {"err":{"kind":"Locked","text":"wallet locked: account is already locked"},"i":36,"op":"wallet.lock_account"}
+result {"i":37,"ok":[],"op":"wallet.locked_outpoints"}
+result {"i":38,"ok":true,"op":"wallet.locked"}
+result {"err":{"kind":"Locked","text":"wallet locked: account is already locked"},"i":39,"op":"wallet.lock_account"}
+result {"err":{"kind":"Locked","text":"wallet locked: account is already locked"},"i":40,"op":"wallet.lock_account"}
+result {"i":41,"ok":null,"op":"wallet.reset_locked_outpoints"}
+result {"i":42,"ok":null,"op":"wallet.reset_locked_outpoints"}
+result {"i":43,"ok":2,"op":"wallet.initial_height"}
+result {"i":44,"ok":null,"op":"wallet.reset_locked_outpoints"}
+result {"i":45,"ok":null,"op":"wallet.set_relay_fee"}
+result {"i":46,"ok":null,"op":"wallet.reset_locked_outpoints"}
+result {"err":{"kind":"Locked","text":"wallet locked: account is already locked"},"i":47,"op":"wallet.lock_account"}
+result {"i":48,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":49,"ok":[{"amount":1000,"tree":1,"txid":"29e652a5807cfbf46860d485163ddd209228f61c7d919a3c871cad18de60d7e1","vout":0}],"op":"wallet.locked_outpoints"}
+result {"drawn":32,"i":50,"ok":null,"op":"wallet.close"}
+result {"drawn":128,"i":51,"ok":null,"op":"wallet.open"}
+result {"i":52,"ok":true,"op":"wallet.locked"}
+result {"i":53,"ok":["The wallet has been unlocked without a time limit"],"op":"wallet.unlock"}
+result {"i":54,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":55,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":56,"ok":false,"op":"wallet.locked"}
+result {"i":57,"ok":null,"op":"wallet.unlock_outpoint"}
+result {"i":58,"ok":null,"op":"wallet.set_relay_fee"}
+result {"i":59,"ok":null,"op":"wallet.unlock_account"}
+result {"i":60,"ok":null,"op":"wallet.unlock_account"}
+result {"i":61,"ok":null,"op":"wallet.reset_locked_outpoints"}
+result {"i":62,"ok":false,"op":"wallet.locked_outpoint"}
+result {"err":{"kind":"Locked","text":"wallet locked: account is already locked"},"i":63,"op":"wallet.lock_account"}
+result {"i":64,"ok":[],"op":"wallet.locked_outpoints"}
+result {"i":65,"ok":false,"op":"wallet.locked"}
+result {"i":66,"ok":[],"op":"wallet.locked_outpoints"}
+result {"err":{"kind":"Crypto","text":"encryption/decryption error: account is not encrypted with a unique passphrase"},"i":67,"op":"wallet.lock_account"}
+result {"i":68,"ok":673998,"op":"wallet.relay_fee"}
+result {"i":69,"ok":null,"op":"wallet.set_relay_fee"}
+result {"i":70,"ok":false,"op":"wallet.locked"}
+result {"i":71,"ok":false,"op":"wallet.locked_outpoint"}
+result {"i":72,"ok":20,"op":"wallet.gap_limit"}
+result {"i":73,"ok":false,"op":"wallet.watching_only"}
+result {"i":74,"ok":null,"op":"wallet.unlock_account"}
+result {"i":75,"ok":[],"op":"wallet.locked_outpoints"}
+result {"i":76,"ok":null,"op":"wallet.lock_outpoint"}
+result {"i":77,"ok":[{"amount":1000,"tree":1,"txid":"29e652a5807cfbf46860d485163ddd209228f61c7d919a3c871cad18de60d7e1","vout":0}],"op":"wallet.locked_outpoints"}
+result {"drawn":32,"i":78,"ok":null,"op":"wallet.close"}
+covered 9667be6ac95aa199e65dc4754022e3bff27531f8414c70c6a83045a921000a2f

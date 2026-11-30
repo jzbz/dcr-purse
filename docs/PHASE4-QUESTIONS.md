@@ -71,7 +71,13 @@ Evidence:
   unmodified wallet package, and its header says that transaction
   creation, ticket purchase and discovery are not covered because their
   draws would not come from the seeded stream
-  (`tools/oracle/cmd/oprunner/main.go:228-250`).
+  (`tools/oracle/cmd/oprunner/main.go:228-250` in the tree the triage
+  was made against). *(2026-11-29: with the wallet copy, option (A)
+  below, and the wallet lock operations, the passage is
+  `tools/oracle/cmd/oprunner/main.go:244-280`, and
+  its entry for the rest of the wallet package, `:273-277`, says those
+  draws reach the seeded stream through the copies and the operations
+  are not yet written.)*
 - `crypto/rand` (dcrd `crypto/rand` v1.0.1), which the wallet package
   draws from, cannot be seeded from outside.
 - The draws that reach results: `wallet/udb/txmined.go:2362`, `:2386`,
@@ -81,13 +87,13 @@ Evidence:
   (the change position).
 - ADR-0002's open item 1 asks for "either a copy of it under the same
   seams or a decision that those paths compare masked only"
-  (`docs/adr/0002-operation-script-format.md:713-716`); its decision by
+  (`docs/adr/0002-operation-script-format.md:754-757`); its decision by
   the project owner of 2026-11-19, item 1, covered address issuance
   through the unmodified package, "not by copying the wallet package"
-  (`:775-776`).
+  (`:843-844`).
 - The copy technique regenerates mechanically
   (`PURSE_REGEN_COPIES=1 go test ./cmd/oprunner -run TestCopiesAreVerbatim`,
-  `tools/oracle/cmd/oprunner/internal/README.md:39`), and its test already
+  `tools/oracle/cmd/oprunner/internal/README.md:75`), and its test already
   rewrites `time.Now()` to `seam.Now()` and `runtime.NumCPU()` to
   `seam.NumCPU()` (`tools/oracle/cmd/oprunner/copies_test.go:19-20`,
   `:122`). The wallet package has 16 clock reads and 4 `runtime.NumCPU`
@@ -461,7 +467,9 @@ earlier timer task survives and locks the wallet when it fires (spec 06
 quirk Q5; QK-0137, `wallet/wallet.go:1804-1849`). `TestLocking` does not
 cover the sequence. The timeout is set through `walletpassphrase`, which
 is Phase 7's; Phase 4 builds the lock state and reproduces Go until the
-ruling.
+ruling. *(2026-11-29: `purse-wallet`'s lock state is built and
+reproduces Go, `a_timeout_armed_before_lock_still_locks_after_a_later_unlock`
+in `crates/purse-wallet/tests/wallet.rs`; QK-0137's note of that date.)*
 
 Options: reproduce, or cancel the armed timer on `Lock`, a divergence with
 a PARITY.md row.

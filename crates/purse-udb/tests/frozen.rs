@@ -45,6 +45,11 @@
 //! - `tests/data/aux_genvectors.txt`: the same for a fixed set of generated
 //!   auxiliary record scripts (`tests/support/auxgen.rs`, `generate_aux`,
 //!   every other one with its operations in groups by `group_aux`).
+//! - `tests/data/wallet_lock_genvectors.txt`: the same for a fixed set of
+//!   generated wallet session scripts (`tests/support/walletgen.rs`,
+//!   `generate_wallet_lock`: the wallet's configuration, lock state,
+//!   account locks and outpoint locks, on every network, one script on a
+//!   watching-only wallet).
 //! - `tests/data/creation_vectors.txt`: the same for the creation set
 //!   (`tests/support/generator.rs`, `creation_set`: same-seed creation of
 //!   ADR-0001 section 8 over seed lengths and kinds, public passphrases and
@@ -96,8 +101,8 @@ use purse_testutil::{DCRWALLET_PARITY_COMMIT, REFERENCE_GO, oracle_or_skip};
 use sha2::{Digest, Sha256};
 use support::auxgen::{generate_aux, group_aux};
 use support::compare::{
-    check_privcheck, check_record, check_rust_uncompared, compare_checkpoints, compare_exports,
-    corpus, covered_digest, go_checkpoints, go_run,
+    check_privcheck, check_record, check_rust_uncompared, check_wallet_draws, compare_checkpoints,
+    compare_exports, corpus, covered_digest, go_checkpoints, go_run,
 };
 use support::generator::{
     ChangeKind, Shape, WatchKind, generate, generate_change_as, generate_passphrase_as,
@@ -105,18 +110,19 @@ use support::generator::{
 };
 use support::gocorpus::{
     GO15, GO15_RECORDS, GO15_REST_DIVERGENT, check_go15, check_go15_rest_divergence, check_refusal,
-    go_corpus_script, go_vectors_dir, go15_rest, prefix, skipped,
+    closes_session, go_corpus_script, go_vectors_dir, go15_rest, prefix, skipped,
 };
 use support::ptrgen::generate_ptr;
 use support::sweep::{SHAPES, check_run, entities, sweep};
 use support::txgen::{
     generate_txstore, generate_txstore_cms, generate_txstore_credits, generate_txstore_select,
 };
+use support::walletgen::{generate_wallet_lock, stake_tree_reports};
 use support::{data_dir, runner, scratch};
 
 const VECTORS: &str = "addrmgr_opvectors.txt";
 /// The pinned number of result lines.
-const ENTRIES: usize = 5329;
+const ENTRIES: usize = 5789;
 const GEN_VECTORS: &str = "addrmgr_genvectors.txt";
 /// The pinned number of generated scripts and of their result lines.
 const GEN_SCRIPTS: usize = 48;
@@ -192,6 +198,13 @@ const PTR_SCRIPTS: usize = 8;
 const PTR_ENTRIES: usize = 662;
 /// The seed of the generated `processTransactionRecord` set.
 const PTR_SEED: u64 = 0x5eed_f402_0000_0b07;
+const WALLET_VECTORS: &str = "wallet_lock_genvectors.txt";
+/// The pinned number of generated wallet session scripts and of their
+/// result lines.
+const WALLET_SCRIPTS: usize = 8;
+const WALLET_ENTRIES: usize = 390;
+/// The seed of the generated wallet session set.
+const WALLET_SEED: u64 = 0x5eed_f402_0000_0d01;
 const GO15_VECTORS: &str = "go_corpus15_vectors.txt";
 /// The pinned number of result lines of the Go corpus script
 /// `15-rollback-bookkeeping` and of the same without its refused groups.
@@ -205,7 +218,7 @@ const GO_VECTORS: [(&str, usize); 6] = [
     ("12-policies", 16),
     ("16-tolerated-errors", 19),
     ("17-resolution-errors", 19),
-    ("18-wallet-addresses", 3),
+    ("18-wallet-addresses", 4),
 ];
 
 /// One script's vector.
@@ -331,6 +344,7 @@ fn replay_frozen_vectors() {
         for (g, r) in v.results.iter().zip(&rust.results) {
             check_record(&v.name, g, r);
         }
+        check_wallet_draws(&v.name, &v.script, &v.results, &rust.results);
         compare_checkpoints(&v.name, &frozen_checkpoints(&v), &rust.checkpoints);
         compare_exports(&v.name, &go_pe, &rust.export);
         let _ = std::fs::remove_dir_all(&dir);
@@ -418,6 +432,7 @@ fn regenerate_frozen_vectors() {
         for (g, r) in results.iter().zip(&rust.results) {
             check_record(name, g, r);
         }
+        check_wallet_draws(name, script, &results, &rust.results);
         let checkpoints = go_checkpoints(&results, &dir.join("go"));
         compare_checkpoints(name, &checkpoints, &rust.checkpoints);
         compare_exports(name, &pe, &rust.export);
@@ -754,6 +769,7 @@ fn replay_generated_one(v: &Vector) {
     for (g, r) in v.results.iter().zip(&rust.results) {
         check_record(&v.name, g, r);
     }
+    check_wallet_draws(&v.name, &v.script, &v.results, &rust.results);
     // Only the final export of a generated script is frozen.
     assert!(rust.checkpoints.is_empty(), "{}: a checkpoint", v.name);
     let ex = purse_export_check::parse(&rust.export).expect("Rust export parses");
@@ -821,6 +837,7 @@ fn regenerate_generated(file: &str, set: &[(String, Value)], seed: u64, set_fn: 
         for (g, r) in results.iter().zip(&rust.results) {
             check_record(name, g, r);
         }
+        check_wallet_draws(name, script, &results, &rust.results);
         compare_exports(name, &pe, &rust.export);
         let _ = writeln!(body, "name {name}");
         let _ = writeln!(
@@ -847,6 +864,8 @@ fn regenerate_generated(file: &str, set: &[(String, Value)], seed: u64, set_fn: 
                 "wallet creation"
             } else if file == PTR_VECTORS {
                 "update groups"
+            } else if file == WALLET_VECTORS {
+                "wallet session"
             } else {
                 "address manager"
             }
@@ -861,6 +880,8 @@ fn regenerate_generated(file: &str, set: &[(String, Value)], seed: u64, set_fn: 
                 "auxgen.rs"
             } else if file == PTR_VECTORS {
                 "ptrgen.rs"
+            } else if file == WALLET_VECTORS {
+                "walletgen.rs"
             } else {
                 "generator.rs"
             }
@@ -870,7 +891,12 @@ fn regenerate_generated(file: &str, set: &[(String, Value)], seed: u64, set_fn: 
             "# the results.jsonl that tools/oracle/cmd/oprunner, built with {REFERENCE_GO}, wrote"
         ),
         format!(
-            "# for the script line above it, running dcrwallet {DCRWALLET_PARITY_COMMIT}'s wallet/udb;"
+            "# for the script line above it, running dcrwallet {DCRWALLET_PARITY_COMMIT}'s {};",
+            if file == WALLET_VECTORS {
+                "wallet/udb and wallet"
+            } else {
+                "wallet/udb"
+            }
         ),
         "# each covered line is the SHA-256 of what the export comparison compares in Go's"
             .to_owned(),
@@ -893,6 +919,7 @@ fn regenerate_generated(file: &str, set: &[(String, Value)], seed: u64, set_fn: 
                 AUX_VECTORS => "regenerate_aux_vectors",
                 CREATION_VECTORS => "regenerate_creation_vectors",
                 PTR_VECTORS => "regenerate_ptr_vectors",
+                WALLET_VECTORS => "regenerate_wallet_lock_vectors",
                 _ => "regenerate_change_vectors",
             }
         ),
@@ -1178,6 +1205,96 @@ fn aux_vectors_are_the_seeded_set() {
 #[ignore = "regenerates tests/data from the Go oracle"]
 fn regenerate_aux_vectors() {
     regenerate_generated(AUX_VECTORS, &aux_set(), AUX_SEED, "aux_set");
+}
+
+/// The generated wallet session set (`generate_wallet_lock`, from the
+/// fixed seed): scripts 0 to 7, the network by id (simnet, regnet,
+/// testnet3, mainnet, twice), script 4 on a watching-only wallet.
+fn wallet_lock_set() -> Vec<(String, Value)> {
+    let mut rng = SplitMix64(WALLET_SEED);
+    (0..WALLET_SCRIPTS)
+        .map(|id| {
+            (
+                format!("wallet generated {id}"),
+                generate_wallet_lock(&mut rng, id),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn replay_wallet_lock_vectors() {
+    replay_generated(WALLET_VECTORS, WALLET_ENTRIES, WALLET_SCRIPTS);
+}
+
+/// The wallet session vectors are the set the generator makes from the
+/// fixed seed.
+#[test]
+fn wallet_lock_vectors_are_the_seeded_set() {
+    assert_seeded_set(WALLET_VECTORS, WALLET_ENTRIES, &wallet_lock_set());
+}
+
+/// Every frozen generated wallet session script reports a locked output of
+/// the stake tree, so the replay compares its tree and amount
+/// (`support::walletgen`, `STAKE_TREE_PROBE`).
+#[test]
+fn wallet_lock_vectors_report_the_stake_tree() {
+    for v in read_vector_file(WALLET_VECTORS, WALLET_ENTRIES) {
+        assert!(
+            stake_tree_reports(&v.results) >= 1,
+            "{}: no locked output of the stake tree reported",
+            v.name
+        );
+    }
+}
+
+/// Every key seed the wallet session generator writes, the wallet's and
+/// each imported voting account's, is a valid master seed (16 to 64
+/// bytes) under many seeds of the generator: a 65-byte voting account seed
+/// once failed a whole script in Go's setup when the wallet's seed was
+/// drawn at 64 bytes.
+#[test]
+fn wallet_lock_generator_seeds_are_valid() {
+    let len = |h: &Value| h.as_str().expect("hex seed").len() / 2;
+    let mut longest = 0;
+    for s in 0..2000u64 {
+        let mut rng = SplitMix64(WALLET_SEED ^ s.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        for id in 0..8 {
+            let script = generate_wallet_lock(&mut rng, id);
+            let setup = &script["setup"];
+            let mut seeds = vec![len(if setup.get("seed").is_some() {
+                &setup["seed"]
+            } else {
+                &setup["xpub"]["seed"]
+            })];
+            for op in script["ops"].as_array().expect("ops") {
+                if op["op"] == "mgr.import_voting_account" {
+                    seeds.push(len(&op["xpriv"]["seed"]));
+                }
+            }
+            for n in seeds {
+                assert!(
+                    (16..=64).contains(&n),
+                    "seed {s} id {id}: a {n}-byte key seed"
+                );
+                longest = longest.max(n);
+            }
+        }
+    }
+    assert_eq!(longest, 64, "the longest seed drawn");
+}
+
+/// Regenerates the wallet session vectors from the oracle, checking that
+/// the Rust runner agrees with every record and export before writing.
+#[test]
+#[ignore = "regenerates tests/data from the Go oracle"]
+fn regenerate_wallet_lock_vectors() {
+    regenerate_generated(
+        WALLET_VECTORS,
+        &wallet_lock_set(),
+        WALLET_SEED,
+        "wallet_lock_set",
+    );
 }
 
 /// The creation set (`tests/support/generator.rs`, `creation_set`, from
@@ -1575,7 +1692,10 @@ fn read_go_vector(name: &str) -> GoVector {
 /// final one. A script it refuses (`support::gocorpus::SKIPPED`) must be
 /// refused at the operation named, and the part before it replays: its
 /// records against Go's first ones, no export (Go's is of the whole
-/// script). The counts compared are pinned in [`GO_VECTORS`].
+/// script). Either way the bytes drawn in a wallet session are set side by
+/// side by `check_wallet_draws` over the records compared (the prefix of
+/// `18-wallet-addresses` opens one). The counts compared are pinned in
+/// [`GO_VECTORS`].
 #[test]
 fn replay_go_corpus_vectors() {
     let mut have: Vec<String> = std::fs::read_dir(go_vectors_dir())
@@ -1612,10 +1732,17 @@ fn replay_go_corpus_vectors() {
                 check_refusal(s, &err);
                 let rust = runner::run(&prefix(&v.script, s.at), &dir.join("prefix"))
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
-                assert_eq!(rust.results.len(), s.at, "{name}: record count");
-                for (g, r) in v.results.iter().zip(&rust.results) {
+                assert_eq!(
+                    rust.results.len(),
+                    s.at + usize::from(closes_session(&v.script, s.at)),
+                    "{name}: record count"
+                );
+                for (g, r) in v.results.iter().zip(&rust.results).take(s.at) {
                     check_record(name, g, r);
                 }
+                // The prefix's own `wallet.close`, which Go's records do
+                // not hold, is left out.
+                check_wallet_draws(name, &v.script, &v.results[..s.at], &rust.results[..s.at]);
                 s.at
             }
             None => {
@@ -1624,6 +1751,7 @@ fn replay_go_corpus_vectors() {
                 for (g, r) in v.results.iter().zip(&rust.results) {
                     check_record(name, g, r);
                 }
+                check_wallet_draws(name, &v.script, &v.results, &rust.results);
                 compare_exports(name, &go_pe, &rust.export);
                 n_ops
             }
@@ -1632,7 +1760,7 @@ fn replay_go_corpus_vectors() {
         compared += n;
         let _ = std::fs::remove_dir_all(&dir);
     }
-    assert_eq!(compared, 166, "records compared");
+    assert_eq!(compared, 167, "records compared");
 }
 
 /// Go's frozen records of the Go corpus script `15-rollback-bookkeeping`

@@ -31,6 +31,7 @@ dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c12
 purse-dcrutil = { path = "crates/purse-dcrutil" }
 purse-errors = { path = "crates/purse-errors" }
 purse-testutil = { path = "crates/purse-testutil" }
+purse-txauthor = { path = "crates/purse-txauthor" }
 purse-txrules = { path = "crates/purse-txrules" }
 
 # The wallet store's engine (ADR-0003 Decision item 1): one exact release,

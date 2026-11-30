@@ -5,6 +5,7 @@
 //! The comparison of a Go run and a Rust run of one operation script
 //! (ADR-0002 section 6): records and exports.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use purse_export_check::{
@@ -174,6 +175,83 @@ pub fn check_record(what: &str, g: &Value, r: &Value) {
         return;
     }
     assert_eq!(comparable(g), comparable(r), "{what}: op {}", g["i"]);
+}
+
+/// Checks the bytes each side drew in the wallet session of `script`, which
+/// [`comparable`] leaves out of the records (ADR-0002, addendum of
+/// 2026-11-29, "Draws"): Go's `wallet.open` draws its `Manager`'s
+/// 32-byte passphrase-hasher key and then 32 bytes more for each account
+/// with a passphrase of its own, which `Open` loads into the `Manager`'s
+/// cache for the address buffers (`wallet/udb/addressmanager.go:512`);
+/// dcr-purse draws the 32 bytes of the key and makes no per-account draw
+/// (PARITY.md, `purse-udb`; spec 02 section 12 hazard 3). Every other
+/// operation from `wallet.open` to `wallet.close`, `wallet.close` included,
+/// draws the same count on both sides, except a successful
+/// `mgr.set_account_passphrase`, whose count is not checked: Go draws a
+/// 32-byte hasher key there that dcr-purse does not, so that draw stays
+/// masked as every count outside a session is (no session script calls
+/// it). This pins today's difference at `wallet.open` until
+/// the Phase 4 slice that aligns the address manager's draws after setup
+/// with Go's draw order (ADR-0002 open item 2), which changes this check
+/// with the draws. The accounts with their own
+/// passphrase are followed from Go's records: a `mgr.set_account_passphrase`
+/// that succeeds adds its account, or removes it when the passphrase is
+/// empty, and a `mgr.import_voting_account` that succeeds adds the account
+/// it returns (a voting account always has its own passphrase). A failing
+/// `wallet.open` is not counted. A script holding a group is not checked:
+/// its members' effects depend on whether the group committed, which this
+/// check does not follow, and no wallet session script holds one.
+pub fn check_wallet_draws(what: &str, script: &Value, go: &[Value], rust: &[Value]) {
+    let ops = script["ops"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if !ops.iter().any(|o| o["op"] == "wallet.open") || go.iter().any(|g| g.get("ops").is_some()) {
+        return;
+    }
+    let drawn = |v: &Value| v["drawn"].as_u64().unwrap_or(0);
+    let mut own: BTreeSet<u64> = BTreeSet::new();
+    let mut in_session = false;
+    for (g, r) in go.iter().zip(rust) {
+        let i = g["i"].as_u64().expect("record index");
+        let op = &ops[usize::try_from(i).expect("index")];
+        let ok = g.get("err").is_none();
+        match g["op"].as_str().unwrap_or_default() {
+            "mgr.set_account_passphrase" if ok => {
+                let account = op["account"].as_u64().expect("account");
+                if op["pass"].as_str().is_some_and(str::is_empty) {
+                    own.remove(&account);
+                } else {
+                    own.insert(account);
+                }
+            }
+            "mgr.import_voting_account" if ok => {
+                own.insert(g["ok"].as_u64().expect("voting account number"));
+            }
+            "wallet.open" => {
+                if ok {
+                    let k = u64::try_from(own.len()).expect("small");
+                    let go_open = k
+                        .checked_add(1)
+                        .and_then(|n| n.checked_mul(32))
+                        .expect("small");
+                    assert_eq!(
+                        (drawn(g), drawn(r)),
+                        (go_open, 32),
+                        "{what}: op {i}: wallet.open's bytes drawn (Go, Rust), {k} accounts with their own passphrase"
+                    );
+                    in_session = true;
+                }
+            }
+            name if in_session => {
+                assert_eq!(drawn(g), drawn(r), "{what}: op {i}: {name}'s bytes drawn");
+                if name == "wallet.close" {
+                    in_session = false;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The transaction store's operations that draw from the random stream,
@@ -420,6 +498,7 @@ pub fn differential_drawn(o: &mut Oracle, what: &str, script: &Value) -> (Vec<Va
     for (g, r) in go_results.iter().zip(&rust.results) {
         check_record(what, g, r);
     }
+    check_wallet_draws(what, script, &go_results, &rust.results);
     let go_cps = go_checkpoints(&go_results, &dir.join("go"));
     compare_checkpoints(what, &go_cps, &rust.checkpoints);
     compare_exports(what, &go_pe, &rust.export);

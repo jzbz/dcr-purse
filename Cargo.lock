@@ -880,11 +880,32 @@ dependencies = [
  "purse-testutil",
  "purse-txauthor",
  "purse-txrules",
+ "purse-wallet",
  "redb",
  "serde_json",
  "sha2",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "purse-wallet"
+version = "0.1.0"
+dependencies = [
+ "dcroxide-chaincfg",
+ "dcroxide-chainhash",
+ "dcroxide-gcs",
+ "dcroxide-stake",
+ "dcroxide-txscript",
+ "dcroxide-wire",
+ "purse-dcrutil",
+ "purse-errors",
+ "purse-hdkeychain",
+ "purse-snacl",
+ "purse-store",
+ "purse-testutil",
+ "purse-udb",
+ "redb",
 ]
 
 [[package]]

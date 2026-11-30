@@ -4,9 +4,11 @@
 
 package main
 
-// The wallet session: address issuance through dcrwallet's wallet package,
-// which holds the gap-limit policy that udb lacks (wallet/addresses.go
-// nextAddress, :505-649). The session runs the copy of the wallet package
+// The wallet session: opening and closing dcrwallet's wallet package and
+// address issuance through it, which holds the gap-limit policy that udb
+// lacks (wallet/addresses.go nextAddress, :505-649); the session's
+// configuration, lock state and outpoint locks are in ops_wallet_lock.go.
+// The session runs the copy of the wallet package
 // (internal/wallet), which links the copied udb, so every clock read and
 // randomness draw of the session goes through the injected clock and the
 // seeded stream as the copied udb's own operations do. wallet.Open opens a
@@ -21,10 +23,17 @@ package main
 // package; its only database write is SyncAccountToAddrIndex
 // (addresses.go:468-501), whose udb stamps each new address row with the
 // clock (wallet/udb/addressdb.go:1360), seam.Now() in the copy. Opening
-// the wallet (wallet.Open: udb.Upgrade, udb.Open) draws the 32-byte
-// passphrase hasher key of its Manager (wallet/udb/addressmanager.go:2783)
-// from the seeded stream, as wallet.close's udb.Open does; the key stays
-// in memory and never reaches a result or the database.
+// the wallet (wallet.Open: udb.Upgrade, udb.Open) draws from the seeded
+// stream the 32-byte passphrase hasher key of its Manager
+// (wallet/udb/addressmanager.go:2783), as wallet.close's udb.Open does,
+// and then a 32-byte hasher key for each account with a passphrase of its
+// own, which udb's loadAccountInfo draws when wallet.Open loads the
+// account for its address buffers through AccountExtendedPubKey
+// (addressmanager.go:512; wallet/wallet.go:5456-5494). The wallet.open
+// record therefore carries drawn 32 x (1 + k), k being the number of such
+// accounts, against wallet.close's 32 (ADR-0002, addendum of 2026-11-29,
+// "Draws"). The keys stay in memory and never reach a result or the
+// database.
 
 import (
 	"errors"
@@ -69,27 +78,34 @@ type handleDB struct{ walletdb.DB }
 func (handleDB) Close() error { return nil }
 
 // walletOpen runs wallet.Open over the runner's database handle (through
-// handleDB) with the script's gap limit and no network backend, then closes
-// the copied udb's Manager. An error from wallet.Open is the operation's
-// result and leaves the copied udb open.
+// handleDB) with the script's gap limit and the options walletOpenOptions
+// reads (ops_wallet_lock.go), installs the network backend the script
+// asks for (none by default), then closes the copied udb's Manager. An
+// error from wallet.Open is the operation's result and leaves the copied
+// udb open.
 func (r *runner) walletOpen(a *opArgs) error {
 	gap, err := a.optU32("gap_limit", wallet.DefaultGapLimit)
 	if err != nil {
 		return err
 	}
-	db, err := wallet.OpenDB(handleDriver, r.db)
-	if err != nil {
-		return err
-	}
-	w, err := wallet.Open(r.ctx, &wallet.Config{
-		DB:            db,
+	cfg := &wallet.Config{
 		PubPassphrase: []byte(r.pubPass),
 		GapLimit:      gap,
 		Params:        r.params,
-	})
+	}
+	backend, err := walletOpenOptions(a, cfg)
 	if err != nil {
 		return err
 	}
+	cfg.DB, err = wallet.OpenDB(handleDriver, r.db)
+	if err != nil {
+		return err
+	}
+	w, err := wallet.Open(r.ctx, cfg)
+	if err != nil {
+		return err
+	}
+	installBackend(w, backend)
 	if err := r.mgr.Close(); err != nil {
 		return &runnerFault{"wallet.open: Manager.Close of the copied udb: " + err.Error()}
 	}

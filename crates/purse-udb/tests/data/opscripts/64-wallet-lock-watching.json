@@ -1,0 +1,123 @@
+{
+ "format": "purse-opscript 1",
+ "name": "wallet session on a watching-only wallet: unlock refused, imported voting account locks, outpoint locks",
+ "setup": {
+  "network": "simnet",
+  "xpub": {
+   "seed": "6464646464646464646464646464646464646464646464646464646464646464",
+   "path": [
+    "44'",
+    "115'",
+    "0'"
+   ]
+  },
+  "pubpass": "public",
+  "privpass": "",
+  "rand": "6464646464646464646464646464646464646464646464646464646464646464",
+  "clock": 1795600000
+ },
+ "ops": [
+  {
+   "op": "mgr.import_voting_account",
+   "name": "vote",
+   "pass": "votepass",
+   "xpriv": {
+    "seed": "6464646464646464646464646464646464646464646464646464646464646464",
+    "path": [
+     "44'",
+     "115'",
+     "3'"
+    ]
+   }
+  },
+  {
+   "op": "store.extend_main_chain",
+   "count": 3
+  },
+  {
+   "op": "wallet.open",
+   "backend": "recording",
+   "relay_fee": 100000
+  },
+  {
+   "op": "wallet.watching_only"
+  },
+  {
+   "op": "wallet.locked"
+  },
+  {
+   "op": "wallet.relay_fee"
+  },
+  {
+   "op": "wallet.initial_height"
+  },
+  {
+   "op": "wallet.network_backend"
+  },
+  {
+   "op": "wallet.unlock",
+   "pass": "private"
+  },
+  {
+   "op": "wallet.unlock",
+   "pass": ""
+  },
+  {
+   "op": "wallet.lock"
+  },
+  {
+   "op": "wallet.locked"
+  },
+  {
+   "op": "wallet.unlock_account",
+   "account": 0,
+   "pass": "x"
+  },
+  {
+   "op": "wallet.lock_account",
+   "account": 0
+  },
+  {
+   "op": "wallet.unlock_account",
+   "account": 2147483648,
+   "pass": "wrong"
+  },
+  {
+   "op": "wallet.unlock_account",
+   "account": 2147483648,
+   "pass": "votepass"
+  },
+  {
+   "op": "wallet.lock_account",
+   "account": 2147483648
+  },
+  {
+   "op": "wallet.lock_account",
+   "account": 2147483648
+  },
+  {
+   "op": "wallet.lock_account",
+   "account": 2147483647
+  },
+  {
+   "op": "wallet.lock"
+  },
+  {
+   "op": "wallet.lock_outpoint",
+   "outpoint": {
+    "tx": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "index": 4
+   }
+  },
+  {
+   "op": "wallet.locked_outpoints",
+   "account": "*"
+  },
+  {
+   "op": "wallet.close"
+  },
+  {
+   "op": "mgr.is_locked"
+  }
+ ]
+}

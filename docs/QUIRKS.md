@@ -940,6 +940,8 @@ Lock sets passphraseTimeoutCancel = nil without signalling the old channel, so t
 
 *Decided, project owner, 2026-11-29 (OQ10): as proposed. `Lock` cancels an armed unlock timeout, a divergence recorded with a PARITY.md row when it is built, in Phase 7 (spec 06 §13 item 2, quirk Q5); until then the code reproduces Go, Phase 4's lock state included.*
 
+Reproduced meanwhile (2026-11-29), as that ruling has it until Phase 7: `purse-wallet`'s `Wallet::lock` forgets the armed timeout without cancelling its task, which locks the wallet when it fires (`a_timeout_armed_before_lock_still_locks_after_a_later_unlock` in `crates/purse-wallet/tests/wallet.rs`). Building OQ10's ruling in Phase 7 takes one localized change in `LockState::lock` (`crates/purse-wallet/src/lock.rs`): set the forgotten task's cancel flag instead of only clearing the slot. Not made.
+
 ## QK-0138 — --watchlast wraparound watches nothing on never-returned branches
 
 Spec: [06](specs/06-wallet-core-part1.md). Source: wallet/wallet.go:931-932, :1004-1006, :1014
@@ -989,6 +991,8 @@ NextAccount and the import functions commit an account before adding its address
 Spec: [06](specs/06-wallet-core-part1.md). Source: wallet/wallet.go:1738, :1808-1838
 
 A timed unlock of a wallet already unlocked without limit logs 'The wallet has been temporarily unlocked' although the timeout is ignored; replacing one timeout with another logs nothing. Every failure of manager.Unlock on the locked path is reported as kind Passphrase regardless of cause.
+
+Disposition (2026-11-29): reproduced (ADR-0012 Rule 1). `purse-wallet` hands the same lines, in the same cases, to its lock log hook (`LockEvent`, `lock_events_follow_gos_log_lines`), and its `Unlock` reports every failure on the locked path with kind Passphrase: a wrong passphrase (`unlock_errors_are_gos`, where the manager's error has kind Passphrase already) and a private crypto key that does not open, the manager's error having kind Crypto (`unlock_reports_every_locked_path_failure_as_passphrase`, which damages the stored key; no oracle script reaches that case). *(2026-11-29: the rows a nil timeout reaches, and the `Passphrase` kind and texts, are compared with Go's oracle runner through `wallet.unlock`, whose record is the lines Go's wallet package logged (ADR-0002, addendum of 2026-11-29); the timed rows are not in that differential.)*
 
 ## QK-0146 — AccountBalances order and cost; mismatched op name
 
@@ -1084,13 +1088,15 @@ Confirmation (2026-11-19, ADR-0017): run on a test wallet in a scratch copy of d
 
 Confirmed by the oracle (2026-11-28) through `oprunner`'s `Manager.Lock`: `lock_drops_account_keys_on_a_locked_wallet` (`crates/purse-udb/tests/oracle.rs`) unlocks a BIP0044 account with its own passphrase and an imported voting account while the wallet is locked, and Go's `Lock` returns `wallet locked` and leaves both unlocked; on a watching-only wallet, whose `Lock` returns `watching only wallet` before it clears anything, an unlocked imported voting account stays unlocked in the same way.
 
-Disposition: not reproduced (ADR-0012 Rule 11, "lock all"; ADR-0017, S13 and Open point 6; decided, project owner, 2026-11-28). `purse-udb`'s `Manager::lock` drops every account's private key on every call, a locked or watching-only wallet's included, and returns Go's error after it, so every result of `Lock` is Go's and only the accounts' lock state afterwards differs (PARITY.md, `purse-udb`; pinned on both sides by the test above). The generated passphrase and passphrase-change scripts draw no lock that may meet it, and corpus script `22-voting-watching-only` was reordered so that it does not. `Wallet.Lock` (Phase 5) and `walletlock`'s reply (Phase 7) are not built yet.
+Disposition: not reproduced (ADR-0012 Rule 11, "lock all"; ADR-0017, S13 and Open point 6; decided, project owner, 2026-11-28). `purse-udb`'s `Manager::lock` drops every account's private key on every call, a locked or watching-only wallet's included, and returns Go's error after it, so every result of `Lock` is Go's and only the accounts' lock state afterwards differs (PARITY.md, `purse-udb`; pinned on both sides by the test above). The generated passphrase and passphrase-change scripts draw no lock that may meet it, and corpus script `22-voting-watching-only` was reordered so that it does not. `Wallet.Lock` (Phase 5) and `walletlock`'s reply (Phase 7) are not built yet. *(2026-11-29: `Wallet.Lock` is built in `purse-wallet` and inherits this disposition: `Wallet::lock` calls `Manager::lock` on every call, `account_locks_and_the_inherited_lock_all` in `crates/purse-wallet/tests/wallet.rs`; `walletlock`'s reply is Phase 7's.)* *(2026-11-29, later: confirmed through the oracle's wallet session, `wallet_lock_inherits_lock_all` in `crates/purse-udb/tests/oracle.rs`: after `Wallet.UnlockAccount` and `Wallet.Lock` of a locked or watching-only wallet, Go's `Wallet.LockAccount` succeeds and dcr-purse's is refused, every other record equal.)*
 
 ## QK-0161 — Unlock acts on a stale wasLocked flag
 
 Spec: [06](specs/06-wallet-core-part1.md). Source: wallet/wallet.go:1715-1718, :1740-1743
 
 wasLocked and the passphrase check are sampled under a read lock that is released before the dispatch; on the already-unlocked path no lock is held until replacePassphraseTimeout, so a concurrent Lock can produce a nil return for a locked wallet, a misleading log line and an armed timeout task. Found by reading, not observed.
+
+Disposition (2026-11-29): reproduced. `purse-wallet`'s `Unlock` samples the flag and the check under the read lock and releases it before the dispatch, as Go does; the outcomes of a concurrent `Lock` are interleavings Go's scheduler also permits (ADR-0008 item 3). Not exercised by a test.
 
 ## QK-0162 — Filter outpoint sources are asymmetric and duplicate tickets
 
@@ -1199,6 +1205,10 @@ Accounts takes lockedOutpointMu then a read transaction (and never reads the set
 Spec: [07](specs/07-wallet-core-part2.md). Source: wallet/wallet.go:4260-4355
 
 The set is copied by Go map iteration; LockOutpoint accepts any hash/index and ignores the tree; LockedOutpoints silently hides entries that do not resolve and returns its error unwrapped along with a partial slice.
+
+Disposition (2026-11-29): `purse-wallet` accepts any hash and index and ignores the tree, and hides entries that do not resolve, as Go does (reproduced, ADR-0012 Rule 1; `outpoint_locks_ignore_the_tree`, `locked_outpoints_reads_the_store_and_filters_by_account`, and the operation-script differential). The map order is replaced by the key's order, the hash in internal byte order (ADR-0012 Rule 3(a); `locked_outpoints_are_in_internal_byte_order`). A failing `LockedOutpoints` returns its error unwrapped and alone, without the partial slice: Go's partial content depends on map order, and its JSON-RPC handler (`listlockunspent`) drops it, so no client sees it. Both differences are recorded in PARITY.md, `purse-wallet` item (3).
+
+*Decided, project owner, 2026-11-29: both differences are accepted as recorded divergences (PARITY.md, `purse-wallet` item (3)); the rest of this disposition reproduces Go.*
 
 ## QK-0180 — ImportPrivateKey/ImportPublicKey can fail after committing
 

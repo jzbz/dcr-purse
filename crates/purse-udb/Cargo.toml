@@ -67,7 +67,7 @@ dcroxide-chainhash.workspace = true
 # sizes and `StakeSubScriptType` dcrwallet's `MakeInputSource` uses. Both
 # are workspace crates already in the shipped graph (their dependencies
 # are too), so the graph gains no crate.
-purse-txauthor = { path = "../purse-txauthor" }
+purse-txauthor.workspace = true
 purse-txrules.workspace = true
 # Constant-time comparison of passphrase hashes (Go's
 # `subtle.ConstantTimeCompare`). The release purse-snacl links.
@@ -94,6 +94,12 @@ redb.workspace = true
 # and `ShuffleSlice` with dcroxide's port. Already in the shipped graph
 # through purse-txauthor, with the same feature.
 dcroxide-crypto = { workspace = true, features = ["rand"] }
+# The wallet package's port: the operation-script runner's wallet session
+# (`wallet.open` to `wallet.close`) runs over `purse_wallet::Wallet`, as
+# Go's runner runs its copy of dcrwallet's wallet package over the same
+# database. A workspace crate that depends on this one; integration tests
+# only, so the cycle is the dev-dependency kind Cargo allows.
+purse-wallet = { path = "../purse-wallet" }
 
 [lints]
 workspace = true

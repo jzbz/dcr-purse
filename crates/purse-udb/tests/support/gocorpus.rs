@@ -115,9 +115,11 @@ pub const SKIPPED: &[Skipped] = &[
     },
     Skipped {
         name: "18-wallet-addresses",
-        at: 3,
-        refusal: "operation \"wallet.open\" is not ported to purse-udb yet",
-        reason: "the `wallet.*` operations are the wallet package's (brief Phases 4 and 5)",
+        at: 4,
+        refusal: "operation \"wallet.branch_next_indexes\" is not ported to purse-udb yet",
+        reason: "the wallet package's address issuance comes with the address buffers (brief \
+                 Phase 4, P3); `wallet.open` before it runs, and the prefix closes the session \
+                 it opens (`prefix`)",
     },
 ];
 
@@ -137,17 +139,36 @@ pub fn check_refusal(s: &Skipped, err: &str) {
     );
 }
 
-/// `script` with only its first `n` top-level operations.
+/// `script` with only its first `n` top-level operations, and a
+/// `wallet.close` after them when they leave a wallet session open (a
+/// script ending inside one is a fault on both sides).
 pub fn prefix(script: &Value, n: usize) -> Value {
     let mut p = script.clone();
     let ops = p["ops"].as_array_mut().expect("ops");
     assert!(n < ops.len(), "a prefix shorter than the script");
     ops.truncate(n);
+    if closes_session(script, n) {
+        ops.push(json!({"op": "wallet.close"}));
+    }
     p["name"] = json!(format!(
         "{} (before op {n})",
         script["name"].as_str().unwrap_or_default()
     ));
     p
+}
+
+/// Whether the first `n` top-level operations of `script` leave a wallet
+/// session open, so that [`prefix`] appends a `wallet.close`.
+pub fn closes_session(script: &Value, n: usize) -> bool {
+    let mut open = false;
+    for op in script["ops"].as_array().expect("ops").iter().take(n) {
+        match op["op"].as_str() {
+            Some("wallet.open") => open = true,
+            Some("wallet.close") => open = false,
+            _ => {}
+        }
+    }
+    open
 }
 
 /// The Go corpus script whose Go results record the memory Go's manager

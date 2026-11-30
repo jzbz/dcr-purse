@@ -1,0 +1,59 @@
+[package]
+name = "purse-wallet"
+description = "dcrwallet's wallet package over purse-udb: the wallet skeleton with its store, chain parameters and configuration, the passphrase lock state, the relay fee, outpoint locks and the NetworkBackend trait"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The wallet's network parameters (dcrwallet's `*chaincfg.Params`), and the
+# address prefixes `LockedOutpoints` extracts addresses with.
+dcroxide-chaincfg.workspace = true
+# Block and transaction hashes: the outpoint lock set's keys and the
+# NetworkBackend's arguments.
+dcroxide-chainhash.workspace = true
+# The version 2 committed filter a NetworkBackend's `CFiltersV2` returns
+# (`gcs.FilterV2`). Default features off, as purse-udb takes it.
+dcroxide-gcs.workspace = true
+# `stake.TxType`: `LockedOutpoints` reports the stake tree for every
+# transaction that is not regular. Without the `storage` feature, as
+# purse-udb takes it (ADR-0006 rule 5).
+dcroxide-stake.workspace = true
+# Addresses (`stdaddr`) for `LoadTxFilter`, and `stdscript.ExtractAddrs`
+# for `LockedOutpoints`' account filter. Without `std`, as purse-udb
+# takes it.
+dcroxide-txscript.workspace = true
+# MsgTx, MsgBlock, OutPoint and the mixing messages a NetworkBackend
+# carries.
+dcroxide-wire.workspace = true
+# Amount: the relay fee and `StakeDifficulty`.
+purse-dcrutil.workspace = true
+# Op/Kind and the rendering of every error the wallet returns (ADR-0011).
+purse-errors.workspace = true
+# `Create`'s seed-length check and random seed (hdkeychain's
+# `MinSeedBytes`, `MaxSeedBytes`, `RecommendedSeedLen`, `GenerateSeed`
+# and `ErrInvalidSeedLen`). Already in the graph through purse-udb, with
+# the same feature.
+purse-hdkeychain = { path = "../purse-hdkeychain", features = ["chaincfg"] }
+# The random source creation and opening draw from, and the scrypt cost
+# bound.
+purse-snacl = { path = "../purse-snacl" }
+# The wallet store (ADR-0003), which the wallet holds as dcrwallet's
+# `Wallet` holds its `walletdb.DB`.
+purse-store = { path = "../purse-store" }
+# The address manager and the transaction store (dcrwallet's
+# `wallet/udb`), and wallet creation (`Initialize`, `InitializeWatchOnly`).
+purse-udb = { path = "../purse-udb" }
+
+[dev-dependencies]
+# Seeded generators for the property tests.
+purse-testutil.workspace = true
+# redb's `InMemoryBackend` (the release purse-store links, so no new
+# crate): the tests create wallets on stores in memory.
+redb.workspace = true
+
+[lints]
+workspace = true

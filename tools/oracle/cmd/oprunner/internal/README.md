@@ -29,8 +29,13 @@ The runner's wallet session (`wallet.open` to `wallet.close`,
 handle. Its address rows therefore carry the injected clock through the
 `udb` copy's `seam.Now()`, which before the copy took a `walletdb`
 interposer on the unmodified package, and its `Manager`'s 32-byte
-passphrase-hasher key comes from the seeded stream, so each `wallet.open`
-record now counts `drawn` 32 as `wallet.close` already did. The runner
+passphrase-hasher key comes from the seeded stream, as do the 32-byte
+hasher keys of the accounts with their own passphrase, which `Open` loads
+for the address buffers: each `wallet.open` record counts `drawn` 32 for
+the first and 32 for each of those, where `wallet.close` counts 32. The
+session's lock and outpoint-lock operations (`../ops_wallet_lock.go`) and
+the recording network backend `wallet.open` may install are on the copy
+too. The runner
 still links the unmodified `udb` (and through it the unmodified
 `txauthor`, `snacl`, `kdf` and `compat`) for the exporter
 (`../../../internal/walletexport`), which reads snapshots only.

@@ -30,6 +30,12 @@
 //! | `GapLimit`, `InitialHeight`, `ChainParams` | [`Wallet::gap_limit`], [`Wallet::initial_height`], [`Wallet::chain_params`] | ported |
 //! | `LockedOutpoint`, `LockOutpoint`, `UnlockOutpoint`, `ResetLockedOutpoints` | [`Wallet::locked_outpoint`], [`Wallet::lock_outpoint`], [`Wallet::unlock_outpoint`], [`Wallet::reset_locked_outpoints`] | ported (keyed by hash and index, the tree ignored) |
 //! | `LockedOutpoints` | [`Wallet::locked_outpoints`] | ported (sorted by the map's key, where Go answers in map order; an error without the partial list) |
+//! | `findEligibleOutputs`, `findEligibleOutputsAmount` | [`Wallet::find_eligible_outputs`], [`Wallet::find_eligible_outputs_amount`] | ported (the random phase and the shuffle drawn from one [`purse_snacl::RandomSource`] as Go draws from its generator; module `select`) |
+//! | `reserveOutputs`, `ReserveOutputsForAmount` | [`Wallet::reserve_outputs`], [`Wallet::reserve_outputs_for_amount`] | ported |
+//! | `SelectInputs` (`wallet/utxos.go`) | [`Wallet::select_inputs`] | ported (QK-0205 reproduced: the lock set is held and excludes nothing) |
+//! | `Input` | [`Input`] | ported (amounts in atoms) |
+//! | `confirmed`, `confirms`, `coinbaseMatured`, `ticketChangeMatured`, `ticketMatured`, `ticketExpired` | [`maturity`] | ported (`int32` arithmetic, wrapping as Go's) |
+//! | `crypto/rand` as the wallet draws it | [`prng_source`], [`ProcessRandom`] | a [`Prng`](dcroxide_crypto::rand::Prng) or the process-wide generator bridged to the store's random source |
 //! | `NetworkBackend` (interface), `FilterProof` | [`NetworkBackend`], [`FilterProof`] | ported (the nine methods, each taking a [`Ctx`]) |
 //! | `Wallet.NetworkBackend`, `SetNetworkBackend` | [`Wallet::network_backend`], [`Wallet::set_network_backend`] | ported (`NoPeers` when none is set) |
 //! | `OfflineNetworkBackend`, `errOfflineNetworkBackend` | [`OfflineNetworkBackend`], [`ERR_OFFLINE_NETWORK_BACKEND`] | ported |
@@ -148,13 +154,38 @@
 //! (their key and script lookups are `SignTransaction`'s address-manager
 //! path); they, and the QK-0682 refusal of [`Wallet::sign_p2pkh_msg_tx`],
 //! are checked against the pinned source only.
+//!
+//! The selection wrappers (module `select`, [`maturity`]) are checked by
+//! `tests/select.rs`: property tests over UTXO sets built in the store
+//! (coinbase and stake outputs at and around maturity, locked outputs,
+//! several accounts, an imported script, multisig, P2PK and foreign
+//! scripts, unmined outputs and spends), in which `find_eligible_outputs`
+//! and `reserve_outputs` are held to a model of Go's rules computed from
+//! what the test wrote, not from the store's answers,
+//! `find_eligible_outputs_amount` and `reserve_outputs_for_amount` to a
+//! transliteration of Go's loop over that model drawing from a twin
+//! stream, and `select_inputs` to the store's own input source made on a
+//! twin stream; a transliteration test of Go's try and shuffle order
+//! over a scripted byte stream; a pin of QK-0798 in QK-0781's store
+//! state; and upstream's `TestCoinbaseMatured`,
+//! `TestTicketMatured` and `TestTicketExpired`. `SelectInputs` and
+//! `ReserveOutputsForAmount` also run against Go through the wallet
+//! session's `wallet.select_inputs` and `wallet.reserve_outputs_for_amount`
+//! (ADR-0002, addendum "The wallet's input selection"; hand-written,
+//! corpus and generated scripts in `purse-udb`'s `tests/oracle.rs` and
+//! `frozen.rs`), their records compared exactly, the bytes drawn
+//! included; `find_eligible_outputs` and `reserve_outputs` have no such
+//! operation, Go's package reaching them only through `Consolidate` and a
+//! ticket purchase.
 
 mod ctx;
 mod lock;
+pub mod maturity;
 mod message;
 mod network;
 mod scripted;
 mod secrets;
+mod select;
 mod sign;
 mod wallet;
 
@@ -170,6 +201,7 @@ pub use network::{
 };
 pub use scripted::{FilterLoad, NOT_SCRIPTED_TEXT, ScriptedBackend, ScriptedError};
 pub use secrets::SecretsSource;
+pub use select::{Input, ProcessRandom, prng_source};
 pub use sign::{
     PREV_OUTPUT_OUT_OF_RANGE, PrevScripts, REDACTED, SANITY_VERIFY_FLAGS, SCRIPT_VERSION_ASSUMED,
     SignatureError, outpoint_key, validate_msg_tx, validate_tx_input,

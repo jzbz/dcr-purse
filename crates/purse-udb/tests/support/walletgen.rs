@@ -408,3 +408,627 @@ pub fn generate_wallet_lock(rng: &mut SplitMix64, id: usize) -> Value {
         "ops": ops,
     })
 }
+
+/// The session operations the selection generator draws
+/// ([`generate_wallet_select`]; a name listed twice is drawn twice as
+/// often).
+pub const WALLET_SELECT_OPS: &[&str] = &[
+    "wallet.select_inputs",
+    "wallet.select_inputs",
+    "wallet.reserve_outputs_for_amount",
+    "wallet.reserve_outputs_for_amount",
+    "wallet.reserve_outputs_for_amount",
+    "wallet.lock_outpoint",
+    "wallet.unlock_outpoint",
+    "wallet.reset_locked_outpoints",
+    "wallet.locked_outpoints",
+];
+
+/// The number of reservation records among `results` that took a
+/// revocation's output (a stake-tagged script, `OP_SSRTX`, 0xbc).
+pub fn revocation_reservations(results: &[Value]) -> usize {
+    results
+        .iter()
+        .filter(|r| {
+            r["ok"]["inputs~r"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|i| i["pkscript"].as_str().is_some_and(|s| s.starts_with("bc")))
+            })
+        })
+        .count()
+}
+
+/// The number of selection records among `results` that chose at least one
+/// output (`wallet.select_inputs` or `wallet.reserve_outputs_for_amount`).
+pub fn nonempty_selections(results: &[Value]) -> usize {
+    results
+        .iter()
+        .filter(|r| {
+            let ok = &r["ok"];
+            ok["selection~r"]["inputs"]
+                .as_array()
+                .or_else(|| ok["inputs~r"].as_array())
+                .is_some_and(|a| !a.is_empty())
+        })
+        .count()
+}
+
+/// An output the selection generator credited: its transaction's label,
+/// index and value, for the outpoint arguments and the drawn amounts.
+struct Credited {
+    tx: String,
+    index: u64,
+    value: u64,
+    /// The account of the address it pays (0 for an output paying no
+    /// address of a BIP0044 account).
+    account: u64,
+    /// An output of a regular transaction or a coinbase, which a regular
+    /// transaction may spend (not a ticket's or a vote's).
+    regular: bool,
+}
+
+/// Where the selection generator records a transaction.
+#[derive(Clone, Copy)]
+enum Mining {
+    /// Unmined: it spends a credited output.
+    Never,
+    /// Mined into the tip three times in four, else unmined.
+    Usually,
+    /// Mined into the tip: a coinbase.
+    Always,
+}
+
+/// The selection generator's state while it builds the store.
+struct SelectGen<'r> {
+    rng: &'r mut SplitMix64,
+    ops: Vec<Value>,
+    /// BIP0044 accounts, and the last external and internal index each
+    /// has recorded.
+    synced: Vec<(u64, u64)>,
+    credited: Vec<Credited>,
+    /// Mined tickets not yet spent by a vote or revocation, with the
+    /// height each was mined at.
+    tickets: Vec<(String, u64)>,
+    /// The main chain tip's height.
+    tip: u64,
+    /// Credited outputs an unmined transaction already spends.
+    spent: BTreeSet<(String, u64)>,
+    txs: usize,
+    /// The height and account of the first round's revocation
+    /// ([`SelectGen::pinned_revocation`]).
+    revocation: Option<(u64, u64)>,
+}
+
+impl SelectGen<'_> {
+    fn below(&mut self, n: u64) -> u64 {
+        self.rng.below(n)
+    }
+
+    fn label(&mut self) -> String {
+        self.txs += 1;
+        format!("t{}", self.txs)
+    }
+
+    fn foreign(&mut self) -> Value {
+        json!({"tx": hex(&self.rng.bytes(32)), "index": self.below(4)})
+    }
+
+    /// A wallet address: an account, a branch, and an index at or below
+    /// the account's recorded one, or now and then up to three past it
+    /// (an address the address manager has not recorded). The account is
+    /// returned with it.
+    fn wallet_pay(&mut self) -> (Value, u64) {
+        let acct = self.below(self.synced.len() as u64);
+        let branch = self.below(4) / 3;
+        let (ext, int) = self.synced[usize::try_from(acct).expect("small")];
+        let last = if branch == 0 { ext } else { int };
+        let index = if self.below(8) == 0 {
+            last + 1 + self.below(3)
+        } else {
+            self.below(last + 1)
+        };
+        (
+            json!({"acct": acct, "branch": branch, "index": index}),
+            acct,
+        )
+    }
+
+    fn value(&mut self) -> u64 {
+        match self.below(6) {
+            0 => 0,
+            1 => 1 + self.below(100),
+            2 => [1000, 5000, 10_000, 100_000][usize::try_from(self.below(4)).expect("small")],
+            _ => 1 + self.below(200_000),
+        }
+    }
+
+    /// Records `tx` mined into the tip or unmined, as `mining` says, then
+    /// its credits: each `(index, account, value)`, with the account the
+    /// store records drawn wrong now and then. Returns whether it was
+    /// mined.
+    fn insert(
+        &mut self,
+        tx: &str,
+        mining: Mining,
+        regular: bool,
+        credits: &[(u64, u64, u64)],
+    ) -> bool {
+        let mined = match mining {
+            Mining::Never => false,
+            Mining::Usually => self.below(4) != 0,
+            Mining::Always => true,
+        };
+        if mined {
+            self.ops
+                .push(json!({"op": "store.insert_mined_tx", "tx": tx, "block": "tip"}));
+        } else {
+            self.ops
+                .push(json!({"op": "store.insert_mem_pool_tx", "tx": tx}));
+        }
+        for &(index, acct, value) in credits {
+            let account = if self.below(10) == 0 {
+                self.below(self.synced.len() as u64 + 1)
+            } else {
+                acct
+            };
+            let mut c =
+                json!({"op": "store.add_credit", "tx": tx, "index": index, "account": account});
+            if mined {
+                c["block"] = json!("tip");
+            }
+            if self.below(4) == 0 {
+                c["change"] = json!(self.below(2) == 0);
+            }
+            self.ops.push(c);
+            self.credited.push(Credited {
+                tx: tx.to_owned(),
+                index,
+                value,
+                account: acct,
+                regular,
+            });
+        }
+        mined
+    }
+
+    fn regular(&mut self) {
+        let label = self.label();
+        let mut inputs = vec![json!({"prev": self.foreign(), "value": 500_000})];
+        // Now and then it spends a credited output, unmined (so no spend
+        // chain is mined in one block).
+        let spend = if !self.credited.is_empty() && self.below(4) == 0 {
+            let i = usize::try_from(self.below(self.credited.len() as u64)).expect("small");
+            let c = &self.credited[i];
+            let key = (c.tx.clone(), c.index);
+            (c.regular && !self.spent.contains(&key)).then_some(key)
+        } else {
+            None
+        };
+        if let Some((tx, index)) = &spend {
+            inputs.push(json!({"prev": {"tx": tx, "index": index}, "value": 1000}));
+        }
+        let mut outputs = Vec::new();
+        let mut credits = Vec::new();
+        for i in 0..1 + self.below(5) {
+            let value = self.value();
+            let out = match self.below(20) {
+                0 | 1 => {
+                    json!({"value": value, "script": format!("76a914{}88ac", hex(&self.rng.bytes(20)))})
+                }
+                2 => json!({"value": value, "script": format!("21{PUB_KEY}ac")}),
+                3 => json!({"value": value, "script": format!("5121{PUB_KEY}51ae")}),
+                4 => json!({"value": value, "pay": {"ref": "s1"}}),
+                5 => json!({"value": 0, "opreturn": "0102"}),
+                _ => {
+                    let (pay, acct) = self.wallet_pay();
+                    credits.push((i, acct, value));
+                    json!({"value": value, "pay": pay})
+                }
+            };
+            if out.get("pay").is_none() && out.get("opreturn").is_none() && self.below(2) == 0 {
+                credits.push((i, 0, value));
+            }
+            outputs.push(out);
+        }
+        self.ops
+            .push(json!({"op": "tx.build", "label": label, "inputs": inputs, "outputs": outputs}));
+        let mining = if spend.is_none() {
+            Mining::Usually
+        } else {
+            Mining::Never
+        };
+        self.insert(&label, mining, true, &credits);
+        if let Some(key) = spend {
+            self.spent.insert(key);
+        }
+    }
+
+    /// A regular transaction mined into the tip with one output to a
+    /// recorded external address of account 0, credited to account 0: the
+    /// output each session's first selection is sure to find.
+    fn anchor(&mut self) {
+        let label = self.label();
+        let prev = self.foreign();
+        let value = 1 + self.below(100_000);
+        let index = self.below(self.synced[0].0 + 1);
+        self.ops.push(json!({"op": "tx.build", "label": label,
+            "inputs": [{"prev": prev, "value": 200_000}],
+            "outputs": [{"value": value, "pay": {"acct": 0, "branch": 0, "index": index}}]}));
+        self.ops
+            .push(json!({"op": "store.insert_mined_tx", "tx": label, "block": "tip"}));
+        self.ops
+            .push(json!({"op": "store.add_credit", "tx": label, "index": 0,
+            "account": 0, "block": "tip"}));
+        self.credited.push(Credited {
+            tx: label,
+            index: 0,
+            value,
+            account: 0,
+            regular: true,
+        });
+    }
+
+    fn coinbase(&mut self) {
+        let label = self.label();
+        let mut outputs = Vec::new();
+        let mut credits = Vec::new();
+        for i in 0..1 + self.below(2) {
+            let value = 1 + self.below(100_000);
+            let (pay, acct) = self.wallet_pay();
+            credits.push((i, acct, value));
+            outputs.push(json!({"value": value, "pay": pay}));
+        }
+        self.ops.push(json!({"op": "tx.build", "label": label,
+            "inputs": [{"prev": "coinbase", "value": 100_000, "script": hex(&self.rng.bytes(4))}],
+            "outputs": outputs}));
+        // Always mined: unmined coinbases would conflict over the null
+        // previous outpoint.
+        self.insert(&label, Mining::Always, true, &credits);
+    }
+
+    fn ticket(&mut self) {
+        let label = self.label();
+        let (pay, acct) = self.wallet_pay();
+        let (change, cacct) = self.wallet_pay();
+        let cvalue = self.below(300);
+        let prev = self.foreign();
+        self.ops.push(json!({"op": "tx.build", "label": label,
+        "inputs": [{"prev": prev, "value": 2300}],
+        "outputs": [
+            {"value": 2000, "pay": pay, "tag": "sstx"},
+            {"value": 0, "commitment": {"pay": pay, "amount": 2300}},
+            {"value": cvalue, "pay": change, "tag": "sstxchange"},
+        ]}));
+        if self.insert(
+            &label,
+            Mining::Usually,
+            false,
+            &[(0, acct, 2000), (2, cacct, cvalue)],
+        ) {
+            self.tickets.push((label, self.tip));
+        }
+    }
+
+    /// A vote or a revocation of a ticket mined below the tip, mined into
+    /// the tip.
+    fn stake_spend(&mut self, vote: bool) {
+        let Some(pos) = self.tickets.iter().position(|t| t.1 < self.tip) else {
+            return self.ticket();
+        };
+        let (ticket, _) = self.tickets.remove(pos);
+        let label = self.label();
+        let value = 1 + self.below(5000);
+        let (pay, acct) = if self.below(4) == 0 {
+            (json!({"ref": "s1"}), 0)
+        } else {
+            self.wallet_pay()
+        };
+        let prev = json!({"tx": ticket, "index": 0, "tree": 1});
+        let tx = if vote {
+            json!({"op": "tx.build", "label": label, "version": 1,
+            "inputs": [{"prev": "stakebase", "value": 300}, {"prev": prev, "value": 2000}],
+            "outputs": [
+                {"value": 0, "voteblock": "tip"},
+                {"value": 0, "votebits": "0100"},
+                {"value": value, "pay": pay, "tag": "ssgen"},
+            ]})
+        } else {
+            json!({"op": "tx.build", "label": label, "version": 2,
+                "inputs": [{"prev": prev, "value": 2000}],
+                "outputs": [{"value": value, "pay": pay, "tag": "ssrtx"}]})
+        };
+        self.ops.push(tx);
+        let index = if vote { 2 } else { 0 };
+        self.ops
+            .push(json!({"op": "store.insert_mined_tx", "tx": label, "block": "tip"}));
+        self.ops.push(
+            json!({"op": "store.add_credit", "tx": label, "index": index,
+            "account": acct, "block": "tip"}),
+        );
+        self.credited.push(Credited {
+            tx: label,
+            index,
+            value,
+            account: acct,
+            regular: false,
+        });
+    }
+
+    /// A revocation of a ticket the store does not hold, mined into the
+    /// tip, its one output paying a recorded address of a drawn BIP0044
+    /// account and credited to that account. Go's `findEligibleOutputs*`
+    /// take a revocation's output only past coinbase maturity
+    /// (wallet/createtx.go:1875-1878 at the pin) and only when its address
+    /// is recorded for the account asked for (:1900): this one is, so
+    /// each session's reservation of that account's every eligible output
+    /// tells the rule apart on each side of the boundary, which the last
+    /// round's tip reaches.
+    fn pinned_revocation(&mut self) {
+        let label = self.label();
+        let acct = self.below(self.synced.len() as u64);
+        let branch = self.below(2);
+        let (ext, int) = self.synced[usize::try_from(acct).expect("small")];
+        let index = self.below(if branch == 0 { ext } else { int } + 1);
+        let value = 1 + self.below(5000);
+        let prev = json!({"tx": hex(&self.rng.bytes(32)), "index": 0, "tree": 1});
+        self.ops
+            .push(json!({"op": "tx.build", "label": label, "version": 2,
+            "inputs": [{"prev": prev, "value": 2000}],
+            "outputs": [{"value": value,
+                "pay": {"acct": acct, "branch": branch, "index": index}, "tag": "ssrtx"}]}));
+        self.ops
+            .push(json!({"op": "store.insert_mined_tx", "tx": label, "block": "tip"}));
+        self.ops
+            .push(json!({"op": "store.add_credit", "tx": label, "index": 0,
+            "account": acct, "block": "tip"}));
+        self.credited.push(Credited {
+            tx: label,
+            index: 0,
+            value,
+            account: acct,
+            regular: false,
+        });
+        self.revocation = Some((self.tip, acct));
+    }
+
+    /// An amount for a selection from `account`: 0, -1, small, a sum of
+    /// the outputs credited to addresses of that account (all of them, or
+    /// a subset exactly or one atom more), or out of reach.
+    fn amount(&mut self, account: u64) -> i64 {
+        let total: u64 = self
+            .credited
+            .iter()
+            .filter(|c| c.account == account)
+            .map(|c| c.value)
+            .sum();
+        let a = match self.below(10) {
+            0 => 0,
+            1 => {
+                return if self.below(3) == 0 { -1 } else { 1 };
+            }
+            2 => 1 + self.below(5000),
+            3 => 1_000_000_000_000,
+            4 => total,
+            _ => {
+                let mut sum = 0;
+                for c in self.credited.iter().filter(|c| c.account == account) {
+                    if self.rng.below(3) == 0 {
+                        sum += c.value;
+                    }
+                }
+                sum + self.below(2)
+            }
+        };
+        i64::try_from(a).unwrap_or(i64::MAX)
+    }
+
+    fn outpoint(&mut self) -> Value {
+        if self.credited.is_empty() || self.below(10) == 0 {
+            return json!({"tx": hex(&self.rng.bytes(32)), "index": 0});
+        }
+        let i = usize::try_from(self.below(self.credited.len() as u64)).expect("small");
+        let c = &self.credited[i];
+        let (tx, index) = (c.tx.clone(), c.index);
+        if self.below(3) == 0 {
+            json!({"tx": tx, "index": index, "tree": 1})
+        } else {
+            json!({"tx": tx, "index": index})
+        }
+    }
+}
+
+/// The public key of the imported multisig script `s1`, also written as a
+/// P2PK output and a bare multisig output.
+const PUB_KEY: &str = "02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
+
+/// A generated wallet selection script for `id` (ADR-0002, addendum "The
+/// wallet's input selection"): a seed's wallet with one to three BIP0044
+/// accounts (addresses recorded up to a drawn index on each branch) and an
+/// imported multisig script; then two or three rounds, each extending the
+/// main chain by a drawn count (1, around the network's coinbase maturity,
+/// or a few blocks), building and recording a regular transaction paying a
+/// recorded address of account 0, mined (the anchor), then regular
+/// transactions (wallet,
+/// foreign P2PKH, P2PK, bare multisig, P2SH and null data outputs, the
+/// wallet's now and then past its recorded addresses, some spending a
+/// credited output unmined), coinbases, tickets, and votes and revocations
+/// of tickets mined below the tip (now and then paying the imported script
+/// under the stake tag), mined into the tip or unmined, each output
+/// credited, its recorded account now and then another; in the first
+/// round also a revocation paying a recorded address of a drawn account
+/// (the last round's tip is lifted, when the drawn count falls short, to
+/// the revocation's height plus coinbase maturity, where Go first takes
+/// it); and a wallet
+/// session of [`WALLET_SELECT_OPS`] with drawn arguments: amounts and
+/// targets of 0, -1, small, exact sums of credited outputs and one atom
+/// past them, the credited total and out of reach; accounts of the wallet,
+/// the imported account and accounts that do not exist; minimum
+/// confirmations around the maturities, 0 and -1; outpoints of credited
+/// outputs to lock and unlock. The session opens with a selection of every
+/// unspent output of account 0 at no confirmations, which finds the
+/// anchor at least, then reserves every eligible output of the
+/// revocation's account at one confirmation and clears the lock set
+/// (the last session's reservation takes the revocation, every earlier
+/// one leaves it out). Each selection carries its own `rand` key
+/// but now and then, right after another selection, continues its stream.
+/// Each session ends by listing every account's locked outpoints. The
+/// network is forced by the script's id, as [`generate_wallet_lock`]'s.
+pub fn generate_wallet_select(rng: &mut SplitMix64, id: usize) -> Value {
+    let network = WALLET_GEN_NETWORKS[id % 4];
+    let params = match network {
+        "mainnet" => dcroxide_chaincfg::mainnet_params(),
+        "testnet3" => dcroxide_chaincfg::testnet3_params(),
+        "regnet" => dcroxide_chaincfg::regnet_params(),
+        _ => dcroxide_chaincfg::simnet_params(),
+    };
+    let cm = u64::from(params.coinbase_maturity);
+    let seed = rng.bytes(32);
+    let mut g = SelectGen {
+        rng,
+        ops: Vec::new(),
+        synced: Vec::new(),
+        credited: Vec::new(),
+        tickets: Vec::new(),
+        tip: 0,
+        spent: BTreeSet::new(),
+        txs: 0,
+        revocation: None,
+    };
+    g.ops.push(json!({"op": "mgr.unlock", "pass": "private"}));
+    let accounts = 1 + g.below(3);
+    for name in ["second", "third"]
+        .iter()
+        .take(usize::try_from(accounts - 1).expect("small"))
+    {
+        g.ops.push(json!({"op": "mgr.new_account", "name": name}));
+    }
+    g.ops.push(
+        json!({"op": "mgr.import_script", "script": format!("5121{PUB_KEY}51ae"), "label": "s1"}),
+    );
+    for acct in 0..accounts {
+        let ext = 2 + g.below(8);
+        let int = g.below(4);
+        g.ops.push(json!({"op": "mgr.sync_account_to_addr_index", "account": acct, "index": ext, "branch": 0}));
+        g.ops.push(json!({"op": "mgr.sync_account_to_addr_index", "account": acct, "index": int, "branch": 1}));
+        g.synced.push((ext, int));
+    }
+    g.ops.push(json!({"op": "mgr.lock"}));
+    let names = ["default", "second", "third", "imported", "missing"];
+    let rounds = 2 + g.below(2);
+    for round in 0..rounds {
+        let mut count = match g.below(6) {
+            0 | 1 => 1,
+            2 => cm - 1,
+            3 => cm,
+            4 => cm + 1,
+            _ => 2 + g.below(5),
+        };
+        // The last round's tip is at least the first round's revocation
+        // height plus coinbase maturity, where Go first takes it.
+        if round + 1 == rounds
+            && let Some((height, _)) = g.revocation
+        {
+            count = count.max((height + cm).saturating_sub(g.tip));
+        }
+        g.tip += count;
+        if count == 1 {
+            g.ops.push(json!({"op": "store.extend_main_chain"}));
+        } else {
+            g.ops
+                .push(json!({"op": "store.extend_main_chain", "count": count}));
+        }
+        g.anchor();
+        if round == 0 {
+            g.pinned_revocation();
+        }
+        for _ in 0..1 + g.below(5) {
+            match g.below(8) {
+                0..=2 => g.regular(),
+                3 => g.coinbase(),
+                4 => g.ticket(),
+                5 => g.stake_spend(true),
+                6 => g.stake_spend(false),
+                _ => g.regular(),
+            }
+        }
+        g.ops.push(json!({"op": "wallet.open"}));
+        // Every unspent output of account 0 at no confirmations: the
+        // round's anchor among them.
+        let key = hex(&g.rng.bytes(32));
+        g.ops.push(
+            json!({"op": "wallet.select_inputs", "target": 0, "account": 0,
+            "minconf": 0, "rand": key}),
+        );
+        // Every eligible output of the revocation's account at one
+        // confirmation (amount 0: the scan alone), then the lock set
+        // cleared again: the revocation is left out at every session but
+        // the last, which takes it.
+        let (_, rv_acct) = g.revocation.expect("the first round's revocation");
+        let key = hex(&g.rng.bytes(32));
+        g.ops.push(
+            json!({"op": "wallet.reserve_outputs_for_amount", "account": rv_acct,
+            "amount": 0, "minconf": 1, "rand": key}),
+        );
+        g.ops.push(json!({"op": "wallet.reset_locked_outpoints"}));
+        let mut last_random = false;
+        let cmi = i64::try_from(cm).expect("small");
+        for _ in 0..4 + g.below(10) {
+            let op = *pick(g.rng, WALLET_SELECT_OPS);
+            let random = op.starts_with("wallet.select") || op.starts_with("wallet.reserve");
+            let mut v = match op {
+                "wallet.select_inputs" | "wallet.reserve_outputs_for_amount" => {
+                    let account = match g.below(10) {
+                        0 => 0x7FFF_FFFF,
+                        1 => accounts,
+                        _ => g.below(accounts),
+                    };
+                    let min_conf = match g.below(10) {
+                        0 => 0,
+                        1 => -1,
+                        2 => 2,
+                        3 => cmi,
+                        4 => cmi + 1,
+                        5 => 1 + i64::try_from(g.below(g.tip + 2)).expect("small"),
+                        _ => 1,
+                    };
+                    let amount = g.amount(account);
+                    if op == "wallet.select_inputs" {
+                        json!({"op": op, "target": amount, "account": account, "minconf": min_conf})
+                    } else {
+                        json!({"op": op, "amount": amount, "account": account, "minconf": min_conf})
+                    }
+                }
+                "wallet.lock_outpoint" | "wallet.unlock_outpoint" => {
+                    json!({"op": op, "outpoint": g.outpoint()})
+                }
+                "wallet.locked_outpoints" => {
+                    let n = *pick(g.rng, &names);
+                    json!({"op": op, "account": n})
+                }
+                _ => json!({"op": op}),
+            };
+            if random && !(last_random && g.below(4) == 0) {
+                v["rand"] = json!(hex(&g.rng.bytes(32)));
+            }
+            last_random = random;
+            g.ops.push(v);
+        }
+        g.ops
+            .push(json!({"op": "wallet.locked_outpoints", "account": "*"}));
+        g.ops.push(json!({"op": "wallet.close"}));
+    }
+    let ops = std::mem::take(&mut g.ops);
+    json!({
+        "format": "purse-opscript 1",
+        "name": format!("generated wallet selection {id}"),
+        "setup": {
+            "network": network,
+            "seed": hex(&seed),
+            "pubpass": "public",
+            "privpass": "private",
+            "rand": hex(&g.rng.bytes(32)),
+            "clock": 1_795_800_000,
+        },
+        "ops": ops,
+    })
+}

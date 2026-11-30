@@ -441,7 +441,7 @@ impl Wallet {
         })
     }
 
-    fn outpoints(&self) -> MutexGuard<'_, HashSet<(Hash, u32)>> {
+    pub(crate) fn outpoints(&self) -> MutexGuard<'_, HashSet<(Hash, u32)>> {
         self.locked_outpoints
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

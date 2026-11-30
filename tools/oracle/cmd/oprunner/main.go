@@ -98,6 +98,10 @@
 //	                                                                           under the operation's
 //	                                                                           "rand" key when given
 //	shuffle of remaining keys              txmined.go:3169                     the same
+//	random UTXO tries and the shuffle of   wallet/createtx.go:1916, 1957, from  the same, restarted
+//	  the scan in ReserveOutputsForAmount    wallet.reserve_outputs_for_amount  under the operation's
+//	  (findEligibleOutputsAmount); the                                          "rand" key when given
+//	  store's selection in SelectInputs      wallet.select_inputs
 //	address add time, manager creation     addressdb.go:1360, 1375, 1390, 1683 seam.Now (setup.clock)
 //	transaction store creation date        txdb.go:2181                        seam.Now
 //	address add time written in a wallet   addressdb.go:1360, from the         seam.Now
@@ -120,14 +124,15 @@
 // No other source is reached: hdkeychain.GenerateSeed (operating system
 // randomness) is never called, since scripts supply the seed; of the wallet
 // package only opening, address issuance, the configuration, the lock
-// state and the outpoint locks are in the vocabulary: opening draws its
-// Manager's passphrase-hasher key and the hasher key of each account with
-// a passphrase of its own, which it loads for the address buffers, so the
-// account locks find every account cached; the rest draw nothing (the
-// package's other draws, coin selection shuffles, change position and
-// jitter, are outside it). The stream and the seam are process-global; the
-// runner executes one script at a time on one goroutine, so the order of
-// draws is the order of the operations.
+// state, the outpoint locks, signing and input selection are in the
+// vocabulary: opening draws its Manager's passphrase-hasher key and the
+// hasher key of each account with a passphrase of its own, which it loads
+// for the address buffers, so the account locks find every account cached;
+// input selection draws RandomUTXO's tries and the shuffles, as the store's
+// selection does; the rest draw nothing (the package's other draws, the
+// change position and jitter, are outside it). The stream and the seam are
+// process-global; the runner executes one script at a time on one
+// goroutine, so the order of draws is the order of the operations.
 //
 // # Coverage
 //
@@ -269,6 +274,9 @@
 //	  SignHashes, SignMessage,               wallet.sign_hashes, wallet.sign_message,
 //	  VerifyMessage, AccountXpub (derived    wallet.verify_message; no draw (RFC 6979)
 //	  addresses in a session)
+//	Wallet.SelectInputs,                   wallet.select_inputs,
+//	  ReserveOutputsForAmount                wallet.reserve_outputs_for_amount
+//	                                         (ops_wallet_select.go; rand?)
 //
 // Not covered, and why:
 //

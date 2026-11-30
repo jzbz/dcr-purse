@@ -254,10 +254,16 @@ pub fn check_wallet_draws(what: &str, script: &Value, go: &[Value], rust: &[Valu
     }
 }
 
-/// The transaction store's operations that draw from the random stream,
+/// The operations that draw from the transaction store's random stream,
 /// whose records the Rust runner makes equal to Go's, `~r` values and
-/// `drawn` included (`runner.rs`).
-pub const RANDOM_OPS: &[&str] = &["store.random_utxo", "store.select_inputs"];
+/// `drawn` included (`runner.rs`): the store's random selections and the
+/// wallet session's (`runner/walletops.rs`).
+pub const RANDOM_OPS: &[&str] = &[
+    "store.random_utxo",
+    "store.select_inputs",
+    "wallet.select_inputs",
+    "wallet.reserve_outputs_for_amount",
+];
 
 /// The lines of `section` under the masked observable profile, keeping
 /// only `types` when given.

@@ -20,6 +20,10 @@ dcroxide-dcrec.workspace = true
 # Block and transaction hashes: the outpoint lock set's keys and the
 # NetworkBackend's arguments.
 dcroxide-chainhash.workspace = true
+# The generator selection draws from (`rand::Prng`, dcrd's `crypto/rand`),
+# bridged to the store's random source. Already in the graph through
+# purse-udb, with the same feature.
+dcroxide-crypto = { workspace = true, features = ["rand"] }
 # The version 2 committed filter a NetworkBackend's `CFiltersV2` returns
 # (`gcs.FilterV2`). Default features off, as purse-udb takes it.
 dcroxide-gcs.workspace = true
@@ -38,6 +42,12 @@ dcroxide-wire.workspace = true
 purse-dcrutil.workspace = true
 # Op/Kind and the rendering of every error the wallet returns (ADR-0011).
 purse-errors.workspace = true
+# The signing loop's `SecretsSource` trait, which the wallet's secrets
+# sources implement, and its bridge to dcroxide's `sign_tx_output`
+# (`sign_tx_input`) that `SignTransaction` signs each input with; and
+# `InputDetail`, the answer of `SelectInputs` (the store's input
+# source's). Already in the graph through purse-udb.
+purse-txauthor.workspace = true
 # `Create`'s seed-length check and random seed (hdkeychain's
 # `MinSeedBytes`, `MaxSeedBytes`, `RecommendedSeedLen`, `GenerateSeed`
 # and `ErrInvalidSeedLen`). Already in the graph through purse-udb, with
@@ -52,11 +62,6 @@ purse-store = { path = "../purse-store" }
 # The address manager and the transaction store (dcrwallet's
 # `wallet/udb`), and wallet creation (`Initialize`, `InitializeWatchOnly`).
 purse-udb = { path = "../purse-udb" }
-# The signing loop's `SecretsSource` trait, which the wallet's secrets
-# sources implement, and its bridge to dcroxide's `sign_tx_output`
-# (`sign_tx_input`) that `SignTransaction` signs each input with. Already
-# in the graph through purse-udb.
-purse-txauthor.workspace = true
 # The key bytes CreateSignature and signP2PKHMsgTx copy out of the address
 # manager are wiped on drop (the copies SignTransaction and the secrets
 # sources hand purse-txauthor are wiped there). Already in the graph

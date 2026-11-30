@@ -156,7 +156,8 @@
 //! `SKIPPED`, with a reason each), but `15-rollback-bookkeeping`, which
 //! `tests/groups.rs` and `tests/frozen.rs` pin. Its `19-wallet-lock` runs
 //! the wallet session's lock operations below, whole, and its
-//! `20-wallet-sign` the signing operations (`tests/wallet_sign.rs`), whole.
+//! `20-wallet-sign` the signing operations (`tests/wallet_sign.rs`), whole,
+//! and its `21-wallet-select` the input selection operations, whole.
 //!
 //! The wallet session's configuration, lock state and outpoint locks
 //! (ADR-0002, addendum of 2026-11-29; `purse-wallet` under the Rust
@@ -166,6 +167,16 @@
 //! `PURSE_UDB_WALLET_SCRIPTS`), every record and export equal;
 //! `wallet_lock_inherits_lock_all` pins `purse-wallet`'s inherited QK-0160
 //! divergence, which the generated scripts never draw.
+//!
+//! The wallet session's input selection (ADR-0002, addendum "The wallet's
+//! input selection"; `purse-wallet`'s `select` module) runs as the
+//! hand-written scripts `65` to `68` (the four networks) and as generated
+//! scripts (`support::walletgen`, `generate_wallet_select`,
+//! `generated_wallet_select_scripts_match_go`,
+//! `PURSE_UDB_WALLET_SELECT_SCRIPTS`), every record equal with the
+//! selections' `~r` values and `drawn` compared exactly;
+//! `a_transaction_mined_twice_and_rolled_back_is_reserved_twice` runs
+//! QK-0798 in QK-0781's store state.
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -199,6 +210,9 @@ use support::txgen::{
     generate_txstore_credits, generate_txstore_select, group_txstore,
 };
 use support::walletgen::{WALLET_GEN_OPS, generate_wallet_lock, stake_tree_reports};
+use support::walletgen::{
+    WALLET_SELECT_OPS, generate_wallet_select, nonempty_selections, revocation_reservations,
+};
 
 #[test]
 fn hand_written_scripts_match_go() {
@@ -233,7 +247,7 @@ fn hand_written_scripts_match_go() {
 #[test]
 fn go_corpus_scripts_match_go() {
     let corpus = go_corpus();
-    assert_eq!(corpus.len(), 20, "the Phase 0 Go corpus");
+    assert_eq!(corpus.len(), 21, "the Phase 0 Go corpus");
     for s in SKIPPED {
         assert!(
             corpus.iter().any(|(n, _)| n == s.name),
@@ -290,7 +304,7 @@ fn go_corpus_scripts_match_go() {
     );
     assert_eq!(whole + SKIPPED.len(), corpus.len());
     // The counts PARITY.md and ADR-0002 record.
-    assert_eq!((whole, ops, before), (15, 653, 69), "Go corpus counts");
+    assert_eq!((whole, ops, before), (16, 748, 69), "Go corpus counts");
 }
 
 /// [`support::compare::differential`] for a script whose final exports
@@ -1543,6 +1557,90 @@ fn generated_wallet_lock_scripts_match_go() {
         for op in WALLET_GEN_OPS {
             assert!(seen.contains_key(*op), "{op} never drawn");
         }
+    }
+}
+
+/// The wallet session's input selection against Go (ADR-0002, addendum
+/// "The wallet's input selection"): generated scripts
+/// (`support::walletgen`, `generate_wallet_select`,
+/// `PURSE_UDB_WALLET_SELECT_SCRIPTS`, default 8) on the four networks in
+/// turn, every record and export equal, the selections' `~r` values and
+/// bytes drawn exactly (`check_record`, `RANDOM_OPS`), every drawn
+/// session operation run at least once and some selection refused for an
+/// insufficient balance over the default count, every script choosing
+/// at least one output, and every script reserving a matured revocation's
+/// output at least once (its revocation-maturity rule is then told apart
+/// against Go, wallet/createtx.go:1875-1878 at the pin).
+#[test]
+fn generated_wallet_select_scripts_match_go() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let count: usize = std::env::var("PURSE_UDB_WALLET_SELECT_SCRIPTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let mut rng = SplitMix64::from_env("purse-udb-wallet-select-generated");
+    let mut ops = 0;
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut errors: BTreeMap<String, usize> = BTreeMap::new();
+    let mut networks: BTreeMap<String, usize> = BTreeMap::new();
+    let mut chosen = 0;
+    let mut revocations = 0;
+    let mut drawn = 0;
+    for id in 0..count {
+        let script = generate_wallet_select(&mut rng, id);
+        let results = differential(
+            &mut o,
+            &format!("generated wallet selection {id}: {script}"),
+            &script,
+        );
+        ops += results.len();
+        let n = nonempty_selections(&results);
+        assert!(n >= 1, "generated wallet selection {id}: no output chosen");
+        chosen += n;
+        let rv = revocation_reservations(&results);
+        assert!(
+            rv >= 1,
+            "generated wallet selection {id}: no reservation took the revocation"
+        );
+        revocations += rv;
+        *networks
+            .entry(
+                script["setup"]["network"]
+                    .as_str()
+                    .expect("network")
+                    .to_owned(),
+            )
+            .or_default() += 1;
+        for r in &results {
+            let op = r["op"].as_str().expect("op").to_owned();
+            if let Some(e) = r.get("err") {
+                *errors
+                    .entry(format!("{op} {}", e["kind"].as_str().unwrap_or_default()))
+                    .or_default() += 1;
+            }
+            if op.starts_with("wallet.select") || op.starts_with("wallet.reserve") {
+                drawn += r["drawn"].as_u64().unwrap_or(0);
+            }
+            *seen.entry(op).or_default() += 1;
+        }
+    }
+    eprintln!(
+        "{count} generated wallet selection scripts, {ops} operations equal; networks \
+         {networks:?}; by operation {seen:?}; errors {errors:?}; {chosen} selections chose \
+         outputs; {revocations} reservations took a revocation; {drawn} bytes drawn by the \
+         selections"
+    );
+    if count >= 8 {
+        assert_eq!(networks.len(), 4, "all four networks");
+        for op in WALLET_SELECT_OPS {
+            assert!(seen.contains_key(*op), "{op} never drawn");
+        }
+        assert!(
+            errors.contains_key("wallet.reserve_outputs_for_amount InsufficientBalance"),
+            "no insufficient balance drawn"
+        );
     }
 }
 
@@ -2908,6 +3006,111 @@ fn a_transaction_mined_twice_and_rolled_back_is_listed_counted_and_selected_twic
         (json!(5000), vec![t.clone()]),
         "{}",
         go[13]
+    );
+}
+
+/// QK-0798 in QK-0781's state, through the wallet session (reproduced):
+/// the store sequence of
+/// `a_transaction_mined_twice_and_rolled_back_is_listed_counted_and_selected_twice`
+/// (a transaction paying a recorded address of account 0 5,000 atoms,
+/// mined in blocks 1 and 2 with its credit at block 1, block 2 rolled
+/// back, then an unmined credit of the output), after which
+/// `UnspentOutputs` lists the outpoint twice. With no confirmation
+/// required, `ReserveOutputsForAmount` takes it twice for a 6,000-atom
+/// target and for an amount of 0 (`findEligibleOutputsAmount`'s scan
+/// keeps no record of the outpoints it took, wallet/createtx.go:1950-1981
+/// at the pin), locking the one outpoint; 10,001 atoms are out of reach;
+/// at one confirmation nothing is eligible; `SelectInputs` selects it
+/// twice too (QK-0781). Every record, the bytes drawn included, and the
+/// final exports are equal; Go's results are pinned.
+#[test]
+fn a_transaction_mined_twice_and_rolled_back_is_reserved_twice() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000";
+    let script = json!({
+        "format": "purse-opscript 1",
+        "name": "QK-0798: reserved twice",
+        "setup": {"network": "simnet", "seed": "000102030405060708090a0b0c0d0e0f",
+                  "pubpass": "public", "privpass": "private",
+                  "rand": "3737373737373737373737373737373737373737373737373737373737373737",
+                  "clock": 1_795_300_000},
+        "ops": [
+            {"op": "mgr.unlock", "pass": "private"},
+            {"op": "mgr.sync_account_to_addr_index", "account": 0, "index": 3, "branch": 0},
+            {"op": "mgr.lock"},
+            {"op": "store.extend_main_chain", "label": "b1"},
+            {"op": "store.extend_main_chain", "label": "b2"},
+            // 5
+            {"op": "tx.build", "label": "t",
+             "inputs": [{"prev": {"tx": "1111111111111111111111111111111111111111111111111111111111111111", "index": 0}, "value": 6000}],
+             "outputs": [{"value": 5000, "pay": {"acct": 0, "branch": 0, "index": 0}}]},
+            {"op": "store.insert_mined_tx", "tx": "t", "block": "b1"},
+            {"op": "store.add_credit", "tx": "t", "index": 0, "account": 0, "block": "b1"},
+            {"op": "store.insert_mined_tx", "tx": "t", "block": "b2"},
+            {"op": "store.rollback", "height": 2},
+            {"op": "store.add_credit", "tx": "t", "index": 0, "account": 0},
+            {"op": "wallet.open"},
+            // 12, 13: 6,000 atoms, and the one outpoint locked.
+            {"op": "wallet.reserve_outputs_for_amount", "account": 0, "amount": 6000,
+             "minconf": 0, "rand": zero},
+            {"op": "wallet.locked_outpoints", "account": "*"},
+            {"op": "wallet.reset_locked_outpoints"},
+            // 15: every eligible output.
+            {"op": "wallet.reserve_outputs_for_amount", "account": 0, "amount": 0,
+             "minconf": 0, "rand": zero},
+            {"op": "wallet.reset_locked_outpoints"},
+            // 17: out of reach; 18: one confirmation.
+            {"op": "wallet.reserve_outputs_for_amount", "account": 0, "amount": 10001,
+             "minconf": 0, "rand": zero},
+            {"op": "wallet.reserve_outputs_for_amount", "account": 0, "amount": 0,
+             "minconf": 1, "rand": zero},
+            // 19: the store's input source.
+            {"op": "wallet.select_inputs", "target": 0, "account": 0, "minconf": 0,
+             "rand": zero},
+            {"op": "wallet.close"},
+        ],
+    });
+    let go = differential(&mut o, "QK-0798: reserved twice", &script);
+    let t = go[5]["ok"]["hash"].as_str().expect("t's hash").to_owned();
+    let reserved = |r: &Value| {
+        r["ok"]["inputs~r"]
+            .as_array()
+            .expect("inputs")
+            .iter()
+            .map(|i| {
+                (
+                    i["outpoint"]["hash"].as_str().expect("hash").to_owned(),
+                    i["outpoint"]["index"].clone(),
+                    i["value"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let once = (t.clone(), json!(0), json!(5000));
+    let twice = vec![once.clone(), once];
+    assert_eq!(reserved(&go[12]), twice, "6,000 atoms: {}", go[12]);
+    assert_eq!(
+        go[13]["ok"].as_array().map(Vec::len),
+        Some(1),
+        "one outpoint locked: {}",
+        go[13]
+    );
+    assert_eq!(reserved(&go[15]), twice, "amount 0: {}", go[15]);
+    assert_eq!(
+        go[17]["err"]["kind"], "InsufficientBalance",
+        "10,001 atoms: {}",
+        go[17]
+    );
+    assert_eq!(reserved(&go[18]), vec![], "minconf 1: {}", go[18]);
+    let sel = &go[19]["ok"]["selection~r"];
+    assert_eq!(sel["amount"], json!(10000), "{}", go[19]);
+    assert_eq!(
+        sel["inputs"].as_array().map(Vec::len),
+        Some(2),
+        "{}",
+        go[19]
     );
 }
 

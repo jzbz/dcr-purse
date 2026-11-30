@@ -28,6 +28,13 @@
 //! ([`purse_wallet::LockEvent::message`]), which Go's runner reads from the
 //! wallet package's logger.
 //!
+//! `wallet.select_inputs` and `wallet.reserve_outputs_for_amount` (ADR-0002,
+//! addendum "The wallet's input selection"; Go's `ops_wallet_select.go`)
+//! draw from the transaction store's stream as the random store operations
+//! do: dcrd's generator keyed by their `rand` argument, or, without one,
+//! the stream the last random operation left when nothing has drawn since
+//! (`txops.rs`), so their `~r` values and `drawn` are Go's exactly.
+//!
 //! The address issuance operations (`wallet.new_external_address`,
 //! `wallet.new_internal_address`, `wallet.branch_next_indexes`) come with
 //! the address buffers (brief Phase 4, P3); the runner refuses them as it
@@ -39,11 +46,12 @@ use purse_dcrutil::Amount;
 use purse_errors::AnyError;
 use purse_snacl::Limits;
 use purse_store::Hash32;
+use purse_testutil::hex;
 use purse_testutil::serde_json::{Value, json};
 use purse_udb::Manager;
 use purse_wallet::{Config, LockEvent, ScriptedBackend, Wallet};
 
-use super::txops::hs;
+use super::txops::{Stream, hs, outpoint_value};
 use super::{Args, OpResult, Runner, fault, source};
 
 /// This module's operations, `wallet.open` and `wallet.close` included.
@@ -67,7 +75,46 @@ pub const WALLET_OPS: &[&str] = &[
     "wallet.locked_outpoint",
     "wallet.reset_locked_outpoints",
     "wallet.locked_outpoints",
+    "wallet.select_inputs",
+    "wallet.reserve_outputs_for_amount",
 ];
+
+/// The session operations after which the transaction store's stream
+/// still stands where Go's does: those that draw nothing in Go (ADR-0002,
+/// addendum "The wallet's configuration, lock state and outpoint locks",
+/// "Draws": of that addendum's operations only `wallet.open` draws) and the
+/// two selections, which draw from that stream on both sides. `wallet.open`
+/// and `wallet.close` draw from the address manager's stream and are not
+/// listed, nor is any operation a later slice adds until its draws are
+/// known.
+const STREAM_NEUTRAL: &[&str] = &[
+    "wallet.relay_fee",
+    "wallet.set_relay_fee",
+    "wallet.allows_high_fees",
+    "wallet.gap_limit",
+    "wallet.initial_height",
+    "wallet.watching_only",
+    "wallet.network_backend",
+    "wallet.unlock",
+    "wallet.lock",
+    "wallet.locked",
+    "wallet.unlock_account",
+    "wallet.lock_account",
+    "wallet.lock_outpoint",
+    "wallet.unlock_outpoint",
+    "wallet.locked_outpoint",
+    "wallet.reset_locked_outpoints",
+    "wallet.locked_outpoints",
+    "wallet.select_inputs",
+    "wallet.reserve_outputs_for_amount",
+];
+
+/// Whether the transaction store's stream still stands where Go's does
+/// after `name` ([`STREAM_NEUTRAL`]), so a random operation without `rand`
+/// may continue it.
+pub fn keeps_stream(name: &str) -> bool {
+    STREAM_NEUTRAL.contains(&name)
+}
 
 /// Whether `name` is one of this module's operations.
 pub fn handles(name: &str) -> bool {
@@ -231,11 +278,79 @@ impl Runner {
         })
     }
 
+    /// `wallet.select_inputs` and `wallet.reserve_outputs_for_amount`, Go's
+    /// `walletSelectInputs` and `walletReserveOutputsForAmount`: the
+    /// arguments are read (script faults first), then the stream is taken
+    /// and the wallet draws from it, every byte added to `drawn`.
+    fn wallet_select(&mut self, a: &Args<'_>) -> Result<OpResult, String> {
+        let reserve = a.op == "wallet.reserve_outputs_for_amount";
+        let amount = if reserve {
+            a.check(&["account", "amount", "minconf", "rand"])?;
+            a.i64("amount")?
+        } else {
+            a.check(&["target", "account", "minconf", "rand"])?;
+            a.i64("target")?
+        };
+        let account = a.u32("account")?;
+        let min_conf = i32::try_from(a.i64("minconf")?)
+            .map_err(|_| fault(format!("{}: argument \"minconf\" out of range", a.op)))?;
+        let mut prng = self.take_stream(a)?;
+        let drawn = Arc::clone(&self.drawn);
+        let mut s = Stream {
+            prng: &mut prng,
+            drawn: &drawn,
+        };
+        let wallet = &self.session.as_ref().expect("a wallet session").wallet;
+        let r = if reserve {
+            wallet
+                .reserve_outputs_for_amount(account, Amount(amount), min_conf, &mut s)
+                .map(|got| {
+                    let inputs: Vec<Value> = got
+                        .iter()
+                        .map(|i| {
+                            json!({
+                                "outpoint": outpoint_value(&i.outpoint),
+                                "value": i.prev_out.value,
+                                "version": i.prev_out.version,
+                                "pkscript": hex(&i.prev_out.pk_script),
+                            })
+                        })
+                        .collect();
+                    json!({"inputs~r": inputs})
+                })
+        } else {
+            wallet
+                .select_inputs(Amount(amount), account, min_conf, &mut s)
+                .map(|d| {
+                    let inputs: Vec<Value> = d
+                        .inputs
+                        .iter()
+                        .zip(&d.scripts)
+                        .zip(&d.redeem_script_sizes)
+                        .map(|((input, script), size)| {
+                            json!({
+                                "outpoint": outpoint_value(&input.previous_out_point),
+                                "value": input.value_in,
+                                "script": hex(script),
+                                "redeemsize": size,
+                            })
+                        })
+                        .collect();
+                    json!({"selection~r": {"amount": d.amount.0, "inputs": inputs}})
+                })
+        };
+        self.put_stream(prng);
+        Ok(r)
+    }
+
     /// Runs one operation of the wallet session.
     pub(super) fn wallet_op(&mut self, a: &Args<'_>) -> Result<OpResult, String> {
         let ok_null = |r: Result<(), AnyError>| r.map(|()| Value::Null);
         Ok(match a.op {
             "wallet.open" => return self.wallet_open(a),
+            "wallet.select_inputs" | "wallet.reserve_outputs_for_amount" => {
+                return self.wallet_select(a);
+            }
             "wallet.close" => return self.wallet_close(a),
             "wallet.relay_fee" => {
                 a.check(&[])?;

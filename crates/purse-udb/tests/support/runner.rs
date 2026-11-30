@@ -42,7 +42,9 @@
 //! differential compares exports under the masked profile.
 //!
 //! The transaction store's random operations (`store.random_utxo`,
-//! `store.select_inputs`) are the exception: they draw from dcrd's
+//! `store.select_inputs`) and the wallet session's selections
+//! (`wallet.select_inputs`, `wallet.reserve_outputs_for_amount`, which draw
+//! from the same stream) are the exception: they draw from dcrd's
 //! generator keyed by their `rand` argument, which restarts Go's stream
 //! under the same key (ADR-0002 section 2), so their `~r` results and
 //! their `drawn` are Go's exactly. Without `rand` such an operation
@@ -256,6 +258,8 @@ pub const SUPPORTED: &[&str] = &[
     "wallet.sign_hashes",
     "wallet.sign_message",
     "wallet.verify_message",
+    "wallet.select_inputs",
+    "wallet.reserve_outputs_for_amount",
 ];
 
 /// The `@exporter` meta of this runner's exports.
@@ -758,10 +762,13 @@ impl Runner {
         walletops::session_allows(self.session.is_some(), &name)?;
         // Go's address manager, runtime and wallet operations may draw from
         // the injected stream; the runner's draw from another, so the store's
-        // stream no longer stands where Go's does.
+        // stream no longer stands where Go's does. The wallet operations
+        // that draw nothing in Go, or only from that stream as the store's
+        // selections do, leave it standing (`walletops::keeps_stream`).
         if ["mgr.", "rt.", "wallet."]
             .iter()
             .any(|p| name.starts_with(p))
+            && !walletops::keeps_stream(&name)
         {
             self.stream = None;
         }

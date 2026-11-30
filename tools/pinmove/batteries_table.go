@@ -229,6 +229,12 @@ var RepoTable = Table{
 			Note:       "generated wallet session scripts (tests/support/walletgen.rs): the wallet's configuration, lock state, account locks and outpoint locks through the runner's copy of dcrwallet's wallet package, on every network; the header names the full dcrwallet commit; tests/frozen.rs checks the scripts, the entry count and the body digest, not the commit",
 		},
 		{
+			Crate: "purse-udb", Files: []string{"wallet_select_genvectors.txt"},
+			Kind: KindGoGenerated, Commands: []string{"oprunner"},
+			Regenerate: "PURSE_UDB_REGEN=1 PURSE_REQUIRE_ORACLE=1 cargo test -p purse-udb --test frozen -- --ignored regenerate_wallet_select_vectors",
+			Note:       "generated wallet selection scripts (tests/support/walletgen.rs, generate_wallet_select): store-built outputs, then SelectInputs and ReserveOutputsForAmount with the outpoint locks through the runner's copy of dcrwallet's wallet package, on every network; the header names the full dcrwallet commit; tests/frozen.rs checks the scripts, the entry count and the body digest, not the commit",
+		},
+		{
 			Crate: "purse-udb", Files: []string{"shape_sweepvectors.txt"},
 			Kind: KindGoGenerated, Commands: []string{"oprunner"},
 			Regenerate: "PURSE_UDB_REGEN=1 PURSE_REQUIRE_ORACLE=1 cargo test -p purse-udb --test frozen -- --ignored regenerate_shape_sweep_vectors",

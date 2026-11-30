@@ -277,6 +277,8 @@ arguments (`?` optional). Results are in section 4.
 | `wallet.unlock_account` / `lock_account` | account, pass / account |
 | `wallet.lock_outpoint`, `unlock_outpoint`, `locked_outpoint` | outpoint |
 | `wallet.locked_outpoints` | account? (an account name; default `""`) |
+| `wallet.select_inputs` | target, account, minconf, rand? (addendum "The wallet's input selection") |
+| `wallet.reserve_outputs_for_amount` | account, amount, minconf, rand? (same addendum) |
 | `wallet.close` | — (top level only) |
 | `rt.clock_set` / `rt.clock_advance` | unix / seconds |
 | `rt.checkpoint` | name (not `final`; top level only) |
@@ -577,6 +579,8 @@ Per operation (`—` is `null`):
 | `wallet.unlock` | list of the info lines the wallet package logged during the call |
 | `wallet.set_relay_fee`, `lock`, `unlock_account`, `lock_account`, `lock_outpoint`, `unlock_outpoint`, `reset_locked_outpoints` | — |
 | `wallet.locked_outpoints` | list of `{amount, txid, vout, tree}` (amount in atoms), sorted by txid, then vout |
+| `wallet.select_inputs` | `{selection~r}`: `{amount, inputs}`, each input `{outpoint, value, script, redeemsize}`, as one selection of `store.select_inputs` |
+| `wallet.reserve_outputs_for_amount` | `{inputs~r}`: list of `{outpoint, value, version, pkscript}` in Go's order |
 | `wallet.network_backend` | string: `"recording"` (the backend `wallet.open` installed); with no backend, the error of kind `NoPeers`; any other backend is a runner fault |
 
 ### 5. Determinism rules
@@ -1420,3 +1424,111 @@ corpus still runs the whole vocabulary (`corpus_covers_the_vocabulary`);
 the Rust runner takes it whole, so `go_corpus_scripts_match_go` runs 15 of
 the 20 scripts whole, 653 records equal. It is not one of the six frozen vectors; the
 signing scripts above are frozen in `purse-udb`.
+
+## Addendum, 2026-11-30 — The wallet's input selection
+
+Brief Phase 4's slice P5 ([PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md):
+the selection wrappers, `crates/purse-wallet/src/select.rs`) adds two
+session operations, each one call on the wallet copy
+(`tools/oracle/cmd/oprunner/ops_wallet_select.go`; the Rust runner's
+`crates/purse-udb/tests/support/runner/walletops.rs`):
+
+- **`wallet.select_inputs`** {target, account, minconf, rand?}:
+  `Wallet.SelectInputs` (`wallet/utxos.go:20-52`), the store's input
+  source made under the outpoint lock set's mutex with no ignore function
+  (QK-0205). Its record is `{selection~r}`, the `InputDetail` as one
+  selection of `store.select_inputs` writes it: `{amount, inputs}`, each
+  input `{outpoint, value, script, redeemsize}`. A total short of the
+  target is not an error in Go, so `amount` shows it; an account above
+  the last one other than the imported account is Go's `NotExist`
+  (`wallet.SelectInputs: item does not exist: account not found`).
+- **`wallet.reserve_outputs_for_amount`** {account, amount, minconf,
+  rand?}: `Wallet.ReserveOutputsForAmount` (`wallet/createtx.go:1670-1701`,
+  which runs `findEligibleOutputsAmount`, `:1827-1987`, with no minimum
+  amount and no count). Its record is `{inputs~r}`, Go's `[]Input` in
+  Go's order, each `{outpoint, value, version, pkscript}`. What it
+  returns stays in the outpoint lock set, as Go leaves it for the caller
+  to unlock, so `wallet.locked_outpoint` and `wallet.locked_outpoints`
+  show it; an amount the eligible outputs do not reach is Go's bare
+  `InsufficientBalance` (`insufficient balance`), with nothing locked.
+
+`minconf` is an `int32`, `target` and `amount` any `int64` (Go's
+`dcrutil.Amount`): 0, negative (QK-0799) and out-of-reach values are
+valid. `findEligibleOutputs` and `reserveOutputs` have no operation: the
+wallet package reaches the first only through `compressWallet`
+(`Consolidate`, which needs a network backend and signs) and the second
+only when a ticket purchase meets `InsufficientBalance`
+(`wallet/createtx.go:1336-1347`); `purse-wallet`'s tests hold them to a
+model of Go's rules.
+
+**Draws.** Both draw from the seeded stream, as the random store
+operations do: `SelectInputs` through the store's input source
+(`randomUTXO`'s 33 bytes and `IntN` per try, `rand.ShuffleSlice` of the
+remaining keys; `wallet/udb/txmined.go:2358-2422`, `:3169`), and
+`ReserveOutputsForAmount` through `RandomUTXO`'s tries while the amount
+is not 0 and `minconf` above 0 (up to half the unspent count) and the
+scan's `rand.ShuffleSlice` of every unspent output
+(`wallet/createtx.go:1908-1957`). Each takes the optional `rand` key of
+the random store operations (addendum of 2026-11-24): the stream restarts
+under it right before the call, so the record follows from the key and
+the store alone. In the Rust runner both draw from that stream (dcrd's
+generator keyed by `rand`, every byte added to `drawn`), are listed in
+`RANDOM_OPS` (`crates/purse-udb/tests/support/compare.rs`), and so are
+compared exactly, `~r` values and `drawn` included; `check_wallet_draws`
+compares their counts too and holds. Without `rand` an operation
+continues the stream where it stands; the Rust runner accepts that only
+while the stream still stands where Go's does: right after another
+random operation, with nothing drawn since, across any number of the
+session operations that draw nothing in Go (the configuration, lock state
+and outpoint-lock operations, `walletops::keeps_stream`). `wallet.open`
+and `wallet.close` draw from the address manager's stream, so a selection
+after either without `rand` is a script fault there, as one after any
+`mgr.` or `rt.` operation already was. No other rule changes.
+
+**Tests.** Hand-written scripts `65-wallet-select` to
+`68-wallet-select-mainnet` (`crates/purse-udb/tests/data/opscripts`: the
+same 130 operations on simnet, regnet, testnet3 and mainnet, each
+network's maturities reached with `store.extend_main_chain`'s `count`):
+two BIP0044 accounts and an imported multisig script; a coinbase at each
+side of the coinbase maturity boundary at the first session and one at
+the tip; a regular transaction with P2PKH outputs to recorded and
+unrecorded addresses, a zero-value output, a foreign P2PKH output, P2SH,
+P2PK, bare multisig and null data outputs; tickets with their change, a
+vote paying account 1 and the imported script under the stake tag, a
+revocation paying a recorded internal address of account 0, an unmined
+transaction spending a credited output; five sessions (at the first tip,
+one block on, one block short of the coinbase maturity of the vote, the
+revocation and the tip's coinbase, at it, and one block past it), in
+which account 0's every eligible output is reserved at the first, third,
+fourth and fifth (so the revocation's output is left out, left out, taken
+and taken), with selections and reservations of 0, -1, small, exact and
+one-atom-short amounts, the wallet's accounts, the imported account and
+accounts that do not exist, `minconf` 0, 1, 2 and 1000, locked and
+unlocked outpoints, and selections continuing the stream. They run
+against Go (`hand_written_scripts_match_go`) and are frozen with the
+corpus (`addrmgr_opvectors.txt` and their final exports). The Phase 0
+corpus gains `21-wallet-select` (the simnet script up to the end of its
+first session, with a seed and stream key apart from script 65's, 95
+operations; `crates/purse-export-check/tests/data/opscripts`; written as
+script 20 beside the signing addendum's, it shares `20-wallet-sign`'s
+seed and stream key), run whole
+by `go_corpus_scripts_match_go` and with no frozen vector of its own, so
+that the corpus still runs every operation of the vocabulary; that test
+now runs 16 of the 21 scripts whole, 748 records and every checkpoint and
+final export equal (15 of 20 and 653 before), with the 69 records before
+the refusals unchanged. Generated
+scripts (`crates/purse-udb/tests/support/walletgen.rs`,
+`generate_wallet_select`; `generated_wallet_select_scripts_match_go`,
+`PURSE_UDB_WALLET_SELECT_SCRIPTS`, default 8) build UTXO sets on the four
+networks in turn and select at drawn targets; each mines a revocation
+paying a recorded address in its first round, lifts its last round's tip
+to the revocation's maturity when the drawn count falls short, and
+reserves every eligible output of the revocation's account in each
+session, and the live test and `wallet_select_vectors_choose_outputs`
+check that every script reserves the matured revocation's output at
+least once; a fixed set of 8 is frozen
+(`wallet_select_genvectors.txt`, replayed by
+`replay_wallet_select_vectors`). The Go runner's own
+`TestWalletSelectOps` (`ops_wallet_select_test.go`) checks the key
+restart, the continuation, the locking and the script faults without the
+Rust side.

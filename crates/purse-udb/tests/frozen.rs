@@ -50,6 +50,12 @@
 //!   `generate_wallet_lock`: the wallet's configuration, lock state,
 //!   account locks and outpoint locks, on every network, one script on a
 //!   watching-only wallet).
+//! - `tests/data/wallet_select_genvectors.txt`: the same for a fixed set of
+//!   generated wallet selection scripts (`tests/support/walletgen.rs`,
+//!   `generate_wallet_select`: store-built outputs, then the wallet's
+//!   `SelectInputs` and `ReserveOutputsForAmount` with the outpoint locks,
+//!   on every network), whose selections compare exactly, the bytes drawn
+//!   included.
 //! - `tests/data/creation_vectors.txt`: the same for the creation set
 //!   (`tests/support/generator.rs`, `creation_set`: same-seed creation of
 //!   ADR-0001 section 8 over seed lengths and kinds, public passphrases and
@@ -118,11 +124,12 @@ use support::txgen::{
     generate_txstore, generate_txstore_cms, generate_txstore_credits, generate_txstore_select,
 };
 use support::walletgen::{generate_wallet_lock, stake_tree_reports};
+use support::walletgen::{generate_wallet_select, nonempty_selections, revocation_reservations};
 use support::{data_dir, runner, scratch};
 
 const VECTORS: &str = "addrmgr_opvectors.txt";
 /// The pinned number of result lines.
-const ENTRIES: usize = 5789;
+const ENTRIES: usize = 6309;
 const GEN_VECTORS: &str = "addrmgr_genvectors.txt";
 /// The pinned number of generated scripts and of their result lines.
 const GEN_SCRIPTS: usize = 48;
@@ -205,6 +212,13 @@ const WALLET_SCRIPTS: usize = 8;
 const WALLET_ENTRIES: usize = 390;
 /// The seed of the generated wallet session set.
 const WALLET_SEED: u64 = 0x5eed_f402_0000_0d01;
+const WALLET_SELECT_VECTORS: &str = "wallet_select_genvectors.txt";
+/// The pinned number of generated wallet selection scripts and of their
+/// result lines.
+const WALLET_SELECT_SCRIPTS: usize = 8;
+const WALLET_SELECT_ENTRIES: usize = 731;
+/// The seed of the generated wallet selection set.
+const WALLET_SELECT_SEED: u64 = 0x5eed_f402_0000_0d02;
 const GO15_VECTORS: &str = "go_corpus15_vectors.txt";
 /// The pinned number of result lines of the Go corpus script
 /// `15-rollback-bookkeeping` and of the same without its refused groups.
@@ -864,7 +878,7 @@ fn regenerate_generated(file: &str, set: &[(String, Value)], seed: u64, set_fn: 
                 "wallet creation"
             } else if file == PTR_VECTORS {
                 "update groups"
-            } else if file == WALLET_VECTORS {
+            } else if file == WALLET_VECTORS || file == WALLET_SELECT_VECTORS {
                 "wallet session"
             } else {
                 "address manager"
@@ -880,7 +894,7 @@ fn regenerate_generated(file: &str, set: &[(String, Value)], seed: u64, set_fn: 
                 "auxgen.rs"
             } else if file == PTR_VECTORS {
                 "ptrgen.rs"
-            } else if file == WALLET_VECTORS {
+            } else if file == WALLET_VECTORS || file == WALLET_SELECT_VECTORS {
                 "walletgen.rs"
             } else {
                 "generator.rs"
@@ -892,7 +906,7 @@ fn regenerate_generated(file: &str, set: &[(String, Value)], seed: u64, set_fn: 
         ),
         format!(
             "# for the script line above it, running dcrwallet {DCRWALLET_PARITY_COMMIT}'s {};",
-            if file == WALLET_VECTORS {
+            if file == WALLET_VECTORS || file == WALLET_SELECT_VECTORS {
                 "wallet/udb and wallet"
             } else {
                 "wallet/udb"
@@ -920,6 +934,7 @@ fn regenerate_generated(file: &str, set: &[(String, Value)], seed: u64, set_fn: 
                 CREATION_VECTORS => "regenerate_creation_vectors",
                 PTR_VECTORS => "regenerate_ptr_vectors",
                 WALLET_VECTORS => "regenerate_wallet_lock_vectors",
+                WALLET_SELECT_VECTORS => "regenerate_wallet_select_vectors",
                 _ => "regenerate_change_vectors",
             }
         ),
@@ -1294,6 +1309,74 @@ fn regenerate_wallet_lock_vectors() {
         &wallet_lock_set(),
         WALLET_SEED,
         "wallet_lock_set",
+    );
+}
+
+/// The generated wallet selection set (`generate_wallet_select`, from the
+/// fixed seed): scripts 0 to 7, the network by id (simnet, regnet,
+/// testnet3, mainnet, twice).
+fn wallet_select_set() -> Vec<(String, Value)> {
+    let mut rng = SplitMix64(WALLET_SELECT_SEED);
+    (0..WALLET_SELECT_SCRIPTS)
+        .map(|id| {
+            (
+                format!("wallet selection generated {id}"),
+                generate_wallet_select(&mut rng, id),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn replay_wallet_select_vectors() {
+    replay_generated(
+        WALLET_SELECT_VECTORS,
+        WALLET_SELECT_ENTRIES,
+        WALLET_SELECT_SCRIPTS,
+    );
+}
+
+/// The wallet selection vectors are the set the generator makes from the
+/// fixed seed.
+#[test]
+fn wallet_select_vectors_are_the_seeded_set() {
+    assert_seeded_set(
+        WALLET_SELECT_VECTORS,
+        WALLET_SELECT_ENTRIES,
+        &wallet_select_set(),
+    );
+}
+
+/// Every frozen generated wallet selection script chooses at least one
+/// output, so the replay compares a selection's outpoints, values and
+/// scripts and not only its errors, and reserves a matured revocation's
+/// output at least once.
+#[test]
+fn wallet_select_vectors_choose_outputs() {
+    for v in read_vector_file(WALLET_SELECT_VECTORS, WALLET_SELECT_ENTRIES) {
+        assert!(
+            nonempty_selections(&v.results) >= 1,
+            "{}: no output chosen",
+            v.name
+        );
+        assert!(
+            revocation_reservations(&v.results) >= 1,
+            "{}: no reservation took the revocation",
+            v.name
+        );
+    }
+}
+
+/// Regenerates the wallet selection vectors from the oracle, checking that
+/// the Rust runner agrees with every record and export before writing.
+#[test]
+#[ignore = "regenerates tests/data from the Go oracle"]
+fn regenerate_wallet_select_vectors() {
+    regenerate_generated(
+        WALLET_SELECT_VECTORS,
+        &wallet_select_set(),
+        WALLET_SELECT_SEED,
+        "wallet_select_set",
     );
 }
 

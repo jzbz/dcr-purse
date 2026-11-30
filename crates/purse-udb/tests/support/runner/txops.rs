@@ -130,9 +130,9 @@ fn details_value(d: &TxDetails) -> Value {
 
 /// The transaction store's random stream: dcrd's generator, every byte it
 /// hands out added to the runner's `drawn`, as Go counts its stream's.
-struct Stream<'s> {
-    prng: &'s mut Prng,
-    drawn: &'s AtomicU64,
+pub(super) struct Stream<'s> {
+    pub(super) prng: &'s mut Prng,
+    pub(super) drawn: &'s AtomicU64,
 }
 
 impl RandomSource for Stream<'_> {
@@ -147,7 +147,7 @@ impl RandomSource for Stream<'_> {
 }
 
 /// Go's `outpointValue`.
-fn outpoint_value(op: &OutPoint) -> Value {
+pub(super) fn outpoint_value(op: &OutPoint) -> Value {
     json!({"hash": op.hash.to_string(), "index": op.index, "tree": op.tree})
 }
 
@@ -371,7 +371,7 @@ impl Runner {
     /// keyed by its `rand` argument (Go's `streamKey`, which restarts the
     /// injected stream under the key), or, without one, the stream the last
     /// random store operation left, when nothing has drawn since.
-    fn take_stream(&mut self, a: &Args<'_>) -> Result<Prng, String> {
+    pub(super) fn take_stream(&mut self, a: &Args<'_>) -> Result<Prng, String> {
         if a.has("rand") {
             let k: [u8; 32] = a
                 .hex("rand")?
@@ -391,7 +391,7 @@ impl Runner {
     }
 
     /// Keeps the stream a random store operation leaves for the next.
-    fn put_stream(&mut self, p: Prng) {
+    pub(super) fn put_stream(&mut self, p: Prng) {
         self.stream = Some(p);
         self.stream_mark = self.drawn.load(Ordering::Relaxed);
     }

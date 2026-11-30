@@ -1,6 +1,6 @@
 {
   "format": "purse-opscript 1",
-  "name": "the wallet package's configuration, network backend, passphrase lock, account locks and outpoint locks",
+  "name": "the wallet package's configuration, network backend, passphrase lock, account locks, outpoint locks, an account passphrase and the address readers",
   "setup": {"network": "simnet", "seed": "1919191919191919191919191919191919191919191919191919191919191919", "pubpass": "public", "privpass": "private", "rand": "1919191919191919191919191919191919191919191919191919191919191919", "clock": 1795600000},
   "ops": [
     {"op": "mgr.unlock", "pass": "private"},
@@ -59,6 +59,16 @@
     {"op": "wallet.relay_fee"},
     {"op": "wallet.allows_high_fees"},
     {"op": "wallet.locked_outpoints"},
+    {"op": "wallet.load_active_data_filters"},
+    {"op": "wallet.backend_filter_loads"},
+    {"op": "wallet.unlock", "pass": "private"},
+    {"op": "wallet.set_account_passphrase", "account": 0, "pass": "zero"},
+    {"op": "wallet.current_address", "account": 0},
+    {"op": "wallet.address_at_idx", "account": 0, "branch": 1, "child": 0},
+    {"op": "wallet.known_address", "addr": {"p2sh": "51"}},
+    {"op": "wallet.imported_addresses", "account": "imported"},
+    {"op": "wallet.new_change_address", "account": 1},
+    {"op": "wallet.sync_last_returned_address", "account": 1, "branch": 1, "child": 0},
     {"op": "wallet.close"}
   ]
 }

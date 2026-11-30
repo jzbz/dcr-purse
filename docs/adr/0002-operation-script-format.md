@@ -705,6 +705,29 @@ it whole, so `go_corpus_scripts_match_go` runs 14 of the 19 scripts
 whole, 622 records and every checkpoint and final export equal. It is not
 one of the six frozen vectors: the addendum's own scripts and generated
 set are frozen in `purse-udb`.)*
+*(2026-11-30: with the Rust runner's address manager on Go's stream (open
+item 2, its dated note of 2026-11-29) a random store operation without
+`rand` follows Go's stream wherever it comes, so `09-balances-selection`
+and `11-multisig` run whole; with the issuance operations in the Rust
+runner (addendum of 2026-11-30), `18-wallet-addresses` runs whole too,
+its four divergent records and its exports checked with OQ4 (b) stated
+(PARITY.md, `purse-wallet`, item (5)). `go_corpus_scripts_match_go` runs
+17 of the 19 scripts whole, 755 records, and the 16 records before
+`12-policies`' refused operation; every checkpoint and final export is
+compared unmasked as well. `replay_go_corpus_vectors` replays five of the
+six frozen vectors whole (207 records), `12-policies` up to its refused
+operation.)*
+*(2026-11-30, later: 761 records, `19-wallet-lock` having gained six
+operations, one of each address reader, the change address and the
+branch sync (addendum "The address readers, the change address and the
+branch sync in the wallet session"); 762 with its
+`wallet.backend_filter_loads`, the same addendum.)*
+*(2026-11-30, later still: with `20-wallet-sign` and `21-wallet-select`
+in the corpus (the signing and input selection addenda),
+`go_corpus_scripts_match_go` runs 19 of the 21 scripts whole, 888
+records, every checkpoint and final export equal masked and unmasked
+(`18-wallet-addresses`' four records and exports once OQ4 (b) is
+stated), and the 16 records before `12-policies`' refused operation.)*
 
 ## Consequences
 
@@ -812,6 +835,12 @@ set are frozen in `purse-udb`.)*
    wallet copy draws from the seeded stream (item 1's dated note). Until
    that is built the Rust runner's address manager keeps a stream of its
    own and its comparisons stay masked.*
+   *Dated note, 2026-11-29: built. The address manager draws what Go's
+   draws after setup, in Go's order (addendum on the wallet's
+   configuration, "Draws", its dated note), the Rust runner's address
+   manager draws from Go's stream, `drawn` is compared exactly for every
+   operation, and the differential compares exports unmasked as well as
+   masked; records keep the masking of `~r` values.*
 3. Whether `rt.reopen` should also be exercised after every write in a
    generated mode (crash-consistency against Go's in-memory state).
    *Decided, project owner, 2026-11-29: yes, in the nightly job, from
@@ -908,6 +937,14 @@ stands. Group members carry `drawn` on both sides.
 The keys are test inputs, never sent and never persisted; dcrwallet's
 behaviour is not changed by them, only the stream the copied `crypto/rand`
 yields at that point.
+
+*Dated note, 2026-11-29: the Rust runner's address manager now draws
+from Go's stream (open item 2, its dated note of that date), so the
+random operations restart that one stream under `rand` and leave it
+where they stop for whatever draws next, as Go's runner does. A random
+operation without `rand` now continues that stream where it stands, as
+Go's does, wherever it comes; the runner no longer refuses one that does
+not follow another random store operation.*
 
 ## Addendum, 2026-11-27 — The setup's bytes drawn
 
@@ -1282,6 +1319,69 @@ placed in Phase 4: decided, project owner, 2026-11-29; PHASE3-EXIT.md,
 "Verdict", item 2); that slice changes the check with the draws. No draw
 changes before it.*
 
+*Resolved, 2026-11-29 (that slice, brief Phase 4 P3 with PHASE3-EXIT.md
+"Verdict" item 2).* The draws the address manager and the wallet make
+after setup, enumerated from the pinned source (the copies under
+`tools/oracle/cmd/oprunner/internal`), and what dcr-purse does at each:
+
+1. `udb.Open`'s passphrase-hasher key, 32 bytes
+   (`wallet/udb/addressmanager.go:2783`), at `wallet.open`,
+   `wallet.close` and `rt.reopen`: drawn and kept, as before.
+2. `loadAccountInfo`'s per-account hasher key, 32 bytes, when it first
+   caches an account with its own passphrase
+   (`addressmanager.go:510-517`). Go's cache holds every account loaded
+   since open, in any transaction, and never drops one, so the draw comes
+   at the first load after an open of `AccountProperties`,
+   `AccountExtendedPubKey` (and `AccountBranchExtendedPubKey`),
+   `AccountExtendedPrivKey`, `deriveKeyFromPath` (address lookups and
+   private keys), `UnlockAccount`, `LockAccount`, `SetAccountPassphrase`,
+   `accountHasPassphrase` (`AccountHasPassphrase`, `AccountProperties`, an
+   address lookup) and `syncAccountToAddrIndex`, also when the operation
+   then fails. `wallet.Open` loads every account 0 to `LastAccount` and
+   above the reserved imported account to `LastImportedAccount`, in that
+   order, for the address buffers (`wallet/wallet.go:5456-5494`), so it
+   draws for each such account then, and the session's later operations
+   find them cached. dcr-purse draws and discards the 32 bytes at the same
+   load (`Inner::go_loaded`, `crates/purse-udb/src/addrmgr/mod.rs`, which
+   follows the accounts Go's cache would hold, whatever its own cache
+   keeps).
+3. `SetAccountPassphrase`'s new hasher key, 32 bytes, when it sets a
+   passphrase (`addressmanager.go:1734-1740`), before the Argon2id salt
+   (`:1745`) and the seal's nonce (`:173`): drawn and discarded in that
+   place (`Manager::set_account_passphrase`).
+4. `ChangePassphrase`'s, for the private passphrase, 32 bytes
+   (`addressmanager.go:1080`), between the new master key's salt and the
+   nonces: drawn and kept, as before (the manager's new hasher key).
+5. The Argon2id salt of `ImportVotingAccount` (`:2196`) and of
+   `SetAccountPassphrase` (`:1745`), 16 bytes, and the nonce of every seal
+   (`:173`, 24 bytes) and of every snacl `Encrypt` (24 bytes): as before.
+6. The transaction store's random selections (`wallet/udb/txmined.go:2362,
+   2386, 2410, 3169`): as before, under the addendum of 2026-11-24.
+7. In the wallet package, the draws of fee payment, ticket revocation
+   and transaction creation (`wallet/feepayment.go:211`,
+   `wallet/chainntfns.go:779`, `wallet/createtx.go:1493, 1958`, and
+   `txauthor`'s change position): no operation reaches them yet (slices
+   P5 to P11). Address issuance, the readers and `LoadActiveDataFilters`
+   draw nothing.
+
+Discarding is what Go's semantics allow: each per-account hasher is
+memory only and tells whether a passphrase is the one an unlocked account
+was opened with, which dcr-purse's manager answers with its account
+hasher (spec 02 section 12 hazard 3); no result, store value or error
+depends on the bytes, only the position of the stream after them. So
+every operation's `drawn` is now Go's, inside a session and outside one,
+and `check_wallet_draws` (`crates/purse-udb/tests/support/compare.rs`)
+asserts that for every top-level record and group member of every
+script it is given, with no formula for `wallet.open` and no exception
+for `SetAccountPassphrase`. The Rust runner feeds the address manager
+Go's stream (dcrd's generator keyed by `setup.rand`, one stream for the
+setup, every manager it or a session opens, and the random store
+operations, restarted under their `rand`), and
+`support::compare::differential` compares every checkpoint and final
+export unmasked after the masked comparison. Go's records are unchanged
+(the Go side draws as it did), so no frozen vector changes for the
+draws.
+
 **Session rules**, unchanged, are now enforced by both runners: the Rust
 runner refuses a session operation outside a session, any other operation
 than the session's, `rt.checkpoint` and the clock inside one, and a script
@@ -1484,6 +1584,14 @@ and outpoint-lock operations, `walletops::keeps_stream`). `wallet.open`
 and `wallet.close` draw from the address manager's stream, so a selection
 after either without `rand` is a script fault there, as one after any
 `mgr.` or `rt.` operation already was. No other rule changes.
+*(2026-11-30, later, with the address buffers' addenda below: the Rust
+runner feeds the address manager and the wallet session Go's stream, one
+stream for every draw (the Draws addendum's dated note), so a selection
+without `rand` continues that stream where it stands after any
+operation, as Go's does, and is never a script fault for its place;
+`walletops::keeps_stream` and its list are gone. The selections still
+take the stream, draw from it with every byte added to `drawn`, and put
+it back, and `check_wallet_draws` compares their counts exactly.)*
 
 **Tests.** Hand-written scripts `65-wallet-select` to
 `68-wallet-select-mainnet` (`crates/purse-udb/tests/data/opscripts`: the
@@ -1532,3 +1640,204 @@ least once; a fixed set of 8 is frozen
 `TestWalletSelectOps` (`ops_wallet_select_test.go`) checks the key
 restart, the continuation, the locking and the script faults without the
 Rust side.
+
+## Addendum, 2026-11-30 — An account passphrase and the transaction filter in the wallet session
+
+Brief Phase 4 slice P3 (the address buffers, `purse-wallet`'s
+`addresses.rs` and `watch.rs`) adds two session operations to both
+runners (`tools/oracle/cmd/oprunner/ops_wallet_watch.go`; the Rust
+runner's `crates/purse-udb/tests/support/runner/walletops.rs`), and the
+Rust runner now runs the session's three issuance operations,
+`wallet.new_external_address`, `wallet.new_internal_address` and
+`wallet.branch_next_indexes` (the wallet session addendum of
+2026-11-19), which it listed as pending.
+
+**`wallet.set_account_passphrase`** `{account, pass}` calls
+`Wallet.SetAccountPassphrase` (`wallet/wallet.go:1751-1755`), one
+`walletdb.Update` around `Manager.SetAccountPassphrase`; its record is
+`null` or Go's error. A success records the passphrase for the export's
+`[privcheck]`, an empty one removing it, as `mgr.set_account_passphrase`
+does. It is the session operation that draws after `wallet.open`: 32
+bytes for the account's passphrase hasher, the 16-byte Argon2id salt and
+the seal's 24-byte nonce when it sets a passphrase, the 24-byte nonce of
+the seal under the private crypto key when it removes one. The Argon2id
+parameters it writes record the processor count; the Rust runner opens
+its wallet with the script's `setup.ncpu`
+(`Wallet::open_with_num_cpu`), as Go's runner injects it into the wallet
+copy, where `purse-wallet`'s `Wallet::open` takes the machine's.
+
+**`wallet.load_active_data_filters`** `{reload?}` (a boolean, default
+false) calls `Wallet.LoadActiveDataFilters` (`wallet/wallet.go:1101-1205`)
+with the session's network backend. `watchHDAddrs`
+(`wallet/wallet.go:891-1065`), which the slice names, is unexported;
+`LoadActiveDataFilters` is its exported path at the pin (a first watch,
+then the imported account's addresses, every unspent outpoint and every
+unspent ticket), and the path dcrwallet takes at startup and on each
+reconnect. Its other callers are the chain-notification and
+transaction-creation paths of later slices, so the non-first watch
+(`firstWatch` false: the rescan point check and the last watched
+children) is tested in `purse-wallet` only. The record is the list of
+`LoadTxFilter` calls the recording backend took during the call, each
+`{reload, addrs, outpoints}` (addresses encoded, outpoints `{hash, index,
+tree}`), sorted: by `reload` (false first), then the address strings as
+a list, then the outpoints by hash string, index and tree. `watchHDAddrs`
+loads its runs of 256 children on goroutines and walks a map of
+accounts, so only the multiset of calls repeats. With no backend the
+record is `NetworkBackend`'s error (kind `NoPeers`), as dcrwallet's
+callers return it; a backend `wallet.open` did not install is a runner
+fault. The call's count of addresses and its info lines are not
+recorded.
+
+**Draws.** With these, the session's draws after `wallet.open` are
+compared too: see the dated note of 2026-11-29 under the addendum on the
+wallet's configuration ("Draws").
+
+**Tests.** Hand-written script `69-wallet-account-passphrase` (53
+operations, simnet): passphrases set, refused and removed in and out of
+a session, an uncached account with its own passphrase loaded after a
+reopen (Go draws 32 bytes there; so does dcr-purse), the issuance
+operations at and past the gap under the error and wrap policies (each
+child at or below the branch's last returned one, so OQ4 (b) changes no
+record), and the filter loaded twice, with an imported script, unspent
+outputs and a ticket in the store; run against Go by
+`hand_written_scripts_match_go` and frozen with the corpus
+(`addrmgr_opvectors.txt`). The Phase 0 corpus script
+`18-wallet-addresses` runs whole on both sides, with OQ4 (b) stated
+(PARITY.md, `purse-wallet`, item (5)). Two tests show Go's result beside
+dcr-purse's: `watch_last_loads_the_gap_range_go_skips` (QK-0138,
+QK-0248) and `qk0792_ignore_policy_addresses_are_watched_after_a_reopen`
+(QK-0792), both in `crates/purse-udb/tests/oracle.rs`. The Phase 0
+corpus must run the whole vocabulary (`corpus_covers_the_vocabulary`),
+so `19-wallet-lock` gains three operations at the end of its second
+session, which has no backend: `wallet.load_active_data_filters` (Go's
+`NoPeers` error), `wallet.unlock` and a `wallet.set_account_passphrase`
+that succeeds (58 operations).
+
+## Addendum, 2026-11-30 — The address readers, the change address and the branch sync in the wallet session
+
+Brief Phase 4 slice P3 adds six session operations to both runners
+(`tools/oracle/cmd/oprunner/ops_wallet_addr.go`; the Rust runner's
+`crates/purse-udb/tests/support/runner/walletops.rs`), each a call of
+dcrwallet's wallet package in the session, none drawing from the stream:
+
+| Operation | Arguments | Go call | Record |
+| --- | --- | --- | --- |
+| `wallet.current_address` | account | `Wallet.CurrentAddress` (`wallet/wallet.go:1948-1973`) | `{addr}` |
+| `wallet.address_at_idx` | account, branch, child | `Wallet.AddressAtIdx` (`wallet/addresses.go:671-713`) | an address value |
+| `wallet.known_address` | addr | `Wallet.KnownAddress` (`wallet/addresses.go:219-252`) | an address value |
+| `wallet.imported_addresses` | account (a name) | `Wallet.ImportedAddresses` (`wallet/addresses.go:914-942`) | a list of address values, possibly empty |
+| `wallet.new_change_address` | account | `Wallet.NewChangeAddress` (`wallet/addresses.go:815-822`) | an address value |
+| `wallet.sync_last_returned_address` | account, branch, child | `Wallet.SyncLastReturnedAddress` (`wallet/addresses.go:842-912`) | `null` |
+
+An address value (Go's runner's `walletAddressValue`) holds `addr`,
+`script` (hex) and `scriptversion` from `PaymentScript`, `scriptlen`, and,
+as the returned value implements Go's interfaces, `accountname` and
+`accountkind` (`bip0044`, `imported` or `importedxpub`; `KnownAddress`),
+`pubkey` and `pubkeyhash` (hex; `PubKeyHashAddress`), `path`
+`{account, branch, child}` (`BIP0044Address`) and `redeemscript` (hex)
+with `redeemversion` (`P2SHAddress`). The issuers' existing record
+(`wallet.new_external_address`, `wallet.new_internal_address`:
+`{addr, accountname, path}`) is unchanged. `wallet.known_address` takes
+the address forms that need no transaction (an encoded address,
+`{"ref": label}`, `{"p2sh": hex}`); the session has closed the runner's
+`Manager`, so a derived key's reference is a script fault on both sides.
+`wallet.new_change_address` and `wallet.sync_last_returned_address`
+write address rows through `SyncAccountToAddrIndex`, stamped with the
+injected clock; the sync also raises the branch's last returned child
+and, with the recording backend, loads the children past the last
+watched one (`wallet/addresses.go:893-908`), as an issuance under the
+ignore policy loads the next `gapLimit` children when its cursor reaches
+a multiple of the gap limit (`wallet/addresses.go:578-599`); neither
+record shows those calls, and `wallet.backend_filter_loads` (below)
+reports them. `signingAddressAtIdx` and the change sources are
+unexported: Go reaches the first through ticket purchase
+(`PurchaseTickets`, `purchaseTickets` at `wallet/createtx.go:1522`) and
+the second through transaction creation (`NewUnsignedTransaction` at
+`wallet/createtx.go:134`, and the other transaction builders), neither
+of them an operation yet. `watchHDAddrs` with `firstWatch` false, which
+Go reaches through `ChainSwitch` and the other chain-notification
+handlers (`wallet/chainntfns.go:294`, `:424`, `:919`) and through
+`publishAndWatch` (`wallet/createtx.go:353`, `:1253`), is not an
+operation either; `watchHDAddrs` stays reached through
+`wallet.load_active_data_filters` alone (the addendum above).
+
+**`wallet.backend_filter_loads`** `{}` calls nothing in the wallet: its
+record is every `LoadTxFilter` call the recording backend took since the
+session's `wallet.open` or the previous `wallet.backend_filter_loads`,
+whichever operation made it, in `wallet.load_active_data_filters`'
+record order and shape, and those calls are then reported. It shows the
+loads of the ignore policy and of the sync, which the issuing and
+syncing operations make themselves, and it reports again the calls of
+any `wallet.load_active_data_filters` in the span. With no backend the
+record is `NetworkBackend`'s error (kind `NoPeers`); a backend
+`wallet.open` did not install is a runner fault. Go's runner keeps the
+count reported in its `recordingBackend`; the Rust runner keeps the
+calls reported and takes the multiset difference, since
+`ScriptedBackend` returns its records sorted.
+
+**Divergences in the scripts.** OQ4 (b) (PARITY.md, `purse-wallet`,
+item (5)) shows wherever an issued child above the branch's last
+returned one is read back from the database: an export, an
+`AccountProperties`, a filter load or a reopen. The hand-written scripts
+below record every such child with `wallet.sync_last_returned_address`
+before any of those, so they compare record for record without a
+statement. The generated scripts state it in Go's input:
+`support::addrgen::go_script_stating_oq4b` inserts, after each issuing
+operation whose Rust record holds an address, a
+`wallet.sync_last_returned_address` of that child on the account and
+branch it came from (account 0 for a change address of the imported
+account), which raises Go's last returned child as dcr-purse's write
+does and leaves Go's cursor where its issuance put it (the sync sets the
+cursor to `child - lastUsed`, which is the cursor the issuance left).
+The inserted records must be `null` with nothing drawn, and are taken out
+before the comparison. An inserted sync of a child past the last watched
+one (an issuance under the ignore policy past the gap) also loads
+children into Go's filter, a load dcr-purse's issuance does not repeat;
+in a session with the recording backend each inserted sync is therefore
+bracketed by two `wallet.backend_filter_loads`: the calls the first
+reports are added to the script's next `wallet.backend_filter_loads`
+record in the session (and dropped with the backend at `wallet.close`),
+and those the second reports, the sync's own, each checked to load
+addresses only, are dropped (`support::addrgen::without_inserted`). OQ6 (b) (item (6)) shows only after a sync whose
+write fails, a child of 2^31 or more: the generated scripts end the
+session after one and the hand-written scripts close it right after
+theirs, and `failed_sync_moves_only_gos_cursor` shows Go's moved cursor
+beside dcr-purse's. QK-0270's panic is matched by dcr-purse's `Policy`
+error (`check_record`). `watch_last` is not set in either; QK-0800 keeps
+the filter loads away from a gap limit of 0.
+
+**Tests.** Hand-written scripts `70-wallet-address-readers` and its
+regnet, testnet3 and mainnet copies `71` to `73` (87 operations each;
+90 since three `wallet.backend_filter_loads` were added, after the
+ignore and wrap issuances, after the first syncs and after the filter
+load and the sync past the watched range):
+imported keys, a script, an imported xpub account and a voting account;
+two sessions, the first at gap limit 4 with the recording backend (the
+readers with every refusal, issuance under each policy past the gap,
+change addresses of a BIP0044, the imported, the voting, an imported xpub
+and a missing account, syncs up past the watched range, down, of a branch
+with no used address and refused, a checkpoint and a filter load), the
+second at gap limit 0 with no backend (QK-0270's panic, the error and
+wrap policies). Run against Go by `hand_written_scripts_match_go` and
+frozen with the corpus (`addrmgr_opvectors.txt`, 68 scripts, 6190
+result lines, 6202 with the three `wallet.backend_filter_loads` of each
+of the four scripts, and the `opvectors/` exports, which those leave
+unchanged). Generated scripts
+(`support::addrgen`, `generated_wallet_address_scripts_match_go`,
+`PURSE_UDB_WALLET_ADDR_SCRIPTS`, default 8; every fifth a watching-only
+wallet, the network forced by the id) as described above; they have no
+frozen set. The Phase 0 corpus script `19-wallet-lock` gains six
+operations at the end of its second session, one of each (64
+operations), its change address recorded as returned by the sync after
+it, so that `corpus_covers_the_vocabulary` holds;
+`go_corpus_scripts_match_go` then runs 17 of the 19 scripts whole, 761
+records. With `wallet.backend_filter_loads`, `19-wallet-lock` gains one
+more, after its `wallet.load_active_data_filters` in the session with no
+backend (Go's `NoPeers` error; 65 operations), and the corpus run counts
+762 records.
+*(2026-11-30, later, with the signing and input selection addenda above,
+whose selection scripts `65` to `68` come before these:
+`addrmgr_opvectors.txt` holds 72 scripts and 6722 result lines; and
+with `20-wallet-sign` and `21-wallet-select` in the corpus,
+`go_corpus_scripts_match_go` runs 19 of the 21 scripts whole, 888
+records, with the 16 records before `12-policies`' refused operation.)*

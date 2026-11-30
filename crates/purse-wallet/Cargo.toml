@@ -24,6 +24,9 @@ dcroxide-chainhash.workspace = true
 # bridged to the store's random source. Already in the graph through
 # purse-udb, with the same feature.
 dcroxide-crypto = { workspace = true, features = ["rand"] }
+# Go's `strconv.Quote` (`%q`) for the operation text of
+# `ImportedAddresses`. Already in the graph through purse-udb.
+dcroxide-dcrjson.workspace = true
 # The version 2 committed filter a NetworkBackend's `CFiltersV2` returns
 # (`gcs.FilterV2`). Default features off, as purse-udb takes it.
 dcroxide-gcs.workspace = true
@@ -46,7 +49,9 @@ purse-errors.workspace = true
 # sources implement, and its bridge to dcroxide's `sign_tx_output`
 # (`sign_tx_input`) that `SignTransaction` signs each input with; and
 # `InputDetail`, the answer of `SelectInputs` (the store's input
-# source's). Already in the graph through purse-udb.
+# source's); and the `ChangeSource` trait the wallet's change sources
+# implement (dcrwallet's `txauthor.ChangeSource`). Already in the graph
+# through purse-udb.
 purse-txauthor.workspace = true
 # `Create`'s seed-length check and random seed (hdkeychain's
 # `MinSeedBytes`, `MaxSeedBytes`, `RecommendedSeedLen`, `GenerateSeed`
@@ -59,6 +64,9 @@ purse-snacl = { path = "../purse-snacl" }
 # The wallet store (ADR-0003), which the wallet holds as dcrwallet's
 # `Wallet` holds its `walletdb.DB`.
 purse-store = { path = "../purse-store" }
+# `txsizes.P2PKHPkScriptSize` and `P2PKHPkTreasuryScriptSize`, the change
+# sources' script sizes. Already in the graph through purse-udb.
+purse-txrules.workspace = true
 # The address manager and the transaction store (dcrwallet's
 # `wallet/udb`), and wallet creation (`Initialize`, `InitializeWatchOnly`).
 purse-udb = { path = "../purse-udb" }

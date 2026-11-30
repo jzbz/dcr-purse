@@ -8,17 +8,19 @@
 //! this crate's runner (`tests/support/runner.rs`, over `purse-store`), and
 //!
 //! 1. every operation's record must be equal: the same value, or an error
-//!    of the same kind and text (`drawn` aside: the two sides' random
-//!    streams are not aligned yet, ADR-0002 open item 2, placed in Phase
-//!    4; the wallet session's counts are set side by side by
-//!    `support::compare::check_wallet_draws`, which pins today's
-//!    difference until then);
+//!    of the same kind and text, `drawn` aside, which
+//!    `support::compare::check_wallet_draws` compares exactly for every
+//!    record (ADR-0002 open item 2, its dated note of 2026-11-29: the Rust
+//!    runner's address manager draws from Go's stream, in Go's order);
 //! 2. the two final logical exports must be equal, section by section,
 //!    under the masked observable profile (ADR-0001 section 8: sealed
 //!    values, salts and digests masked, write-only fields projected out),
 //!    for every section the Rust producer covers, with every `[privcheck]`
 //!    verdict `yes` on both sides, which is what makes the masked profile
-//!    a proof that the sealed secrets are the same keys.
+//!    a proof that the sealed secrets are the same keys; and then
+//!    unmasked, every salt, digest and sealed value equal, since both
+//!    sides draw from Go's stream in Go's order
+//!    (`support::compare::compare_exports_exact`).
 //!
 //! The hand-written scripts are `tests/data/opscripts/*.json`; the generated
 //! ones (`tests/support/generator.rs`) vary the network (all four), the coin type
@@ -177,6 +179,17 @@
 //! selections' `~r` values and `drawn` compared exactly;
 //! `a_transaction_mined_twice_and_rolled_back_is_reserved_twice` runs
 //! QK-0798 in QK-0781's store state.
+//!
+//! The address buffers' session operations (ADR-0002, addenda of
+//! 2026-11-30) run as the hand-written scripts `69` to `73` and as
+//! generated scripts (`support::addrgen`,
+//! `generated_wallet_address_scripts_match_go`,
+//! `PURSE_UDB_WALLET_ADDR_SCRIPTS`), OQ4 (b) stated in Go's input, the
+//! filter loads of the ignore policy and of the branch sync read by
+//! `wallet.backend_filter_loads`; the tests `watch_last_loads_the_gap_range_go_skips`,
+//! `qk0792_ignore_policy_addresses_are_watched_after_a_reopen` and
+//! `failed_sync_moves_only_gos_cursor` show Go's result beside
+//! dcr-purse's for QK-0138, QK-0792 and OQ6 (b).
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -191,13 +204,19 @@ use dcroxide_txscript::stdaddr;
 use purse_testutil::serde_json::{Value, json};
 use purse_testutil::{SplitMix64, hex, oracle_or_skip};
 use purse_udb::addrmgr::ChainParams;
+use support::addrgen::{
+    ADDR_GEN_OPS, Inserted, generate_wallet_addresses, go_script_stating_oq4b, without_inserted,
+};
 use support::auxgen::{AUX_GEN_OPS, generate_aux, group_aux};
 use support::compare::{comparable, corpus, differential, go_run};
 use support::generator::{
     CHANGE_OPS, GEN_OPS, PASS_OPS, Shape, WATCH_OPS, change_kind, generate, generate_change,
     generate_passphrase, generate_watching, watch_kind,
 };
-use support::gocorpus::{GO15, SKIPPED, check_refusal, go_corpus, prefix, skipped};
+use support::gocorpus::{
+    GO15, SKIPPED, WALLET_ADDRESSES, WALLET_ADDRESSES_DIVERGENT, check_refusal, go_corpus, prefix,
+    skipped,
+};
 use support::runner::auxops::AUX_OPS;
 use support::runner::{self, SUPPORTED};
 use support::scratch;
@@ -281,6 +300,15 @@ fn go_corpus_scripts_match_go() {
                 );
                 before += n;
             }
+            None if name == WALLET_ADDRESSES => {
+                let n = wallet_addresses_stating(&mut o, script);
+                eprintln!(
+                    "{name}: {n} operations, all equal but {WALLET_ADDRESSES_DIVERGENT:?} \
+                     and the exports, which differ as OQ4 (b) states"
+                );
+                whole += 1;
+                ops += n;
+            }
             None if name == "03-locking" => {
                 let n = differential_stating(&mut o, name, script, |go, rust| {
                     state_conversion_removes_account_key(go, rust, "2");
@@ -304,7 +332,49 @@ fn go_corpus_scripts_match_go() {
     );
     assert_eq!(whole + SKIPPED.len(), corpus.len());
     // The counts PARITY.md and ADR-0002 record.
-    assert_eq!((whole, ops, before), (16, 748, 69), "Go corpus counts");
+    assert_eq!((whole, ops, before), (19, 888, 16), "Go corpus counts");
+}
+
+/// The Go corpus script `18-wallet-addresses` on both sides, whole: its
+/// records but [`WALLET_ADDRESSES_DIVERGENT`] equal, those stated by OQ4
+/// (b) (`support::gocorpus::check_wallet_addresses_records`), the bytes
+/// drawn equal, and the checkpoint and final exports equal masked and
+/// unmasked once Go's carry dcr-purse's last returned children and the
+/// address row of the child dcr-purse issues after the reopen where Go
+/// issues one again (`state_wallet_addresses_export`). Returns the number
+/// of records.
+fn wallet_addresses_stating(o: &mut purse_testutil::Oracle, script: &Value) -> usize {
+    use support::compare::{
+        check_wallet_draws, compare_parsed, compare_parsed_exact, go_checkpoints,
+    };
+    use support::gocorpus::{check_wallet_addresses_records, state_wallet_addresses_export};
+    let what = WALLET_ADDRESSES;
+    let dir = scratch("wallet-addresses");
+    let (go, go_pe) = go_run(o, script, &dir.join("go"));
+    let rust = runner::run(script, &dir.join("rust"))
+        .unwrap_or_else(|e| panic!("{what}: Rust runner: {e}"));
+    check_wallet_addresses_records(script, &go, &rust.results);
+    check_wallet_draws(what, script, &go, &rust.results);
+    let go_cps = go_checkpoints(&go, &dir.join("go"));
+    assert_eq!(go_cps.len(), rust.checkpoints.len(), "{what}: checkpoints");
+    for ((name, g), (_, r)) in go_cps.iter().zip(&rust.checkpoints) {
+        let at = go
+            .iter()
+            .position(|x| x["op"] == "rt.checkpoint" && x["ok"]["file"] == format!("{name}.pe"))
+            .expect("the checkpoint's record");
+        let mut g = purse_export_check::parse(g).expect("Go checkpoint");
+        let r = purse_export_check::parse(r).expect("Rust checkpoint");
+        state_wallet_addresses_export(&mut g, &r, script, &go, &rust.results, at);
+        compare_parsed(&format!("{what}: checkpoint {name}"), &g, &r);
+        compare_parsed_exact(&format!("{what}: checkpoint {name}"), &g, &r);
+    }
+    let mut g = purse_export_check::parse(&go_pe).expect("Go export");
+    let r = purse_export_check::parse(&rust.export).expect("Rust export");
+    state_wallet_addresses_export(&mut g, &r, script, &go, &rust.results, go.len());
+    compare_parsed(what, &g, &r);
+    compare_parsed_exact(what, &g, &r);
+    let _ = std::fs::remove_dir_all(&dir);
+    go.len()
 }
 
 /// [`support::compare::differential`] for a script whose final exports
@@ -435,26 +505,12 @@ fn supported_operations_are_gos_and_all_exercised() {
 }
 
 /// The operations of Go's vocabulary the Rust runner does not implement
-/// yet, each with the reason. No address manager (`mgr.`) or transaction
-/// store (`store.`) operation is pending; of the wallet session, the
-/// address issuance operations are (the address buffers, brief Phase 4,
-/// P3).
+/// yet, each with the reason. No address manager (`mgr.`), transaction
+/// store (`store.`) or wallet session (`wallet.`) operation is pending.
 const PENDING: &[(&str, &str)] = &[
     (
         "udb.needs_migration",
         "dcr-purse reads no dcrwallet database (ADR-0013)",
-    ),
-    (
-        "wallet.new_external_address",
-        "the wallet package (brief Phases 4 and 5)",
-    ),
-    (
-        "wallet.new_internal_address",
-        "the wallet package (brief Phases 4 and 5)",
-    ),
-    (
-        "wallet.branch_next_indexes",
-        "the wallet package (brief Phases 4 and 5)",
     ),
     ("udb.set_vsp_host", NO_HOST_WRITE),
     ("udb.set_vsp_pub_key", NO_HOST_WRITE),
@@ -1652,10 +1708,10 @@ fn generated_wallet_select_scripts_match_go() {
 /// `Manager::lock`, which drops every account key on every call, so the
 /// same `LockAccount` is refused, the account being locked already. Every
 /// other record and the exports are equal, and the bytes each side draws in
-/// the session are set side by side by `support::compare::check_wallet_draws`
-/// (Go's `wallet.open` draws 96 bytes in the first script, two accounts
-/// having a passphrase of their own, and 64 in the second; dcr-purse's 32
-/// in both). The generated wallet session scripts never draw such a lock
+/// the session are compared by `support::compare::check_wallet_draws`
+/// (`wallet.open` draws 96 bytes on both sides in the first script, two
+/// accounts having a passphrase of their own, and 64 in the second). The
+/// generated wallet session scripts never draw such a lock
 /// (`support::walletgen`).
 #[test]
 fn wallet_lock_inherits_lock_all() {
@@ -1747,6 +1803,439 @@ fn wallet_lock_inherits_lock_all() {
         support::compare::compare_exports(&what, &go_pe, &rust.export);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The `--watchlast` divergence (QK-0138, QK-0248; PARITY.md,
+/// `purse-wallet`, item (8); ADR-0012 Rule 7) through
+/// `wallet.load_active_data_filters`, with Go's result beside dcr-purse's.
+/// Account 0's external branch has returned child 30 and nothing else has
+/// returned an address; the gap limit is 5 and `watch_last` 2. Go starts
+/// the external branch at 30 + 5 - 5 - 2 = 28 and loads children 28 to 35;
+/// for the three branches that returned nothing (account 0's internal
+/// branch, both of account 1's) `end - gapLimit` wraps, the start lands
+/// past the end and Go loads none of them. dcr-purse loads the same
+/// external run and, for each of those branches, its gap range, children
+/// 0 to 4, which is what Go itself loads for them with `watch_last` 0 (the
+/// second Go run). Every other record, the bytes drawn and the exports are
+/// equal.
+#[test]
+fn watch_last_loads_the_gap_range_go_skips() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let script = |watch_last: u32| {
+        json!({
+            "format": "purse-opscript 1",
+            "name": format!("QK-0138 --watchlast {watch_last}"),
+            "setup": {"network": "simnet", "seed": "6666666666666666666666666666666666666666666666666666666666666666",
+                      "pubpass": "public", "privpass": "private",
+                      "rand": "6666666666666666666666666666666666666666666666666666666666666666",
+                      "clock": 1_795_600_000},
+            "ops": [
+                {"op": "mgr.unlock", "pass": "private"},
+                {"op": "mgr.new_account", "name": "one"},
+                {"op": "mgr.mark_returned_child_index", "account": 0, "branch": 0, "child": 30},
+                {"op": "mgr.lock"},
+                {"op": "wallet.open", "backend": "recording", "gap_limit": 5, "watch_last": watch_last},
+                // 5: the divergent record.
+                {"op": "wallet.load_active_data_filters"},
+                {"op": "wallet.close"},
+            ],
+        })
+    };
+    let dir = scratch("watch-last");
+    let (go, go_pe) = go_run(&mut o, &script(2), &dir.join("go"));
+    let (go_full, _) = go_run(&mut o, &script(0), &dir.join("go-full"));
+    let rust = runner::run(&script(2), &dir.join("rust"))
+        .unwrap_or_else(|e| panic!("watch_last: Rust runner: {e}"));
+    let r = &rust.results;
+    assert_eq!(go.len(), r.len(), "record count");
+    let loads = |v: &Value| -> Vec<Vec<String>> {
+        v["ok"]
+            .as_array()
+            .unwrap_or_else(|| panic!("a list of loads: {v}"))
+            .iter()
+            .map(|l| {
+                assert_eq!(l["reload"], false);
+                assert_eq!(l["outpoints"], json!([]));
+                l["addrs"]
+                    .as_array()
+                    .expect("addrs")
+                    .iter()
+                    .map(|a| a.as_str().expect("address").to_owned())
+                    .collect()
+            })
+            .collect()
+    };
+    let (g, full, rr) = (loads(&go[5]), loads(&go_full[5]), loads(&r[5]));
+    eprintln!(
+        "watch_last 2: Go loads {:?} children in {} calls; dcr-purse {:?} in {}; Go with watch_last 0 {:?}",
+        g.iter().map(Vec::len).collect::<Vec<_>>(),
+        g.len(),
+        rr.iter().map(Vec::len).collect::<Vec<_>>(),
+        rr.len(),
+        full.iter().map(Vec::len).collect::<Vec<_>>(),
+    );
+    // Go: the external run of account 0 only, children 28 to 35.
+    assert_eq!(g.len(), 1, "Go's calls: {g:?}");
+    assert_eq!(g[0].len(), 8, "Go's external run");
+    // Go with watch_last 0: children 0 to 35 of that branch and 0 to 4 of
+    // the other three.
+    assert_eq!(full.len(), 4, "Go's calls with watch_last 0: {full:?}");
+    let full_ext = full
+        .iter()
+        .find(|l| l.len() == 36)
+        .expect("the whole external branch");
+    assert_eq!(
+        full_ext[28..],
+        g[0][..],
+        "the run Go loads is the branch's last 8"
+    );
+    let gaps: BTreeSet<&Vec<String>> = full.iter().filter(|l| l.len() == 5).collect();
+    assert_eq!(gaps.len(), 3, "three gap ranges with watch_last 0");
+    // dcr-purse: Go's run, and each gap range Go skips.
+    let mut expect: BTreeSet<&Vec<String>> = gaps;
+    expect.insert(&g[0]);
+    assert_eq!(
+        rr.iter().collect::<BTreeSet<_>>(),
+        expect,
+        "dcr-purse's calls"
+    );
+    for (i, (gg, x)) in go.iter().zip(r).enumerate() {
+        if i != 5 {
+            assert_eq!(comparable(gg), comparable(x), "op {i}");
+        }
+    }
+    support::compare::check_wallet_draws("watch_last", &script(2), &go, r);
+    support::compare::compare_exports("watch_last", &go_pe, &rust.export);
+    support::compare::compare_exports_exact("watch_last", &go_pe, &rust.export);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// QK-0792's oracle confirmation (plan finding N1; PARITY.md,
+/// `purse-wallet`, item (5)): addresses issued past the gap limit under
+/// the ignore policy, then a reopen and `wallet.load_active_data_filters`,
+/// which is what dcrwallet runs at startup and on a reconnect. With a gap
+/// limit of 3, account 0 issues external children 0 to 5. Go at the pin
+/// never records them as returned, so after the reopen its filter covers
+/// children 0 to 2 of the branch and leaves the three issued past the gap
+/// unwatched (a payment to them goes unseen); dcr-purse records child 5 as
+/// returned in the same write (OQ4 (b)), so its filter covers 0 to 8,
+/// every issued address included. Every other record and the bytes drawn
+/// are equal; the exports differ only by that last returned child.
+#[test]
+fn qk0792_ignore_policy_addresses_are_watched_after_a_reopen() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let mut ops = vec![json!({"op": "wallet.open", "backend": "recording", "gap_limit": 3})];
+    for _ in 0..6 {
+        ops.push(json!({"op": "wallet.new_external_address", "account": 0, "policy": "ignore"}));
+    }
+    ops.push(json!({"op": "wallet.close"}));
+    ops.push(json!({"op": "wallet.open", "backend": "recording", "gap_limit": 3}));
+    let load = ops.len();
+    ops.push(json!({"op": "wallet.load_active_data_filters"}));
+    ops.push(json!({"op": "wallet.close"}));
+    let script = json!({
+        "format": "purse-opscript 1",
+        "name": "QK-0792: ignore-policy addresses after a reopen",
+        "setup": {"network": "simnet", "seed": "7979797979797979797979797979797979797979797979797979797979797979",
+                  "pubpass": "public", "privpass": "private",
+                  "rand": "7979797979797979797979797979797979797979797979797979797979797979",
+                  "clock": 1_795_600_000},
+        "ops": ops,
+    });
+    let what = "QK-0792";
+    let dir = scratch("qk0792");
+    let (go, go_pe) = go_run(&mut o, &script, &dir.join("go"));
+    let rust = runner::run(&script, &dir.join("rust"))
+        .unwrap_or_else(|e| panic!("{what}: Rust runner: {e}"));
+    let r = &rust.results;
+    assert_eq!(go.len(), r.len(), "{what}: record count");
+    let issued: Vec<String> = go[1..7]
+        .iter()
+        .map(|x| {
+            x["ok"]["addr"]
+                .as_str()
+                .expect("an issued address")
+                .to_owned()
+        })
+        .collect();
+    let calls = |v: &Value| -> Vec<Vec<String>> {
+        v["ok"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{what}: a list of loads: {v}"))
+            .iter()
+            .map(|l| {
+                l["addrs"]
+                    .as_array()
+                    .expect("addrs")
+                    .iter()
+                    .map(|a| a.as_str().expect("address").to_owned())
+                    .collect()
+            })
+            .collect()
+    };
+    let (g, rr) = (calls(&go[load]), calls(&r[load]));
+    let watched = |c: &[Vec<String>]| -> Vec<bool> {
+        issued
+            .iter()
+            .map(|a| c.iter().any(|l| l.contains(a)))
+            .collect()
+    };
+    eprintln!(
+        "{what}: issued children 0 to 5; watched after the reopen, Go {:?} in calls of {:?}, \
+         dcr-purse {:?} in calls of {:?}",
+        watched(&g),
+        g.iter().map(Vec::len).collect::<Vec<_>>(),
+        watched(&rr),
+        rr.iter().map(Vec::len).collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        watched(&g),
+        [true, true, true, false, false, false],
+        "{what}: Go"
+    );
+    assert_eq!(watched(&rr), [true; 6], "{what}: dcr-purse");
+    let lens = |c: &[Vec<String>]| {
+        let mut v: Vec<usize> = c.iter().map(Vec::len).collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(lens(&g), [3, 3], "{what}: Go's calls (each branch 0 to 2)");
+    assert_eq!(lens(&rr), [3, 9], "{what}: dcr-purse's calls");
+    for (i, (gg, x)) in go.iter().zip(r).enumerate() {
+        if i != load {
+            assert_eq!(comparable(gg), comparable(x), "{what}: op {i}");
+        }
+    }
+    support::compare::check_wallet_draws(what, &script, &go, r);
+    let mut ge = purse_export_check::parse(&go_pe).expect("Go export");
+    let re = purse_export_check::parse(&rust.export).expect("Rust export");
+    support::gocorpus::state_wallet_addresses_export(&mut ge, &re, &script, &go, r, go.len());
+    support::compare::compare_parsed(what, &ge, &re);
+    support::compare::compare_parsed_exact(what, &ge, &re);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// OQ6 (b) (PARITY.md, `purse-wallet`, item (6)), with Go's result beside
+/// dcr-purse's: a `SyncLastReturnedAddress` whose write fails. Account 0's
+/// external branch has used child 2; a sync to child 4 succeeds on both
+/// sides (the next child is 5), then a sync to child 2^31 fails in
+/// `SyncAccountToAddrIndex` (`child index 2147483648 exceeds max`) on both
+/// sides. Go has already moved its cursor to 2^31 - 2 before the write, so
+/// its next external child is then 2^31 + 1 and `CurrentAddress` fails
+/// deriving a hardened child from the public key; dcr-purse changes memory
+/// only after the write commits, so its next child stays 5 and
+/// `CurrentAddress` is the address at 5. Every other record, the bytes
+/// drawn and the exports are equal (the failed write changed no row on
+/// either side).
+#[test]
+fn failed_sync_moves_only_gos_cursor() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let script = json!({
+        "format": "purse-opscript 1",
+        "name": "OQ6 (b): a failed SyncLastReturnedAddress",
+        "setup": {"network": "simnet", "seed": "6767676767676767676767676767676767676767676767676767676767676767",
+                  "pubpass": "public", "privpass": "private",
+                  "rand": "6767676767676767676767676767676767676767676767676767676767676767",
+                  "clock": 1_795_600_000},
+        "ops": [
+            {"op": "mgr.unlock", "pass": "private"},
+            {"op": "mgr.mark_used_child_index", "account": 0, "branch": 0, "child": 2},
+            {"op": "mgr.lock"},
+            {"op": "wallet.open", "backend": "recording", "gap_limit": 5},
+            {"op": "wallet.branch_next_indexes", "account": 0},
+            {"op": "wallet.sync_last_returned_address", "account": 0, "branch": 0, "child": 4},
+            {"op": "wallet.branch_next_indexes", "account": 0},
+            {"op": "wallet.address_at_idx", "account": 0, "branch": 0, "child": 5},
+            // 8: the failing write.
+            {"op": "wallet.sync_last_returned_address", "account": 0, "branch": 0, "child": 2_147_483_648_u64},
+            // 9 and 10: the divergent records.
+            {"op": "wallet.branch_next_indexes", "account": 0},
+            {"op": "wallet.current_address", "account": 0},
+            {"op": "wallet.close"},
+            {"op": "mgr.account_properties", "account": 0},
+        ],
+    });
+    let what = "OQ6 (b)";
+    let dir = scratch("oq6b");
+    let (go, go_pe) = go_run(&mut o, &script, &dir.join("go"));
+    let rust = runner::run(&script, &dir.join("rust"))
+        .unwrap_or_else(|e| panic!("{what}: Rust runner: {e}"));
+    let r = &rust.results;
+    assert_eq!(go.len(), r.len(), "{what}: record count");
+    eprintln!(
+        "{what}: after the failed sync, Go's next indexes {} and CurrentAddress {}; \
+         dcr-purse's {} and {}",
+        go[9]["ok"], go[10]["err"], r[9]["ok"], r[10]["ok"]
+    );
+    assert_eq!(
+        r[6]["ok"],
+        json!({"external": 5, "internal": 0}),
+        "{what}: op 6"
+    );
+    assert_eq!(
+        go[8]["err"]["kind"], "Invalid",
+        "{what}: Go op 8: {}",
+        go[8]
+    );
+    assert_eq!(
+        go[8]["err"]["text"], "invalid operation: child index 2147483648 exceeds max",
+        "{what}: Go op 8"
+    );
+    // Go: the cursor moved before the write.
+    assert_eq!(
+        go[9]["ok"],
+        json!({"external": 2_147_483_649_u64, "internal": 0}),
+        "{what}: Go op 9"
+    );
+    assert!(go[10].get("err").is_some(), "{what}: Go op 10: {}", go[10]);
+    // dcr-purse: memory unchanged by the failed write.
+    assert_eq!(r[9]["ok"], r[6]["ok"], "{what}: dcr-purse op 9");
+    assert_eq!(
+        r[10]["ok"]["addr"], go[7]["ok"]["addr"],
+        "{what}: dcr-purse op 10"
+    );
+    for (i, (g, x)) in go.iter().zip(r).enumerate() {
+        if ![9, 10].contains(&i) {
+            assert_eq!(comparable(g), comparable(x), "{what}: op {i}");
+        }
+    }
+    assert_eq!(go[12]["ok"]["extret"], 4, "{what}: the last returned child");
+    support::compare::check_wallet_draws(what, &script, &go, r);
+    support::compare::compare_exports(what, &go_pe, &rust.export);
+    support::compare::compare_exports_exact(what, &go_pe, &rust.export);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The address buffers' generated scripts (`support::addrgen`,
+/// `PURSE_UDB_WALLET_ADDR_SCRIPTS`, default 8) on the four networks in
+/// turn: allocations under each gap policy and none, failed allocations,
+/// syncs up, down and failing, the readers, the change address and the
+/// filter loads, across sessions, reopens and checkpoints. OQ4 (b) is
+/// stated in Go's input (`support::addrgen::go_script_stating_oq4b`): Go
+/// runs the script with each address the Rust run issued recorded as
+/// returned right after its issuance, and every record, checkpoint export
+/// and final export, masked and unmasked, and the bytes drawn must then be
+/// equal. Go's run of the script as written is shown beside: the number of
+/// records in which it differs from dcr-purse's, the footprint of OQ4 (b)
+/// (plus QK-0270's panics, which a `Policy` error matches in the
+/// statement).
+#[test]
+fn generated_wallet_address_scripts_match_go() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let count: usize = std::env::var("PURSE_UDB_WALLET_ADDR_SCRIPTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let mut rng = SplitMix64::from_env("purse-udb-wallet-addresses-generated");
+    let (mut ops, mut stated, mut footprint, mut scripts_differing) = (0, 0, 0, 0);
+    let mut loads_reported = 0;
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut errors: BTreeMap<String, usize> = BTreeMap::new();
+    let mut networks: BTreeMap<String, usize> = BTreeMap::new();
+    for id in 0..count {
+        let script = generate_wallet_addresses(&mut rng, id);
+        let what = format!("generated wallet addresses {id}: {script}");
+        let (results, inserted, differing) = differential_stating_oq4b(&mut o, &what, &script);
+        ops += results.len();
+        stated += inserted;
+        footprint += differing;
+        scripts_differing += usize::from(differing > 0);
+        *networks
+            .entry(
+                script["setup"]["network"]
+                    .as_str()
+                    .expect("network")
+                    .to_owned(),
+            )
+            .or_default() += 1;
+        for r in &results {
+            let op = r["op"].as_str().expect("op").to_owned();
+            if r.get("err").is_some() {
+                *errors.entry(op.clone()).or_default() += 1;
+            }
+            if op == "wallet.backend_filter_loads" {
+                loads_reported += r["ok"].as_array().map_or(0, Vec::len);
+            }
+            *seen.entry(op).or_default() += 1;
+        }
+    }
+    eprintln!(
+        "{count} generated wallet address scripts, {ops} operations equal with {stated} issued \
+         addresses recorded as returned on Go's side (OQ4 (b)), {loads_reported} filter loads \
+         reported by wallet.backend_filter_loads; Go's run of the scripts as written differs \
+         from dcr-purse's in {footprint} records of {scripts_differing} scripts; networks {networks:?}; by operation {seen:?}; errors {errors:?}"
+    );
+    if count >= 8 {
+        assert_eq!(networks.len(), 4, "all four networks");
+        for op in ADDR_GEN_OPS {
+            assert!(seen.contains_key(*op), "{op} never drawn");
+        }
+        assert!(stated > 0, "no address issued");
+    }
+}
+
+/// Runs `script` on both sides with OQ4 (b) stated in Go's input
+/// (`support::addrgen`), compares every record, the bytes drawn, every
+/// checkpoint and the final export, masked and unmasked, then runs Go on
+/// the script as written. Returns Go's records of the stated run (the
+/// inserted ones taken out), the number of inserted syncs and the number
+/// of records in which Go's run as written differs from dcr-purse's (a Go
+/// panic matched by an error counting as equal).
+fn differential_stating_oq4b(
+    o: &mut purse_testutil::Oracle,
+    what: &str,
+    script: &Value,
+) -> (Vec<Value>, usize, usize) {
+    use support::compare::{
+        check_record, check_wallet_draws, compare_checkpoints, compare_exports,
+        compare_exports_exact, go_checkpoints,
+    };
+    let dir = scratch("wallet-addr");
+    let rust = runner::run(script, &dir.join("rust"))
+        .unwrap_or_else(|e| panic!("{what}: Rust runner: {e}"));
+    let (stated, inserted) = go_script_stating_oq4b(script, &rust.results);
+    let (go_all, go_pe) = go_run(o, &stated, &dir.join("go"));
+    let go = without_inserted(what, &go_all, &inserted);
+    assert_eq!(go.len(), rust.results.len(), "{what}: record count");
+    for (g, r) in go.iter().zip(&rust.results) {
+        check_record(what, g, r);
+    }
+    check_wallet_draws(what, script, &go, &rust.results);
+    let go_cps = go_checkpoints(&go_all, &dir.join("go"));
+    compare_checkpoints(what, &go_cps, &rust.checkpoints);
+    compare_exports(what, &go_pe, &rust.export);
+    for ((name, g), (_, r)) in go_cps.iter().zip(&rust.checkpoints) {
+        compare_exports_exact(&format!("{what}: checkpoint {name}"), g, r);
+    }
+    compare_exports_exact(what, &go_pe, &rust.export);
+    let (plain, _) = go_run(o, script, &dir.join("go-plain"));
+    assert_eq!(
+        plain.len(),
+        rust.results.len(),
+        "{what}: Go's plain record count"
+    );
+    let differing = plain
+        .iter()
+        .zip(&rust.results)
+        .filter(|(g, r)| {
+            comparable(g) != comparable(r)
+                && !(g["err"]["kind"] == "Panic" && r.get("err").is_some())
+        })
+        .count();
+    let _ = std::fs::remove_dir_all(&dir);
+    let syncs = inserted
+        .iter()
+        .filter(|x| matches!(x, Inserted::Sync(_)))
+        .count();
+    (go, syncs, differing)
 }
 
 /// Account `num`'s record in an export's `[accounts]`: its `encpriv` and

@@ -1,0 +1,456 @@
+{
+ "format": "purse-opscript 1",
+ "name": "wallet session: address readers, change addresses and the branch sync (regnet)",
+ "setup": {
+  "network": "regnet",
+  "seed": "6767676767676767676767676767676767676767676767676767676767676767",
+  "pubpass": "public",
+  "privpass": "private",
+  "rand": "6767676767676767676767676767676767676767676767676767676767676767",
+  "clock": 1795600000
+ },
+ "ops": [
+  {
+   "op": "mgr.unlock",
+   "pass": "private"
+  },
+  {
+   "op": "mgr.new_account",
+   "name": "second"
+  },
+  {
+   "op": "mgr.import_private_key",
+   "key": "0000000000000000000000000000000000000000000000000000000000000001",
+   "label": "k1"
+  },
+  {
+   "op": "mgr.import_private_key",
+   "key": "0000000000000000000000000000000000000000000000000000000000000002",
+   "label": "k2"
+  },
+  {
+   "op": "mgr.import_script",
+   "script": "512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f951ae",
+   "label": "s1"
+  },
+  {
+   "op": "mgr.import_xpub_account",
+   "name": "watched",
+   "xpub": {
+    "seed": "6767676767676767676767676767676767676767676767676767676767676767",
+    "path": [
+     "44'",
+     "1'",
+     "5'"
+    ]
+   }
+  },
+  {
+   "op": "mgr.import_voting_account",
+   "name": "vote",
+   "pass": "v",
+   "xpriv": {
+    "seed": "6767676767676767676767676767676767676767676767676767676767676767",
+    "path": [
+     "44'",
+     "1'",
+     "7'"
+    ]
+   }
+  },
+  {
+   "op": "mgr.mark_used_child_index",
+   "account": 0,
+   "branch": 0,
+   "child": 2
+  },
+  {
+   "op": "mgr.mark_returned_child_index",
+   "account": 0,
+   "branch": 0,
+   "child": 3
+  },
+  {
+   "op": "mgr.lock"
+  },
+  {
+   "op": "wallet.open",
+   "gap_limit": 4,
+   "backend": "recording"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.current_address",
+   "account": 0
+  },
+  {
+   "op": "wallet.address_at_idx",
+   "account": 0,
+   "branch": 0,
+   "child": 4
+  },
+  {
+   "op": "wallet.address_at_idx",
+   "account": 0,
+   "branch": 1,
+   "child": 0
+  },
+  {
+   "op": "wallet.address_at_idx",
+   "account": 0,
+   "branch": 2,
+   "child": 0
+  },
+  {
+   "op": "wallet.address_at_idx",
+   "account": 0,
+   "branch": 0,
+   "child": 2147483648
+  },
+  {
+   "op": "wallet.address_at_idx",
+   "account": 9,
+   "branch": 0,
+   "child": 0
+  },
+  {
+   "op": "wallet.address_at_idx",
+   "account": 2147483648,
+   "branch": 0,
+   "child": 3
+  },
+  {
+   "op": "wallet.address_at_idx",
+   "account": 2147483647,
+   "branch": 0,
+   "child": 0
+  },
+  {
+   "op": "wallet.address_at_idx",
+   "account": 0,
+   "branch": 0,
+   "child": 30
+  },
+  {
+   "op": "wallet.new_external_address",
+   "account": 0,
+   "policy": "error"
+  },
+  {
+   "op": "wallet.new_external_address",
+   "account": 0,
+   "policy": "error"
+  },
+  {
+   "op": "wallet.new_external_address",
+   "account": 0,
+   "policy": "error"
+  },
+  {
+   "op": "wallet.new_external_address",
+   "account": 0,
+   "policy": "error"
+  },
+  {
+   "op": "wallet.current_address",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_external_address",
+   "account": 0,
+   "policy": "ignore"
+  },
+  {
+   "op": "wallet.new_external_address",
+   "account": 0,
+   "policy": "ignore"
+  },
+  {
+   "op": "wallet.new_external_address",
+   "account": 0,
+   "policy": "wrap"
+  },
+  {
+   "op": "wallet.backend_filter_loads"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_internal_address",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_change_address",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_change_address",
+   "account": 2147483647
+  },
+  {
+   "op": "wallet.new_change_address",
+   "account": 2147483649
+  },
+  {
+   "op": "wallet.new_change_address",
+   "account": 9
+  },
+  {
+   "op": "wallet.new_change_address",
+   "account": 2147483648
+  },
+  {
+   "op": "wallet.new_internal_address",
+   "account": 1,
+   "policy": "wrap"
+  },
+  {
+   "op": "wallet.new_external_address",
+   "account": 2147483649
+  },
+  {
+   "op": "wallet.new_external_address",
+   "account": 1,
+   "policy": "ignore"
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 0,
+   "branch": 0,
+   "child": 8
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 0,
+   "branch": 1,
+   "child": 2
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 2147483648,
+   "branch": 1,
+   "child": 0
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 1,
+   "branch": 1,
+   "child": 0
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 1,
+   "branch": 0,
+   "child": 0
+  },
+  {
+   "op": "wallet.backend_filter_loads"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "rt.checkpoint",
+   "name": "synced"
+  },
+  {
+   "op": "wallet.load_active_data_filters"
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 0,
+   "branch": 0,
+   "child": 5
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.current_address",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_external_address",
+   "account": 0,
+   "policy": "error"
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 0,
+   "branch": 0,
+   "child": 20
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 1,
+   "branch": 0,
+   "child": 3
+  },
+  {
+   "op": "wallet.backend_filter_loads"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 1
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 0,
+   "branch": 2,
+   "child": 1
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 9,
+   "branch": 0,
+   "child": 1
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 2147483647,
+   "branch": 0,
+   "child": 1
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "ref": "k1"
+   }
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "ref": "k2"
+   }
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "ref": "s1"
+   }
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "p2sh": "51"
+   }
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": "Rs9XwU5No78Wbj1axUttiJYJ5wmAzaU5Fky"
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": "RsMwW26mZN8Rw6HmNPJ5AHTmqcg1Sywhi7e"
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": "RsQSivKGtWSXzbqJeGQ9fWH9aCVrqUfWb6K"
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": "RsHFGGMmjDmUjpqSQZwetYn75EdeVTM2jYU"
+  },
+  {
+   "op": "wallet.imported_addresses",
+   "account": "imported"
+  },
+  {
+   "op": "wallet.imported_addresses",
+   "account": "default"
+  },
+  {
+   "op": "wallet.imported_addresses",
+   "account": "we\"ird \u2713"
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 0,
+   "branch": 0,
+   "child": 2147483648
+  },
+  {
+   "op": "wallet.close"
+  },
+  {
+   "op": "mgr.account_properties",
+   "account": 0
+  },
+  {
+   "op": "mgr.account_properties",
+   "account": 1
+  },
+  {
+   "op": "wallet.open",
+   "gap_limit": 0
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_external_address",
+   "account": 0,
+   "policy": "ignore"
+  },
+  {
+   "op": "wallet.new_external_address",
+   "account": 0,
+   "policy": "error"
+  },
+  {
+   "op": "wallet.new_external_address",
+   "account": 0,
+   "policy": "wrap"
+  },
+  {
+   "op": "wallet.new_internal_address",
+   "account": 0,
+   "policy": "wrap"
+  },
+  {
+   "op": "wallet.current_address",
+   "account": 0
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 0,
+   "branch": 0,
+   "child": 4
+  },
+  {
+   "op": "wallet.current_address",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_change_address",
+   "account": 0
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "rt.checkpoint",
+   "name": "gap-zero"
+  },
+  {
+   "op": "wallet.close"
+  },
+  {
+   "op": "mgr.account_properties",
+   "account": 0
+  }
+ ]
+}

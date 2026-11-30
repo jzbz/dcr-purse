@@ -14,6 +14,7 @@
 )]
 
 use std::collections::{HashMap, HashSet};
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dcroxide_crypto::rand::Prng;
@@ -367,33 +368,26 @@ impl Runner {
         })
     }
 
-    /// The stream a random store operation draws from: dcrd's generator
-    /// keyed by its `rand` argument (Go's `streamKey`, which restarts the
-    /// injected stream under the key), or, without one, the stream the last
-    /// random store operation left, when nothing has drawn since.
+    /// The stream a random store operation draws from: the runner's
+    /// stream restarted under its `rand` argument (Go's `streamKey`), or,
+    /// without one, the runner's stream where it stands, which is where
+    /// Go's stands, every earlier operation having drawn what Go's drew.
     pub(super) fn take_stream(&mut self, a: &Args<'_>) -> Result<Prng, String> {
         if a.has("rand") {
             let k: [u8; 32] = a
                 .hex("rand")?
                 .try_into()
                 .map_err(|_| fault(format!("{}: rand must be 32 bytes of hex", a.op)))?;
-            self.stream = None;
             return Ok(Prng::from_seed(k));
         }
-        match self.stream.take() {
-            Some(p) if self.drawn.load(Ordering::Relaxed) == self.stream_mark => Ok(p),
-            _ => Err(fault(format!(
-                "{}: without rand, the Rust runner draws what Go draws only right after \
-                 another random store operation, with nothing drawn in between",
-                a.op
-            ))),
-        }
+        let mut shared = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(std::mem::replace(&mut *shared, Prng::from_seed([0; 32])))
     }
 
-    /// Keeps the stream a random store operation leaves for the next.
+    /// Puts the stream a random store operation leaves back as the
+    /// runner's, for whatever draws next.
     pub(super) fn put_stream(&mut self, p: Prng) {
-        self.stream = Some(p);
-        self.stream_mark = self.drawn.load(Ordering::Relaxed);
+        *self.rng.lock().unwrap_or_else(PoisonError::into_inner) = p;
     }
 
     fn arg_tx(&self, a: &Args<'_>, key: &str) -> Result<TxRecord, String> {

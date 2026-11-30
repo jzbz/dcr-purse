@@ -940,8 +940,8 @@ func (j *jsonRaw) UnmarshalJSON(b []byte) error {
 // every other argument is read, right before the store draws, so the
 // operation draws from the start of the stream that key names whatever
 // the script drew before it: this is how a script pins the stream a
-// selection reads, and how the Rust runner, whose address manager draws
-// from a stream of its own, draws what Go draws (ADR-0002 section 2).
+// selection reads, whatever the address manager drew before it (ADR-0002
+// section 2).
 func streamKey(a *opArgs) (func(), error) {
 	if !a.has("rand") {
 		return func() {}, nil

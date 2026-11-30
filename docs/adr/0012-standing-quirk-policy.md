@@ -7,6 +7,10 @@
   owner's rulings on the database divergence (2026-11-14,
   `docs/PARITY.md:70-72`), reference Go 1.27.4 (2026-11-18, spec 23 §13
   item 1) and QK-0729 (2026-11-18, `docs/QUIRKS.md:4395`).
+  *(2026-11-30: that citation is stale; QK-0729's entry, headed "QK-0729
+  — Seed words reach the wallet log through decode errors", is at
+  `docs/QUIRKS.md:4609` in this tree; the heading, not the line, is the
+  stable reference, as later QUIRKS.md entries move the line.)*
 - **Amended, 2026-11-19 (project owner):** Rule 7's default for funds held
   only until a restart or an unlock is reversed: such defects are fixed by
   default, each with a PARITY.md row and a test showing Go's behaviour,

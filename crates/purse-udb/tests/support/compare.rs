@@ -5,7 +5,6 @@
 //! The comparison of a Go run and a Rust run of one operation script
 //! (ADR-0002 section 6): records and exports.
 
-use std::collections::BTreeSet;
 use std::path::Path;
 
 use purse_export_check::{
@@ -177,79 +176,42 @@ pub fn check_record(what: &str, g: &Value, r: &Value) {
     assert_eq!(comparable(g), comparable(r), "{what}: op {}", g["i"]);
 }
 
-/// Checks the bytes each side drew in the wallet session of `script`, which
-/// [`comparable`] leaves out of the records (ADR-0002, addendum of
-/// 2026-11-29, "Draws"): Go's `wallet.open` draws its `Manager`'s
-/// 32-byte passphrase-hasher key and then 32 bytes more for each account
-/// with a passphrase of its own, which `Open` loads into the `Manager`'s
-/// cache for the address buffers (`wallet/udb/addressmanager.go:512`);
-/// dcr-purse draws the 32 bytes of the key and makes no per-account draw
-/// (PARITY.md, `purse-udb`; spec 02 section 12 hazard 3). Every other
-/// operation from `wallet.open` to `wallet.close`, `wallet.close` included,
-/// draws the same count on both sides, except a successful
-/// `mgr.set_account_passphrase`, whose count is not checked: Go draws a
-/// 32-byte hasher key there that dcr-purse does not, so that draw stays
-/// masked as every count outside a session is (no session script calls
-/// it). This pins today's difference at `wallet.open` until
-/// the Phase 4 slice that aligns the address manager's draws after setup
-/// with Go's draw order (ADR-0002 open item 2), which changes this check
-/// with the draws. The accounts with their own
-/// passphrase are followed from Go's records: a `mgr.set_account_passphrase`
-/// that succeeds adds its account, or removes it when the passphrase is
-/// empty, and a `mgr.import_voting_account` that succeeds adds the account
-/// it returns (a voting account always has its own passphrase). A failing
-/// `wallet.open` is not counted. A script holding a group is not checked:
-/// its members' effects depend on whether the group committed, which this
-/// check does not follow, and no wallet session script holds one.
+/// Checks the bytes each side drew, operation by operation, which
+/// [`comparable`] leaves out of the records: every top-level record and
+/// every group member Go and the Rust runner both made must carry the same
+/// `drawn` (ADR-0002, addendum of 2026-11-29, "Draws", and its dated note
+/// of 2026-11-29 on the alignment). The address manager draws what Go's
+/// draws after setup, in Go's order, inside a wallet session and outside
+/// one: `wallet.open` draws the manager's 32-byte passphrase-hasher key
+/// and 32 bytes for each account with a passphrase of its own as it loads
+/// the address buffers, as Go's `Open` does through `loadAccountInfo`
+/// (`wallet/udb/addressmanager.go:510-517`; `wallet/wallet.go:5456-5494`),
+/// and a successful `SetAccountPassphrase` draws its account's 32-byte
+/// hasher key before the salt and the nonce (PARITY.md, `purse-udb`). So
+/// there is no formula and no exception: a count that differs is a
+/// failure wherever it occurs. `script` is not read; the records carry
+/// the operation names.
 pub fn check_wallet_draws(what: &str, script: &Value, go: &[Value], rust: &[Value]) {
-    let ops = script["ops"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    if !ops.iter().any(|o| o["op"] == "wallet.open") || go.iter().any(|g| g.get("ops").is_some()) {
-        return;
-    }
+    let _ = script;
     let drawn = |v: &Value| v["drawn"].as_u64().unwrap_or(0);
-    let mut own: BTreeSet<u64> = BTreeSet::new();
-    let mut in_session = false;
     for (g, r) in go.iter().zip(rust) {
-        let i = g["i"].as_u64().expect("record index");
-        let op = &ops[usize::try_from(i).expect("index")];
-        let ok = g.get("err").is_none();
-        match g["op"].as_str().unwrap_or_default() {
-            "mgr.set_account_passphrase" if ok => {
-                let account = op["account"].as_u64().expect("account");
-                if op["pass"].as_str().is_some_and(str::is_empty) {
-                    own.remove(&account);
-                } else {
-                    own.insert(account);
-                }
+        let i = &g["i"];
+        let name = g["op"].as_str().unwrap_or_default();
+        assert_eq!(
+            drawn(g),
+            drawn(r),
+            "{what}: op {i}: {name}'s bytes drawn (Go, Rust)"
+        );
+        if let (Some(gm), Some(rm)) = (g["ops"].as_array(), r["ops"].as_array()) {
+            for (x, y) in gm.iter().zip(rm) {
+                assert_eq!(
+                    drawn(x),
+                    drawn(y),
+                    "{what}: op {i}: member {}: {}'s bytes drawn (Go, Rust)",
+                    x["i"],
+                    x["op"]
+                );
             }
-            "mgr.import_voting_account" if ok => {
-                own.insert(g["ok"].as_u64().expect("voting account number"));
-            }
-            "wallet.open" => {
-                if ok {
-                    let k = u64::try_from(own.len()).expect("small");
-                    let go_open = k
-                        .checked_add(1)
-                        .and_then(|n| n.checked_mul(32))
-                        .expect("small");
-                    assert_eq!(
-                        (drawn(g), drawn(r)),
-                        (go_open, 32),
-                        "{what}: op {i}: wallet.open's bytes drawn (Go, Rust), {k} accounts with their own passphrase"
-                    );
-                    in_session = true;
-                }
-            }
-            name if in_session => {
-                assert_eq!(drawn(g), drawn(r), "{what}: op {i}: {name}'s bytes drawn");
-                if name == "wallet.close" {
-                    in_session = false;
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -265,14 +227,19 @@ pub const RANDOM_OPS: &[&str] = &[
     "wallet.reserve_outputs_for_amount",
 ];
 
-/// The lines of `section` under the masked observable profile, keeping
-/// only `types` when given.
+/// The lines of `section` under `profile`, keeping only `types` when
+/// given.
 ///
 /// In `[credits]` and `[debits]` the invalidated records of a detached
 /// block (one whose header is a `sideheader`) are left out: dcrwallet's
 /// `Rollback` leaves them in `ic` and `id` (QK-0081), dcr-purse deletes
 /// them (ADR-0003 Decision item 5; PARITY.md, `purse-udb`).
-fn masked_lines(ex: &Export, section: &str, types: Option<&[&str]>) -> Vec<String> {
+fn masked_lines(
+    ex: &Export,
+    section: &str,
+    types: Option<&[&str]>,
+    profile: Profile,
+) -> Vec<String> {
     let s = ex.section(section).expect("section present");
     let detached: std::collections::BTreeSet<&str> = if matches!(section, "credits" | "debits") {
         let h = ex.section("headers").expect("[headers] present");
@@ -290,7 +257,7 @@ fn masked_lines(ex: &Export, section: &str, types: Option<&[&str]>) -> Vec<Strin
                 || s.value(r, "inv") != Some("1")
                 || s.value(r, "block").is_none_or(|b| !detached.contains(b))
         })
-        .map(|r| render_with(&s.types[r.ty], &r.values, Profile::MASKED.observable()))
+        .map(|r| render_with(&s.types[r.ty], &r.values, profile))
         .collect()
 }
 
@@ -447,9 +414,33 @@ pub fn compare_parsed(what: &str, go: &Export, rust: &Export) {
     }
     for name in COVERED {
         let types: Option<&[&str]> = (name == "derived").then_some(&COVERED_DERIVED[..]);
-        let g = masked_lines(go, name, types);
-        let r = masked_lines(rust, name, types);
+        let g = masked_lines(go, name, types, Profile::MASKED.observable());
+        let r = masked_lines(rust, name, types, Profile::MASKED.observable());
         assert_eq!(g, r, "{what}: [{name}] differs (masked observable profile)");
+    }
+}
+
+/// Checks two exports as [`compare_exports`] does, but with the `~` values
+/// (salts, digests, sealed boxes, nonces) as they are
+/// ([`Profile::EXACT`]`.observable()`): equal, the two stores drew the
+/// same bytes from the same stream into the same places. The differential
+/// runs it after [`compare_exports`], now that the Rust runner's address
+/// manager draws from Go's stream in Go's order (ADR-0002 open item 2,
+/// dated note of 2026-11-29).
+pub fn compare_exports_exact(what: &str, go_pe: &str, rust_pe: &str) {
+    let go = parse(go_pe).unwrap_or_else(|e| panic!("{what}: Go export: {e}"));
+    let rust = parse(rust_pe).unwrap_or_else(|e| panic!("{what}: Rust export: {e}"));
+    compare_parsed_exact(what, &go, &rust);
+}
+
+/// [`compare_exports_exact`] of two parsed exports (one of them edited to
+/// state a recorded divergence).
+pub fn compare_parsed_exact(what: &str, go: &Export, rust: &Export) {
+    for name in COVERED {
+        let types: Option<&[&str]> = (name == "derived").then_some(&COVERED_DERIVED[..]);
+        let g = masked_lines(go, name, types, Profile::EXACT.observable());
+        let r = masked_lines(rust, name, types, Profile::EXACT.observable());
+        assert_eq!(g, r, "{what}: [{name}] differs unmasked on Go's stream");
     }
 }
 
@@ -472,7 +463,7 @@ pub fn covered_digest(pe: &str) -> String {
     }
     for name in COVERED {
         let types: Option<&[&str]> = (name == "derived").then_some(&COVERED_DERIVED[..]);
-        let lines = masked_lines(&ex, name, types);
+        let lines = masked_lines(&ex, name, types, Profile::MASKED.observable());
         if COVERED_LATER.contains(&name) && lines.is_empty() {
             continue;
         }
@@ -492,9 +483,10 @@ pub fn differential(o: &mut Oracle, what: &str, script: &Value) -> Vec<Value> {
 }
 
 /// [`differential`], also returning the bytes each side's setup drew: Go's
-/// `setup_drawn` and the Rust runner's [`runner::Run::setup_drawn`]. The
-/// two streams differ (ADR-0002 open item 2), so only the counts can be
-/// set side by side; nothing here compares them.
+/// `setup_drawn` and the Rust runner's [`runner::Run::setup_drawn`]. Both
+/// sides draw from the same stream, so after the masked comparison every
+/// checkpoint and the final export are compared unmasked too
+/// ([`compare_exports_exact`]).
 pub fn differential_drawn(o: &mut Oracle, what: &str, script: &Value) -> (Vec<Value>, u64, u64) {
     let dir = scratch("diff");
     let (go_results, go_pe, go_drawn) = go_run_drawn(o, script, &dir.join("go"));
@@ -508,6 +500,10 @@ pub fn differential_drawn(o: &mut Oracle, what: &str, script: &Value) -> (Vec<Va
     let go_cps = go_checkpoints(&go_results, &dir.join("go"));
     compare_checkpoints(what, &go_cps, &rust.checkpoints);
     compare_exports(what, &go_pe, &rust.export);
+    for ((name, g), (_, r)) in go_cps.iter().zip(&rust.checkpoints) {
+        compare_exports_exact(&format!("{what}: checkpoint {name}"), g, r);
+    }
+    compare_exports_exact(what, &go_pe, &rust.export);
     let _ = std::fs::remove_dir_all(&dir);
     (go_results, go_drawn.setup, rust.setup_drawn)
 }

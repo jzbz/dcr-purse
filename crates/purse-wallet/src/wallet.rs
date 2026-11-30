@@ -24,6 +24,7 @@ use purse_udb::Manager;
 use purse_udb::addrmgr::{BoxedRandom, ChainParams};
 use purse_udb::txstore::TxStore;
 
+use crate::addresses::{Buffers, load_buffers};
 use crate::lock::{LockLog, LockState, Timeout};
 use crate::network::NetworkBackend;
 
@@ -95,6 +96,9 @@ pub struct Wallet {
     /// Go's `lockedOutpoints` under `lockedOutpointMu`: the key is the
     /// hash and index, the tree ignored (`wallet/wallet.go:94-97`).
     locked_outpoints: Mutex<HashSet<(Hash, u32)>>,
+    /// Go's `addressBuffers` under `addressBuffersMu`. Taken after the
+    /// store's write transaction wherever both are held (QK-0255).
+    pub(crate) address_buffers: Mutex<Buffers>,
     lock: Arc<LockState>,
 }
 
@@ -199,13 +203,15 @@ impl Wallet {
     /// the port has: the address manager ([`Manager::open`], drawing its
     /// hasher key from `rng`, which it keeps) and the transaction store
     /// ([`TxStore::new`]) of the wallet in `store`, the configuration, the
-    /// relay fee, an empty outpoint lock set, no network backend, and the
+    /// relay fee, an empty outpoint lock set, no network backend, the
+    /// address buffers of every BIP0044 account and every imported xpub or
+    /// voting account (each branch's cursor at its last returned child
+    /// minus its last used one, `wallet/wallet.go:5446-5494`), and the
     /// main chain tip's height as the initial height, in one read
     /// transaction.
     ///
     /// Not yet done here, each with the code that needs it: Go's
-    /// `rollbackInvalidCheckpoints`, the address buffers (built from each
-    /// account's properties), the vote bits and treasury policies, the
+    /// `rollbackInvalidCheckpoints`, the vote bits and treasury policies, the
     /// testnet difficulty bound, the deployments table, the notification
     /// server and the mixing pool. Go runs its database migration and
     /// upgrades first; dcr-purse's store has neither (ADR-0013), so a
@@ -226,15 +232,47 @@ impl Wallet {
         rng: BoxedRandom,
         limits: Limits,
     ) -> Result<Wallet, AnyError> {
+        Wallet::open_with_num_cpu(
+            store,
+            params,
+            pub_pass,
+            cfg,
+            rng,
+            limits,
+            purse_snacl::num_cpu(),
+        )
+    }
+
+    /// [`Wallet::open`] with `num_cpu` as the processor count the Argon2id
+    /// parameters of new per-account passphrases record
+    /// ([`Manager::with_num_cpu`]), where [`Wallet::open`] takes
+    /// `purse_snacl::num_cpu()` and Go records `runtime.NumCPU()`. The
+    /// oracle runner passes the script's `setup.ncpu`, as Go's runner
+    /// injects it into the wallet copy.
+    ///
+    /// # Errors
+    ///
+    /// [`Wallet::open`]'s.
+    pub fn open_with_num_cpu(
+        store: Arc<Store>,
+        params: Params,
+        pub_pass: &[u8],
+        cfg: Config,
+        rng: BoxedRandom,
+        limits: Limits,
+        num_cpu: usize,
+    ) -> Result<Wallet, AnyError> {
         const OP: Op = Op::new("wallet.Open");
         let chain = ChainParams::from(&params);
         let tx_store = TxStore::new(&chain).map_err(wrap(OP))?;
-        let (manager, initial_height) = store
+        let (manager, buffers, initial_height) = store
             .view(|tx| -> Result<_, AnyError> {
                 let mut r = tx;
-                let manager = Manager::open(&mut r, &chain, pub_pass, rng, limits)?;
+                let manager =
+                    Manager::open(&mut r, &chain, pub_pass, rng, limits)?.with_num_cpu(num_cpu);
+                let buffers = load_buffers(&manager, &mut r)?;
                 let (_, height) = tx_store.main_chain_tip(&mut r)?;
-                Ok((manager, height))
+                Ok((manager, buffers, height))
             })
             .map_err(wrap(OP))?;
         let manager = Arc::new(manager);
@@ -253,6 +291,7 @@ impl Wallet {
             relay_fee: AtomicI64::new(cfg.relay_fee.0),
             network_backend: Mutex::new(None),
             locked_outpoints: Mutex::new(HashSet::new()),
+            address_buffers: Mutex::new(buffers),
         })
     }
 
@@ -424,6 +463,21 @@ impl Wallet {
         self.store.view(|tx| -> Result<(), AnyError> {
             let mut r = tx;
             self.manager.unlock_account(&mut r, account, passphrase)
+        })
+    }
+
+    /// Go's `SetAccountPassphrase` (`wallet/wallet.go:1751-1755`): seals
+    /// an account's private key under a passphrase of its own, or under
+    /// the wallet's again when `passphrase` is empty, in one write
+    /// transaction committed on success. It draws what Go's draws, from
+    /// the manager's random source ([`Manager::set_account_passphrase`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Manager::set_account_passphrase`]'s, unwrapped, and the store's.
+    pub fn set_account_passphrase(&self, account: u32, passphrase: &[u8]) -> Result<(), AnyError> {
+        self.store.update(|tx| -> Result<(), AnyError> {
+            self.manager.set_account_passphrase(tx, account, passphrase)
         })
     }
 

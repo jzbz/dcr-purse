@@ -39,11 +39,13 @@ import (
 // cfg: relay_fee (atoms per kB, default 0), allow_high_fees (default
 // false), account_gap_limit (default 0) and watch_last (default 0), each
 // Go's zero value when absent, as before the options existed. It returns
-// the backend argument: "none" (the default) or "recording". No operation
-// observes account_gap_limit or watch_last: the wallet keeps them in
-// private fields with no exported reader at the pin, read only by account
-// discovery, watchHDAddrs and NextAccount (ADR-0002, addendum of
-// 2026-11-29).
+// the backend argument: "none" (the default) or "recording". The wallet
+// keeps account_gap_limit and watch_last in private fields with no
+// exported reader at the pin, read only by account discovery,
+// watchHDAddrs and NextAccount (ADR-0002, addendum of 2026-11-29).
+// watch_last is observed through wallet.load_active_data_filters, whose
+// record is the LoadTxFilter calls watchHDAddrs makes (ops_wallet_watch.go);
+// no operation observes account_gap_limit.
 func walletOpenOptions(a *opArgs, cfg *wallet.Config) (string, error) {
 	fee, err := a.optInt64("relay_fee", 0)
 	if err != nil {
@@ -99,6 +101,9 @@ type recordingBackend struct {
 	mu        sync.Mutex
 	published [][]*wire.MsgTx
 	loads     []filterLoad
+	// reported is how many of loads wallet.backend_filter_loads has
+	// reported (ops_wallet_watch.go).
+	reported int
 }
 
 // filterLoad is one LoadTxFilter call: reload, the addresses encoded, the

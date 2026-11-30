@@ -285,12 +285,14 @@
 //! ([`Manager::change_passphrase`]) draws the new master key's 32-byte
 //! salt, for the private passphrase the 32-byte key of a new passphrase
 //! hasher, and the seal's 24-byte nonce, in Go's order. Go also draws 32
-//! bytes for a per-account
-//! passphrase hasher at each load of an account with its own passphrase and
-//! at each `SetAccountPassphrase`; dcr-purse hashes account passphrases
-//! with the manager's hasher under a prefix naming the account, which draws
-//! nothing (the hash only recognises an unlocked account's passphrase in
-//! memory; spec 02 section 12 hazard 3). Go's
+//! bytes for a per-account passphrase hasher when it first caches an
+//! account with its own passphrase after open and at each
+//! `SetAccountPassphrase` that sets one; the manager draws those 32 bytes
+//! at the same points and discards them (the first load of such an
+//! account since open, followed as Go's cache would hold it, and before
+//! the salt), hashing account passphrases with its own hasher under a
+//! prefix naming the account (the hash only recognises an unlocked
+//! account's passphrase in memory; spec 02 section 12 hazard 3). Go's
 //! `Initialize` also runs its upgrades, which this crate does not; on a
 //! new wallet they draw nothing: given Go's stream, [`initialize()`] (or
 //! [`initialize_watch_only()`]) and then [`Manager::open`] draw the bytes
@@ -300,10 +302,11 @@
 //! nothing on either side, and every salt, digest and sealed box of the
 //! final export is Go's, unmasked (`creation_draws_on_gos_stream` in
 //! `tests/oracle.rs`, one script per network and creation flow, 27). The
-//! address manager's later draws (accounts, imports, passphrases) have not
-//! been compared on Go's stream, and the test runner still gives the
-//! manager a stream of its own, not Go's, so comparisons use the masked
-//! profile (ADR-0002 open item 2, its dated note of 2026-11-27). The
+//! address manager's later draws (accounts, imports, passphrases, the
+//! wallet session's) are Go's too: the test runner feeds the manager Go's
+//! stream, every operation's count of bytes drawn is compared exactly, and
+//! the differential compares exports unmasked as well as masked (ADR-0002
+//! open item 2, its dated note of 2026-11-29). The
 //! masked observable profile meets the brief's Phase 3 clause on
 //! same-seed creation, with this draw fact recorded beside it (decided
 //! by the project owner on 2026-11-28).
@@ -633,27 +636,24 @@
 //!   (`extend_count_in_a_group_is_plain_extends`).
 //! - The Phase 0 Go corpus (`crates/purse-export-check/tests/data/opscripts`,
 //!   ADR-0002 section 6, item 3): `go_corpus_scripts_match_go`
-//!   (`tests/oracle.rs`) runs 16 of its 21 scripts on both sides, every
-//!   record and the exports equal (`03-locking`'s final export once Go's is
-//!   edited to state QK-0761; `19-wallet-lock`, the wallet session's lock
-//!   operations, joined the corpus on 2026-11-29, and `20-wallet-sign`, its
-//!   signing operations, and `21-wallet-select`, its input selection
-//!   operations, on 2026-11-30). The Rust runner refuses
-//!   the other five, each named with the operation it refuses and the
-//!   reason (`tests/support/gocorpus.rs`, `SKIPPED`): random store operations
-//!   without `rand` after the address manager drew (`09-balances-selection`,
-//!   `11-multisig`), the VSP host writers and `NeedsMigration`, which are
-//!   not ported (`12-policies`), group members that commit their own
-//!   transaction (`15-rollback-bookkeeping`, above) and the wallet
-//!   package's address issuance (`18-wallet-addresses`, whose
-//!   `wallet.open` runs since the wallet session's lock operations, its
-//!   prefix closed by an appended `wallet.close`); the test checks each
-//!   refusal without Go, and the operations before the refused one of each
-//!   but `15-rollback-bookkeeping` run equal. `tests/frozen.rs` replays
+//!   (`tests/oracle.rs`) runs 19 of its 21 scripts on both sides, every
+//!   record and the exports equal, masked and unmasked (`03-locking`'s
+//!   final export once Go's is edited to state QK-0761; `18-wallet-addresses`'
+//!   four divergent records and its exports once OQ4 (b) is stated,
+//!   `purse-wallet`'s recorded divergence; `19-wallet-lock`, the wallet
+//!   session's lock operations, joined the corpus on 2026-11-29, and
+//!   `20-wallet-sign`, its signing operations, and `21-wallet-select`, its
+//!   input selection operations, on 2026-11-30). The Rust runner refuses
+//!   the other two, each named with the operation it refuses and the
+//!   reason (`tests/support/gocorpus.rs`, `SKIPPED`): the VSP host writers
+//!   and `NeedsMigration`, which are not ported (`12-policies`), and group
+//!   members that commit their own transaction (`15-rollback-bookkeeping`,
+//!   above); the test checks each refusal without Go, and the operations
+//!   before `12-policies`' refused one run equal. `tests/frozen.rs` replays
 //!   `purse-export-check`'s six frozen vectors of the corpus through the
-//!   Rust runner (`replay_go_corpus_vectors`: four whole, records and final
-//!   export, and `12-policies` and `18-wallet-addresses` up to the refused
-//!   operation, records only), and Go's frozen results of
+//!   Rust runner (`replay_go_corpus_vectors`: five whole, records and final
+//!   export, `18-wallet-addresses` with OQ4 (b) stated, and `12-policies`
+//!   up to the refused operation, records only), and Go's frozen results of
 //!   `15-rollback-bookkeeping` and of the script without its refused
 //!   groups (`go_corpus15_vectors.txt`, `replay_go_corpus_15_vectors`: the
 //!   refusal, Go's memory after the rolled-back groups, and the rest's

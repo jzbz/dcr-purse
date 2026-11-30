@@ -22,10 +22,11 @@
 //! | `Create` | [`create`] | ported (the seed-length check, then `purse_udb::initialize`) |
 //! | `CreateWatchOnly` | [`create_watch_only`] | ported (through `purse_udb::initialize_watch_only`) |
 //! | `Config` | [`Config`] | the options held so far: `GapLimit`, `AccountGapLimit`, `RelayFee`, `AllowHighFees`, `WatchLast` (the second and last kept for account discovery and the address watcher, which come later) |
-//! | `Open` | [`Wallet::open`] | in progress: the managers, the configuration and the initial height; the address buffers and the rest come with the code that reads them |
+//! | `Open` | [`Wallet::open`] | in progress: the managers, the configuration, the address buffers and the initial height; the rest comes with the code that reads it |
 //! | `Unlock`, `replacePassphraseTimeout`, `Lock` | [`Wallet::unlock`], [`Wallet::lock`] | ported (the timeout as a [`Timeout`]; the stale timeout of spec 06 Q2 reproduced) |
 //! | `Locked`, `Unlocked`, `WatchingOnly` | [`Wallet::locked`], [`Wallet::unlocked`], [`Wallet::watching_only`] | ported |
 //! | `UnlockAccount`, `LockAccount` | [`Wallet::unlock_account`], [`Wallet::lock_account`] | ported |
+//! | `SetAccountPassphrase` | [`Wallet::set_account_passphrase`] | ported (drawing what Go draws, through the address manager) |
 //! | `RelayFee`, `SetRelayFee`, `AllowsHighFees` | [`Wallet::relay_fee`], [`Wallet::set_relay_fee`], [`Wallet::allows_high_fees`] | ported |
 //! | `GapLimit`, `InitialHeight`, `ChainParams` | [`Wallet::gap_limit`], [`Wallet::initial_height`], [`Wallet::chain_params`] | ported |
 //! | `LockedOutpoint`, `LockOutpoint`, `UnlockOutpoint`, `ResetLockedOutpoints` | [`Wallet::locked_outpoint`], [`Wallet::lock_outpoint`], [`Wallet::unlock_outpoint`], [`Wallet::reset_locked_outpoints`] | ported (keyed by hash and index, the tree ignored) |
@@ -41,6 +42,20 @@
 //! | `OfflineNetworkBackend`, `errOfflineNetworkBackend` | [`OfflineNetworkBackend`], [`ERR_OFFLINE_NETWORK_BACKEND`] | ported |
 //! | `deployments.Querier` | [`DeploymentsQuerier`], [`NetworkBackend::deployments_querier`] | ported (the hook; the activation checks that use it come later) |
 //! | `mixing.Message` | [`MixMessage`] | the eight `wire.MsgMix*` messages |
+//! | `addressBuffer`, `bip0044AccountData` | [`BranchCursor`], [`Wallet::address_buffer_state`] | ported (built at open for every BIP0044, imported xpub and voting account) |
+//! | `nextAddress`, `accountBranchChildUpdates.UpdateDB` | [`AddressUpdates`], [`AccountBranchChildUpdates`] | ported, with OQ4 (b): `UpdateDB` raises the last returned child in the same transaction (QK-0253) |
+//! | `WithGapPolicyError`, `WithGapPolicyIgnore`, `WithGapPolicyWrap` | [`GapPolicy`] | ported (the ignore policy with a gap limit of 0 a `Policy` error, QK-0270) |
+//! | `NewExternalAddress`, `NewInternalAddress`, `NewChangeAddress`, `newChangeAddress`, `notVotingAcct` | [`Wallet::new_external_address`], [`Wallet::new_internal_address`], [`Wallet::new_change_address`], [`Wallet::new_change_address_with`] | ported |
+//! | `AddressAtIdx`, `signingAddressAtIdx` | [`Wallet::address_at_idx`], [`Wallet::signing_address_at_idx`] | ported |
+//! | `markUsedAddress` | [`Wallet::mark_used_address`] | ported |
+//! | `BIP0044BranchNextIndexes`, `CurrentAddress` | [`Wallet::bip0044_branch_next_indexes`], [`Wallet::current_address`] | ported |
+//! | `SyncLastReturnedAddress` | [`Wallet::sync_last_returned_address`] | ported, with OQ6 (b): memory changes only after the commit |
+//! | `KnownAddress` (method and interface), `ImportedAddresses`, `AccountKind`, `xpubAddress` | [`Wallet::known_address`], [`KnownAddress`], [`Wallet::imported_addresses`], [`AccountKind`], [`XpubAddress`] | ported (the public key kept when the address is built, spec 10 quirk 37) |
+//! | `AccountName` | [`Wallet::account_name`] | ported |
+//! | `p2PKHChangeSource`, `p2PKHTreasuryChangeSource` | [`P2pkhChangeSource`], [`P2pkhTreasuryChangeSource`] | ported (`purse_txauthor::ChangeSource`) |
+//! | `deriveChildAddresses`, `deriveChildAddress`, `deriveBranches`, `compat.HD2Address` | [`derive_child_addresses`], [`derive_child_address`], [`derive_branches`], [`hd_to_address`] | ported |
+//! | `watchHDAddrs`, `RescanPoint` | [`Wallet::watch_hd_addrs`], [`Wallet::rescan_point`] | ported, with the `--watchlast` fix (QK-0138, QK-0248) |
+//! | `LoadActiveDataFilters` | [`Wallet::load_active_data_filters`] | ported (the info log lines not emitted) |
 //! | upstream `mockNetwork` (`network_test.go`) | `tests/upstream_network.rs` | ported (test code) |
 //! | `SignTransaction`, `SignatureError` | [`Wallet::sign_transaction`], [`SignatureError`] | ported (spec 08 Q7 reproduced; the WIF values of QK-0201 redacted; an error for QK-0493's panic) |
 //! | `CreateSignature` | [`Wallet::create_signature`] | ported (an index past the inputs: a signature without `SigHashAnyOneCanPay`, an `Invalid` error with it) |
@@ -68,6 +83,21 @@
 //! # Divergences
 //!
 //! Each is tested and recorded in `docs/PARITY.md`, `purse-wallet`:
+//!
+//! - Issuing an address records the branch's last returned child in the
+//!   same write transaction (OQ4 (b), QK-0253), so a reopened wallet
+//!   issues the child after the last one it handed out, where dcrwallet
+//!   at the pin issues them again; it also keeps the addresses issued
+//!   under the ignore policy watched after a restart (QK-0792).
+//! - [`Wallet::sync_last_returned_address`] changes the cursor only after
+//!   its write has committed (OQ6 (b)), where Go moves it first.
+//! - The ignore policy with a gap limit of 0 fails with kind `Policy`
+//!   where Go divides by zero (QK-0270, ADR-0012 Rule 2).
+//! - [`Wallet::watch_hd_addrs`] loads the gap range of a branch that has
+//!   returned no address when `watch_last` is set, where Go's unsigned
+//!   subtraction wraps and loads none of it (QK-0138, QK-0248).
+//! - The store's write transaction is taken before the address-buffer
+//!   lock at every site (QK-0255).
 //!
 //! - [`Wallet::lock`] inherits `purse-udb`'s QK-0160 divergence: the
 //!   address manager drops every account key on every lock, also when
@@ -132,10 +162,15 @@
 //! scripts, generated ones and a frozen generated set, every record and
 //! export equal but for the QK-0160 records that
 //! `wallet_lock_inherits_lock_all` pins (`crates/purse-udb/tests/
-//! oracle.rs`, `frozen.rs`). The bytes each side draws are checked beside
-//! each other: Go's `Open` draws a hasher key for each account with its
-//! own passphrase, which this crate's opening does not (ADR-0002, addendum
-//! of 2026-11-29, "Draws"). Timed unlocks are not in the differential.
+//! oracle.rs`, `frozen.rs`). The bytes each side draws are compared for
+//! every operation: opening draws the manager's hasher key and, through
+//! the address manager, 32 bytes for each account with its own passphrase
+//! as the address buffers load it, as Go's `Open` does, and
+//! [`Wallet::set_account_passphrase`] draws Go's bytes in Go's order
+//! (`tests/draws.rs`; ADR-0002, addendum of 2026-11-29, "Draws", its
+//! dated note); the test runner feeds the wallet Go's stream, and the
+//! exports are compared unmasked as well. Timed unlocks are not in the
+//! differential.
 //!
 //! Signing (`tests/sign.rs`, `tests/message.rs`) is checked against the
 //! pinned source and specs 06 and 08: every script class and hash type,
@@ -177,7 +212,35 @@
 //! included; `find_eligible_outputs` and `reserve_outputs` have no such
 //! operation, Go's package reaching them only through `Consolidate` and a
 //! ticket purchase.
+//!
+//! The address buffers and issuance: upstream's `TestAddresses` (the
+//! wallet-level part) and `TestAccountIndexes` (`wallet/addresses_test.go`)
+//! are ported (`tests/upstream_addresses.rs`); `tests/addresses.rs` covers
+//! the three gap policies, failed allocations, persistence across a
+//! reopen, the readers, the change sources, `SyncLastReturnedAddress`,
+//! `watchHDAddrs` and concurrent issuers, with each divergence above; and
+//! `tests/address_model.rs` runs generated sequences of allocations under
+//! each policy, used addresses, watches, syncs up and down and reopens
+//! against a model of Go's arithmetic (`PURSE_WALLET_ADDR_SCRIPTS`
+//! sequences, 12 by default). In the operation-script differential:
+//! `NewExternalAddress`, `NewInternalAddress`, `BIP0044BranchNextIndexes`,
+//! `SetAccountPassphrase` and [`Wallet::load_active_data_filters`] (the
+//! exported path to `watchHDAddrs`), in a hand-written script, the Phase 0
+//! corpus script `18-wallet-addresses` with OQ4 (b) stated, and the tests
+//! that show Go's result beside this crate's for QK-0792 and the
+//! `watch_last` fix (`crates/purse-udb/tests/oracle.rs`). The readers
+//! `CurrentAddress`, `AddressAtIdx`, `KnownAddress` and
+//! `ImportedAddresses`, `NewChangeAddress` and `SyncLastReturnedAddress`
+//! are in it too, in four hand-written scripts (one per network) and in
+//! generated scripts of allocations under each policy, syncs up, down and
+//! failing, the readers and filter loads across sessions and reopens,
+//! with OQ4 (b) stated in Go's input (`crates/purse-udb/tests/support/
+//! addrgen.rs`); `failed_sync_moves_only_gos_cursor` shows Go's result
+//! beside this crate's for OQ6 (b). Not in it: `signingAddressAtIdx`,
+//! the change sources and the non-first `watchHDAddrs`, which no exported
+//! Go call of the oracle runner reaches.
 
+mod addresses;
 mod ctx;
 mod lock;
 pub mod maturity;
@@ -188,6 +251,14 @@ mod secrets;
 mod select;
 mod sign;
 mod wallet;
+mod watch;
+
+pub use addresses::{
+    AccountBranchChild, AccountBranchChildUpdates, AccountKind, AddressUpdates, BranchCursor,
+    DEFAULT_ACCOUNT_GAP_LIMIT, DEFAULT_GAP_LIMIT, GapPolicy, KnownAddress, P2pkhChangeSource,
+    P2pkhTreasuryChangeSource, XpubAddress, derive_branches, derive_child_address,
+    derive_child_addresses, hd_to_address,
+};
 
 pub use ctx::{CANCELED, Cancel, Ctx};
 pub use lock::{LockEvent, LockLog, Timeout};

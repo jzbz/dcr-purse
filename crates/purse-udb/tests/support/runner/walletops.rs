@@ -30,15 +30,40 @@
 //!
 //! `wallet.select_inputs` and `wallet.reserve_outputs_for_amount` (ADR-0002,
 //! addendum "The wallet's input selection"; Go's `ops_wallet_select.go`)
-//! draw from the transaction store's stream as the random store operations
-//! do: dcrd's generator keyed by their `rand` argument, or, without one,
-//! the stream the last random operation left when nothing has drawn since
-//! (`txops.rs`), so their `~r` values and `drawn` are Go's exactly.
+//! draw from the runner's stream as the random store operations do:
+//! restarted under their `rand` argument, as Go's injected stream is, or,
+//! without one, where it stands (`txops.rs`), so their `~r` values and
+//! `drawn` are Go's exactly.
+//!
+//! `wallet.set_account_passphrase` records a new passphrase for the
+//! export's `[privcheck]` as `mgr.set_account_passphrase` does, and
+//! `wallet.load_active_data_filters` returns the `LoadTxFilter` calls the
+//! recording backend took during the call, in Go's runner's order (by the
+//! reload flag, the encoded addresses, then the outpoints by hash string,
+//! index and tree; `ops_wallet_watch.go`). `wallet.backend_filter_loads`
+//! calls nothing in the wallet and returns, in that order, every call the
+//! recording backend took since the session's `wallet.open` or the
+//! previous `wallet.backend_filter_loads`: the loads of the ignore policy
+//! and of `wallet.sync_last_returned_address`, which no other record shows,
+//! and those of the `wallet.load_active_data_filters` calls in the span.
 //!
 //! The address issuance operations (`wallet.new_external_address`,
-//! `wallet.new_internal_address`, `wallet.branch_next_indexes`) come with
-//! the address buffers (brief Phase 4, P3); the runner refuses them as it
-//! refuses every operation not ported.
+//! `wallet.new_internal_address`, with Go's `policy` argument, and
+//! `wallet.branch_next_indexes`) call `purse-wallet`'s address buffers
+//! (brief Phase 4, P3) and return Go's `newAddress` shape: the address,
+//! its account name and its path.
+//!
+//! The address readers, the change address and the branch sync
+//! (`wallet.current_address`, `wallet.address_at_idx`,
+//! `wallet.known_address`, `wallet.imported_addresses`,
+//! `wallet.new_change_address`, `wallet.sync_last_returned_address`)
+//! return the shape of Go's runner's `walletAddressValue`
+//! (`ops_wallet_addr.go`): the address, its payment script, version and
+//! length, and, as the address has them, its account name and kind, public
+//! key and hash, path and redeem script. `wallet.known_address` takes the
+//! address forms that need no transaction; a derived key's reference is a
+//! script fault, as in Go's runner, whose session has no manager to derive
+//! it with.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -49,10 +74,13 @@ use purse_store::Hash32;
 use purse_testutil::hex;
 use purse_testutil::serde_json::{Value, json};
 use purse_udb::Manager;
-use purse_wallet::{Config, LockEvent, ScriptedBackend, Wallet};
+use purse_wallet::{
+    AccountKind, Config, Ctx, FilterLoad, GapPolicy, KnownAddress, LockEvent, ScriptedBackend,
+    Wallet, XpubAddress,
+};
 
 use super::txops::{Stream, hs, outpoint_value};
-use super::{Args, OpResult, Runner, fault, source};
+use super::{AddrRef, Args, OpResult, Runner, fault, source};
 
 /// This module's operations, `wallet.open` and `wallet.close` included.
 pub const WALLET_OPS: &[&str] = &[
@@ -77,44 +105,19 @@ pub const WALLET_OPS: &[&str] = &[
     "wallet.locked_outpoints",
     "wallet.select_inputs",
     "wallet.reserve_outputs_for_amount",
+    "wallet.set_account_passphrase",
+    "wallet.load_active_data_filters",
+    "wallet.backend_filter_loads",
+    "wallet.new_external_address",
+    "wallet.new_internal_address",
+    "wallet.branch_next_indexes",
+    "wallet.current_address",
+    "wallet.address_at_idx",
+    "wallet.known_address",
+    "wallet.imported_addresses",
+    "wallet.new_change_address",
+    "wallet.sync_last_returned_address",
 ];
-
-/// The session operations after which the transaction store's stream
-/// still stands where Go's does: those that draw nothing in Go (ADR-0002,
-/// addendum "The wallet's configuration, lock state and outpoint locks",
-/// "Draws": of that addendum's operations only `wallet.open` draws) and the
-/// two selections, which draw from that stream on both sides. `wallet.open`
-/// and `wallet.close` draw from the address manager's stream and are not
-/// listed, nor is any operation a later slice adds until its draws are
-/// known.
-const STREAM_NEUTRAL: &[&str] = &[
-    "wallet.relay_fee",
-    "wallet.set_relay_fee",
-    "wallet.allows_high_fees",
-    "wallet.gap_limit",
-    "wallet.initial_height",
-    "wallet.watching_only",
-    "wallet.network_backend",
-    "wallet.unlock",
-    "wallet.lock",
-    "wallet.locked",
-    "wallet.unlock_account",
-    "wallet.lock_account",
-    "wallet.lock_outpoint",
-    "wallet.unlock_outpoint",
-    "wallet.locked_outpoint",
-    "wallet.reset_locked_outpoints",
-    "wallet.locked_outpoints",
-    "wallet.select_inputs",
-    "wallet.reserve_outputs_for_amount",
-];
-
-/// Whether the transaction store's stream still stands where Go's does
-/// after `name` ([`STREAM_NEUTRAL`]), so a random operation without `rand`
-/// may continue it.
-pub fn keeps_stream(name: &str) -> bool {
-    STREAM_NEUTRAL.contains(&name)
-}
 
 /// Whether `name` is one of this module's operations.
 pub fn handles(name: &str) -> bool {
@@ -135,6 +138,56 @@ pub struct Session {
     /// is this one, and the operations that read its records come with
     /// the wallet calls that reach it (brief Phase 4, P3 on).
     backend: Option<Arc<ScriptedBackend>>,
+    /// The backend's calls `wallet.backend_filter_loads` has reported.
+    reported: Vec<FilterLoad>,
+}
+
+/// The calls of `after` that `before` does not hold, as multisets (the
+/// backend sorts its records, so they are compared as multisets, not by
+/// position).
+fn loads_taken(before: &[FilterLoad], after: Vec<FilterLoad>) -> Vec<FilterLoad> {
+    let mut seen: Vec<&FilterLoad> = before.iter().collect();
+    let mut taken = Vec::new();
+    for l in after {
+        match seen.iter().position(|x| **x == l) {
+            Some(k) => {
+                seen.swap_remove(k);
+            }
+            None => taken.push(l),
+        }
+    }
+    taken
+}
+
+/// `LoadTxFilter` calls in Go's runner's order (by the reload flag, the
+/// encoded addresses, then the outpoints by hash string, index and tree;
+/// `ops_wallet_watch.go`'s `filterLoadsValue`), encoded as its records.
+fn filter_loads_value(mut loads: Vec<FilterLoad>) -> Value {
+    let key = |l: &FilterLoad| {
+        (
+            l.reload,
+            l.addrs.clone(),
+            l.outpoints
+                .iter()
+                .map(|(h, i, t)| (hs(&Hash32(h.0)), *i, *t))
+                .collect::<Vec<_>>(),
+        )
+    };
+    loads.sort_by_key(key);
+    Value::Array(
+        loads
+            .iter()
+            .map(|l| {
+                json!({
+                    "reload": l.reload,
+                    "addrs": l.addrs,
+                    "outpoints": l.outpoints.iter().map(|(h, i, t)| {
+                        json!({"hash": hs(&Hash32(h.0)), "index": i, "tree": t})
+                    }).collect::<Vec<_>>(),
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Go's `sessionAllows`: inside a session, only the session's operations,
@@ -158,15 +211,71 @@ pub fn session_allows(in_session: bool, name: &str) -> Result<(), String> {
     )))
 }
 
+/// Go's runner's `accountKindName`.
+fn kind_name(k: AccountKind) -> &'static str {
+    match k {
+        AccountKind::Bip0044 => "bip0044",
+        AccountKind::Imported => "imported",
+        AccountKind::ImportedXpub => "importedxpub",
+    }
+}
+
+/// Go's runner's `walletAddressValue` of an address the issuers and
+/// `AddressAtIdx` return (Go's `xpubAddress`, every interface but
+/// `P2SHAddress`).
+fn xpub_value(a: &XpubAddress) -> Value {
+    let (ver, script) = a.payment_script();
+    let (account, branch, child) = a.path();
+    json!({
+        "addr": a.address().encode(),
+        "scriptversion": ver,
+        "script": hex(&script),
+        "scriptlen": a.script_len(),
+        "accountname": String::from_utf8_lossy(a.account_name()),
+        "accountkind": kind_name(a.account_kind()),
+        "pubkey": hex(a.pub_key()),
+        "pubkeyhash": hex(a.pub_key_hash()),
+        "path": {"account": account, "branch": branch, "child": child},
+    })
+}
+
+/// Go's runner's `walletAddressValue` of a [`KnownAddress`] (Go's three
+/// managed wrappers: the members of the interfaces each implements).
+fn known_value(k: &KnownAddress) -> Value {
+    let (ver, script) = k.payment_script();
+    let mut v = json!({
+        "addr": k.address().encode(),
+        "scriptversion": ver,
+        "script": hex(&script),
+        "scriptlen": k.script_len(),
+        "accountname": String::from_utf8_lossy(k.account_name()),
+        "accountkind": kind_name(k.account_kind()),
+    });
+    if let (Some(pk), Some(pkh)) = (k.pub_key(), k.pub_key_hash()) {
+        v["pubkey"] = json!(hex(pk));
+        v["pubkeyhash"] = json!(hex(&pkh));
+    }
+    if let Some((account, branch, child)) = k.path() {
+        v["path"] = json!({"account": account, "branch": branch, "child": child});
+    }
+    if let Some((ver, script)) = k.redeem_script() {
+        v["redeemversion"] = json!(ver);
+        v["redeemscript"] = json!(hex(script));
+    }
+    v
+}
+
 impl Runner {
     pub(super) fn wallet(&self) -> &Wallet {
         &self.session.as_ref().expect("a wallet session").wallet
     }
 
     /// Go's `walletOpen`: the options are read (script faults first), then
-    /// [`Wallet::open`]; on success the runner's manager is dropped. No
-    /// operation observes `account_gap_limit` or `watch_last`, as none on
-    /// the Go side can (ADR-0002, addendum of 2026-11-29).
+    /// [`Wallet::open`]; on success the runner's manager is dropped.
+    /// `watch_last` is observed through `wallet.load_active_data_filters`,
+    /// whose record is the filter loads `watchHDAddrs` makes; no operation
+    /// observes `account_gap_limit`, as none on the Go side can (ADR-0002,
+    /// addendum of 2026-11-29).
     fn wallet_open(&mut self, a: &Args<'_>) -> Result<OpResult, String> {
         a.check(&[
             "gap_limit",
@@ -203,14 +312,15 @@ impl Runner {
             }
         };
         let store = Arc::clone(self.store.as_ref().ok_or_else(|| fault("no store open"))?);
-        let rng = source(&mut self.rng, &self.drawn);
-        let opened = Wallet::open(
+        let rng = source(&self.rng, &self.drawn);
+        let opened = Wallet::open_with_num_cpu(
             store,
             self.params.clone(),
             &self.pub_pass,
             cfg,
             rng,
             Limits::DEFAULT,
+            self.ncpu,
         );
         Ok(opened.map(|wallet| {
             let log: Arc<Mutex<Vec<&'static str>>> = Arc::default();
@@ -229,6 +339,7 @@ impl Runner {
                 wallet,
                 log,
                 backend,
+                reported: Vec::new(),
             });
             Value::Null
         }))
@@ -240,7 +351,7 @@ impl Runner {
     fn wallet_close(&mut self, a: &Args<'_>) -> Result<OpResult, String> {
         a.check(&[])?;
         drop(self.session.take());
-        let rng = source(&mut self.rng, &self.drawn);
+        let rng = source(&self.rng, &self.drawn);
         let opened = self
             .store()
             .view(|tx| -> Result<Manager, AnyError> {
@@ -341,6 +452,63 @@ impl Runner {
         };
         self.put_stream(prng);
         Ok(r)
+    }
+
+    /// `wallet.load_active_data_filters`: the wallet's `NoPeers` error
+    /// with no backend; otherwise the calls the recording backend took
+    /// during [`Wallet::load_active_data_filters`] (the multiset
+    /// difference of its records after and before), in Go's runner's
+    /// order.
+    fn wallet_load_active_data_filters(&self, reload: bool) -> Result<OpResult, String> {
+        let session = self.session.as_ref().expect("a wallet session");
+        let n = match session.wallet.network_backend() {
+            Err(err) => return Ok(Err(err)),
+            Ok(n) => n,
+        };
+        let b = match &session.backend {
+            Some(b) if std::ptr::addr_eq(Arc::as_ptr(&n), Arc::as_ptr(b)) => b,
+            _ => {
+                return Err(fault(
+                    "wallet.load_active_data_filters: a backend wallet.open did not install",
+                ));
+            }
+        };
+        let before = b.filter_loads();
+        if let Err(err) =
+            session
+                .wallet
+                .load_active_data_filters(&Ctx::background(), n.as_ref(), reload)
+        {
+            return Ok(Err(err));
+        }
+        Ok(Ok(filter_loads_value(loads_taken(
+            &before,
+            b.filter_loads(),
+        ))))
+    }
+
+    /// `wallet.backend_filter_loads`: the wallet's `NoPeers` error with no
+    /// backend; otherwise the calls the recording backend took since the
+    /// session's `wallet.open` or the previous report, in Go's runner's
+    /// order, which are then reported.
+    fn wallet_backend_filter_loads(&mut self) -> Result<OpResult, String> {
+        let session = self.session.as_mut().expect("a wallet session");
+        let n = match session.wallet.network_backend() {
+            Err(err) => return Ok(Err(err)),
+            Ok(n) => n,
+        };
+        let b = match &session.backend {
+            Some(b) if std::ptr::addr_eq(Arc::as_ptr(&n), Arc::as_ptr(b)) => b,
+            _ => {
+                return Err(fault(
+                    "wallet.backend_filter_loads: a backend wallet.open did not install",
+                ));
+            }
+        };
+        let now = b.filter_loads();
+        let taken = loads_taken(&session.reported, now.clone());
+        session.reported = now;
+        Ok(Ok(filter_loads_value(taken)))
     }
 
     /// Runs one operation of the wallet session.
@@ -467,6 +635,122 @@ impl Runner {
                     rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
                     Value::Array(rows.into_iter().map(|(_, _, v)| v).collect())
                 })
+            }
+            "wallet.set_account_passphrase" => {
+                a.check(&["account", "pass"])?;
+                let acct = a.u32("account")?;
+                let pass = a.str("pass")?.as_bytes().to_vec();
+                let r = self.wallet().set_account_passphrase(acct, &pass);
+                if r.is_ok() {
+                    if pass.is_empty() {
+                        self.acct_pass.remove(&acct);
+                    } else {
+                        self.acct_pass.insert(acct, pass);
+                    }
+                }
+                ok_null(r)
+            }
+            "wallet.load_active_data_filters" => {
+                a.check(&["reload"])?;
+                let reload = match a.map.get("reload") {
+                    None => false,
+                    Some(v) => v
+                        .as_bool()
+                        .ok_or_else(|| fault(format!("{}: reload must be a boolean", a.op)))?,
+                };
+                return self.wallet_load_active_data_filters(reload);
+            }
+            "wallet.backend_filter_loads" => {
+                a.check(&[])?;
+                return self.wallet_backend_filter_loads();
+            }
+            "wallet.new_external_address" | "wallet.new_internal_address" => {
+                a.check(&["account", "policy"])?;
+                let acct = a.u32("account")?;
+                let policy = match a.has("policy").then(|| a.str("policy")).transpose()? {
+                    None | Some("error") => GapPolicy::Error,
+                    Some("ignore") => GapPolicy::Ignore,
+                    Some("wrap") => GapPolicy::Wrap,
+                    Some(_) => {
+                        return Err(fault(format!(
+                            "{}: policy must be error, ignore or wrap",
+                            a.op
+                        )));
+                    }
+                };
+                let ctx = Ctx::background();
+                let w = self.wallet();
+                let r = if a.op == "wallet.new_external_address" {
+                    w.new_external_address(&ctx, acct, policy)
+                } else {
+                    w.new_internal_address(&ctx, acct, policy)
+                };
+                r.map(|addr| {
+                    let (account, branch, child) = addr.path();
+                    json!({
+                        "addr": addr.address().encode(),
+                        "accountname": String::from_utf8_lossy(addr.account_name()),
+                        "path": {"account": account, "branch": branch, "child": child},
+                    })
+                })
+            }
+            "wallet.branch_next_indexes" => {
+                a.check(&["account"])?;
+                let acct = a.u32("account")?;
+                self.wallet()
+                    .bip0044_branch_next_indexes(acct)
+                    .map(|(ext, int)| json!({"external": ext, "internal": int}))
+            }
+            "wallet.current_address" => {
+                a.check(&["account"])?;
+                let acct = a.u32("account")?;
+                self.wallet()
+                    .current_address(acct)
+                    .map(|addr| json!({"addr": addr.encode()}))
+            }
+            "wallet.address_at_idx" => {
+                a.check(&["account", "branch", "child"])?;
+                let (acct, branch, child) = (a.u32("account")?, a.u32("branch")?, a.u32("child")?);
+                self.wallet()
+                    .address_at_idx(acct, branch, child)
+                    .map(|addr| xpub_value(&addr))
+            }
+            "wallet.known_address" => {
+                a.check(&["addr"])?;
+                let addr = match self.addr_ref(a, "addr")? {
+                    AddrRef::Ready(addr) => addr,
+                    AddrRef::Derived { .. } => {
+                        return Err(fault(format!(
+                            "{} addr: a derived address needs a transaction",
+                            a.op
+                        )));
+                    }
+                };
+                self.wallet().known_address(&addr).map(|k| known_value(&k))
+            }
+            "wallet.imported_addresses" => {
+                a.check(&["account"])?;
+                let name = a.str("account")?;
+                self.wallet()
+                    .imported_addresses(name)
+                    .map(|all| Value::Array(all.iter().map(known_value).collect()))
+            }
+            "wallet.new_change_address" => {
+                a.check(&["account"])?;
+                let acct = a.u32("account")?;
+                self.wallet()
+                    .new_change_address(&Ctx::background(), acct)
+                    .map(|addr| xpub_value(&addr))
+            }
+            "wallet.sync_last_returned_address" => {
+                a.check(&["account", "branch", "child"])?;
+                let (acct, branch, child) = (a.u32("account")?, a.u32("branch")?, a.u32("child")?);
+                ok_null(self.wallet().sync_last_returned_address(
+                    &Ctx::background(),
+                    acct,
+                    branch,
+                    child,
+                ))
             }
             other => return Err(fault(format!("{other} is not a wallet operation"))),
         })

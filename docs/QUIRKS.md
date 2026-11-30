@@ -952,6 +952,10 @@ For a branch with lastReturned = 0xffffffff, end = gapLimit-1, so end - gapLimit
 
 *Disposition (decided, project owner, 2026-11-29; spec 06 §13 item 3; [PHASE4-QUESTIONS.md](PHASE4-QUESTIONS.md), "Items found beyond the twelve"): a Rule 7 case (an address not watched). dcr-purse watches the gap range on a branch that has returned no address, fixed when `watchHDAddrs` is built (Phase 4, slice P3), with a PARITY.md divergence row then. QK-0248 is the same defect.*
 
+*Built, 2026-11-30: `Wallet::watch_hd_addrs` (`crates/purse-wallet/src/watch.rs`) takes `end - gapLimit` only when `end` is at least the gap limit, so a branch that has returned no address has children 0 to `gapLimit - 1` loaded; PARITY.md `purse-wallet` item (8), test `watch_last_watches_branches_with_nothing_returned`. Go's filter loads are not yet shown beside dcr-purse's (the oracle runner's `watch_hd_addrs` operation is still to come).*
+
+*2026-11-30: Go's result shown beside dcr-purse's by `watch_last_loads_the_gap_range_go_skips` (`crates/purse-udb/tests/oracle.rs`), through the oracle runner's `wallet.load_active_data_filters` (`LoadActiveDataFilters`, the exported path to `watchHDAddrs`): with a gap limit of 5, `--watchlast` 2 and only account 0's external child 30 returned, Go loads children 28 to 35 of that branch and nothing of the three branches that returned no address, dcr-purse loads the same run and children 0 to 4 of each of those three, which Go itself loads with `--watchlast` 0.*
+
 ## QK-0139 — Block locators repeat the tip and may omit genesis
 
 Spec: [06](specs/06-wallet-core-part1.md). Source: wallet/wallet.go:1510-1532
@@ -1642,6 +1646,10 @@ For a branch with no returned address end = gapLimit-1, the unsigned end - gapLi
 
 *Disposition: as QK-0138's, a Rule 7 case fixed when `watchHDAddrs` is built, with a PARITY.md divergence row then (decided, project owner, 2026-11-29; spec 09 §12 item 16).*
 
+*Built, 2026-11-30: as QK-0138's note of that date.*
+
+*2026-11-30: Go's result shown, as QK-0138's note of that date.*
+
 ## QK-0249 — Discovered account name collision aborts discovery
 
 Spec: [09](specs/09-chain-sync-rescan-discovery.md). Source: wallet/discovery.go:785-789; wallet/udb/addressmanager.go:2100-2105
@@ -1676,6 +1684,10 @@ nextAddress/UpdateDB write only address rows and never call MarkReturnedChildInd
 
 *Decided, project owner, 2026-11-29 (OQ4, option (b)): as proposed. `UpdateDB` makes the `MarkReturnedChildIndex` write again, in the same write transaction, a divergence with a PARITY.md row when built (slice P3); the differential checks dcr-purse's last-returned indexes against the larger of Go's value and the highest child Go returned on the branch. It covers QK-0792.*
 
+*Built, 2026-11-30: `AccountBranchChildUpdates::update_db` (`crates/purse-wallet/src/addresses.rs`) calls `MarkReturnedChildIndex` after `SyncAccountToAddrIndex` for each issued child, in the same write transaction; PARITY.md `purse-wallet` item (5), test `the_last_returned_child_survives_a_reopen`. The differential's check against Go's values is not yet written (the Rust runner's issuance operations are still pending).*
+
+*2026-11-30, later: the differential's check is written in two forms. The Phase 0 corpus script `18-wallet-addresses` is checked with each last returned child the larger of Go's value and the highest child the Rust run returned (`support::gocorpus`); the generated address scripts (`crates/purse-udb/tests/support/addrgen.rs`, `generated_wallet_address_scripts_match_go`) state the divergence in Go's input, Go running each script with a `SyncLastReturnedAddress` of every address the Rust run issued right after its issuance, every record and export then equal, with Go's run of the script as written shown beside (PARITY.md `purse-wallet` item (5)).*
+
 ## QK-0254 — Change-address gap policy differs by call site
 
 Spec: [10](specs/10-tx-construction.md). Source: wallet/createtx.go:134-139,413-426,671-676,821-822,1037-1043
@@ -1690,11 +1702,15 @@ Self-contained nextAddress opens a write transaction then locks addressBuffersMu
 
 Disposition (project owner, 2026-11-19; ADR-0008 Open point 2): not reproduced. dcr-purse takes the database write transaction before the address-buffer lock at every site, the order dcrwallet documents and uses everywhere but one; `DiscoverActiveAddresses` opens its transaction before the lock. The inversion is a possible deadlock in the Go, and no result an outside observer sees depends on it. To be listed under PARITY.md's deliberate divergences when the address-buffer code is built (Phase 4).
 
+*Built, 2026-11-30: every site in `crates/purse-wallet` that holds both takes the write transaction first; PARITY.md `purse-wallet` item (9).*
+
 ## QK-0256 — SyncLastReturnedAddress does not advance the in-memory cursor on a branch with no used address
 
 Spec: [10](specs/10-tx-construction.md). Source: wallet/addresses.go:872-874
 
 The cursor is only set when lastUsed != 0xffffffff; the database is updated regardless, so the documented 'next address is child+1' holds only after restart for fresh branches.
+
+*Reproduced, 2026-11-30 (ADR-0012 Rule 1): `Wallet::sync_last_returned_address` keeps the cursor of a branch with no used address and writes the database; PARITY.md `purse-wallet` item (6). Compared with Go by the oracle runner's `wallet.sync_last_returned_address` in hand-written scripts `70` to `73` (`crates/purse-udb/tests/data/opscripts`: account 1's external branch synced to child 3, its next index unchanged) and in the generated address scripts.*
 
 ## QK-0257 — CurrentAddress returns the next address to be issued, not the most recently issued
 
@@ -1801,6 +1817,10 @@ Spec: [10](specs/10-tx-construction.md). Source: wallet/addresses.go:572-604
 With gapLimit 0, error policy always fails, wrap always returns lastUsed+1, and ignore divides by zero and panics. No validation was found in config.go (unverified elsewhere).
 
 Disposition, in part (2026-11-29, ADR-0012 Rule 2; spec 10 §12 question 6): with a gap limit of 0 the error policy's failure and the wrap policy's `lastUsed + 1` are reproduced (Rule 1: they show in `getnewaddress` replies and in change addresses), to be pinned by the oracle with the address buffers (Phase 4); the ignore policy's `alb.cursor%w.gapLimit` (wallet/addresses.go:584), a division by zero on a value the configuration supplies, returns an error of kind `Policy`, the kind the error policy returns at the same point (:574-576), with dcr-purse's own text, a PARITY.md row and a test (Phase 4). Discovery's `hd.HardenedKeyStart / gapLimit` (wallet/discovery.go:123) gets the same treatment in Phase 5 (spec 09). Whether the daemon rejects `--gaplimit=0` at startup is pending owner, deferred to Phase 8 (spec 21); until then Rule 4 keeps a value Go accepts representable.
+
+*Built, 2026-11-30, the ignore-policy part: kind `Policy`, `the ignore gap policy cannot be used with a gap limit of 0`; PARITY.md `purse-wallet` item (7), test `gap_limit_zero`, which also pins the error and wrap policies' results at a gap limit of 0 as read from the source. The oracle has not yet run them.*
+
+*2026-11-30, later: run against Go. Hand-written scripts `70` to `73` and the generated address scripts reach the ignore policy at a gap limit of 0, where Go's record is a panic (`runtime error: integer divide by zero`) and dcr-purse's the `Policy` error, which the differential's `check_record` accepts for a Go panic; the error and wrap policies' results at a gap limit of 0 are equal to Go's in the same scripts.*
 
 ## QK-0271 — watchHDAddrs ordering and state
 
@@ -4942,6 +4962,10 @@ Under the ignore policy `nextAddress` hands out children beyond the last used in
 
 *Decided, project owner, 2026-11-29 (OQ8: yes; OQ4: option (b)): a Rule 7 case once the oracle confirms it. It needs no separate fix: the `MarkReturnedChildIndex` write restored for every allocation (QK-0253) covers it. Not yet run through the oracle.*
 
+*2026-11-30: the fix that covers it is built (QK-0253's note of that date); the oracle confirmation script is not yet written.*
+
+*Confirmed by the oracle, 2026-11-30: `qk0792_ignore_policy_addresses_are_watched_after_a_reopen` (`crates/purse-udb/tests/oracle.rs`) issues six external addresses of account 0 under the ignore policy with a gap limit of 3, closes and reopens the wallet with a recording backend and runs `LoadActiveDataFilters` (operation `wallet.load_active_data_filters`). Go's filter holds external children 0 to 2 and internal children 0 to 2, so the three addresses issued past the gap are not watched; dcr-purse's holds external children 0 to 8 (its last returned child, 5, plus the gap limit) and internal 0 to 2. The test shows both; PARITY.md `purse-wallet` item (5). Recorded here only; not reported anywhere.*
+
 ## QK-0793 — A failure after publishing inside sendtomultisig's or consolidate's write transaction rolls back a change address row that the transaction created
 
 Spec: [10](specs/10-tx-construction.md) (§12 question 5). Source: wallet/createtx.go:553-558 (`txToMultisig` runs in one `walletdb.Update`), :640-646 (the multisig script imported in it, an `Exist` error ignored), :670-688 (the change address allocated in it: a `p2PKHChangeSource` with `dbtx`, :671-676, and no gap policy set), :700 (published), :707-715 (`LoadTxFilter` and `insertMultisigOutIntoTxMgr` after the publish, either failure returned); :774-778 (`compressWallet` runs in one `walletdb.Update`), :819-826 (its change address allocated in it when none is given, under `gapPolicyIgnore`, :821-822), :901 (published), :907-914 (`insertIntoTxMgr` and `insertCreditsIntoTxMgr` after the publish); wallet/addresses.go:944-962 (`p2PKHChangeSource` passes its `gapPolicy` field, left at its zero value by sendtomultisig), :394-398 (the zero value is `gapPolicyError`), :572-576 (under that policy `nextAddress` refuses once its cursor reaches the gap limit; the policy is consulted only from there, :572, so below that point the error and ignore policies take the same child), :606 (the child is the last used index plus one plus the cursor, so at most the last used index plus the gap limit), :627-634 (given an open transaction, `nextAddress` writes the change address's row in it); rows committed before the call up to the last used index plus the gap limit: wallet/addresses.go:738-740 (`markUsedAddress`), wallet/discovery.go:874-884 (address discovery, which on a branch with no used address writes children 0 to gap limit − 1, each batch in a committed transaction of its own; run by a syncer run that finds a rescan point, chain/sync.go:359-362, spv/sync.go:1874), wallet/wallet.go:2191-2197 (`NextAccount`, up to the gap limit on both branches); wallet/walletdb/interface.go:243-247 (an error rolls the transaction back); wallet/udb/addressmanager.go:2028-2053 (a sync writes only the rows missing below its index, so a rolled-back sync removes only rows it created, and a committed sync leaves no missing row below its index), :1359-1363 (`ImportScript` returns `Exist` for a script already recorded, before its write at :1374)
@@ -4993,3 +5017,11 @@ The random phase of `findEligibleOutputsAmount` skips an outpoint it has taken, 
 Spec: [10](specs/10-tx-construction.md) (§4.13.5, §4.14). Source: wallet/createtx.go:1910-1914 (`amount != 0` enters the random phase), :1938-1940 and :1975-1977 (`amount != 0 && outTotal >= amount` returns at once), :1982-1984 (the shortfall test), :1672-1701 (`ReserveOutputsForAmount` locks what it returns); callers :601 (`txToMultisig`, the amount plus a fee estimate), :1324, :1338 (ticket purchase: the VSP fee and the ticket price), wallet/wallet.go:4674 (`CreateVspPayment`: the fee)
 
 `findEligibleOutputsAmount` treats any non-zero amount as a target, so a negative one is met by the first eligible output, whose amount is at least 0: the random phase's first eligible pick, or, without a random phase, the first eligible output of the shuffled scan; with no eligible output the answer is empty and no error (the shortfall test, `outTotal < amount`, is false). `ReserveOutputsForAmount` then locks that one output. The fee and ticket-price callers pass positive amounts; whether `sendtomultisig`'s amount can be negative enough to make `txToMultisig`'s target negative depends on the JSON-RPC layer's checks, which were not traced. Found by reading (2026-11-30). Confirmed by the oracle (2026-11-30): op 82 of `crates/purse-udb/tests/data/opscripts/65-wallet-select.json` to `68` (the four networks) reserves an amount of -1, and Go answers with one output found by the random phase (a ticket's change on simnet, regnet and testnet3, a regular P2PKH output on mainnet) and locks it; dcr-purse's record is equal, the bytes drawn included. Disposition: reproduced (ADR-0012 Rule 1: it repeats for the same call and stream); pinned on the Rust side by `a_negative_amount_takes_one_output` in `crates/purse-wallet/tests/select.rs`.
+
+## QK-0800 — With a gap limit of 0, watchHDAddrs loads 2^31 addresses of a branch that has returned none
+
+Spec: [10](specs/10-tx-construction.md) (§12 question 6, quirk 39), [06](specs/06-wallet-core-part1.md). Source: wallet/wallet.go:931-932 (`min(props.LastReturnedExternalIndex+w.gapLimit, hdkeychain.HardenedKeyStart-1)`, likewise internal), :1014-1036 (the load loop from `start` through `end` in runs of 256, each derived and passed to `LoadTxFilter`); wallet/udb/addressmanager.go (a branch that has returned no address has last-returned index `0xFFFFFFFF`)
+
+For a branch whose last-returned index is `0xFFFFFFFF`, the watch count is `0xFFFFFFFF + gapLimit`, which wraps to `gapLimit - 1`; with a gap limit of 0 it stays `0xFFFFFFFF` and the clamp makes it `2^31 - 1`. The first watch (`LoadActiveDataFilters`, at the start of every syncer run) then derives every child of that branch from 0 to `2^31 - 1` and hands them to the backend's filter in runs of 256, about 8.4 million `LoadTxFilter` calls for each such branch, on every BIP0044 and imported xpub account; a new wallet has two such branches per account. QK-0270 records the other effects of a gap limit of 0, which no configuration check refuses. Found by a generated test of `crates/purse-wallet` (2026-11-30), which ran for minutes at full load on a branch of a new wallet with gap limit 0 until stopped; Go not run on it.
+
+*Pending owner (2026-11-30). Reproduced for now (ADR-0012 Rule 1, Rule 4 keeping a gap limit of 0 representable, as for QK-0270): `crates/purse-wallet/tests/addresses.rs`, `watch_hd_addrs_with_gap_limit_zero`, pins the start of the load and fails the first call so the test stops. Proposed: settle it with QK-0270's deferred question, rejecting `--gaplimit=0` at startup (Phase 8, spec 21), which removes the case; until then, a library caller can reach it.*

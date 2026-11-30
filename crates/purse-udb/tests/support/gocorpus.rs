@@ -73,26 +73,6 @@ pub struct Skipped {
 /// `15-rollback-bookkeeping`, whose own tests run it.
 pub const SKIPPED: &[Skipped] = &[
     Skipped {
-        name: "09-balances-selection",
-        at: 22,
-        refusal: "store.random_utxo: without rand, the Rust runner draws what Go draws only \
-                  right after another random store operation",
-        reason: "its random store operations carry no `rand`, so the first continues Go's \
-                 stream after the setup and the address manager drew from it, and the Rust \
-                 runner gives the address manager a stream of its own (ADR-0002, open item 2 \
-                 and addendum of 2026-11-24); random selections are compared exactly by \
-                 `37-txstore-selection` and the generated selection scripts, which key them",
-    },
-    Skipped {
-        name: "11-multisig",
-        at: 26,
-        refusal: "store.select_inputs: without rand, the Rust runner draws what Go draws only \
-                  right after another random store operation",
-        reason: "its one selection carries no `rand`, as in `09-balances-selection`; the \
-                 multisig operations after it are compared by `36-txstore-multisig` and the \
-                 generated commitment and multisig scripts",
-    },
-    Skipped {
         name: "12-policies",
         at: 16,
         refusal: "operation \"udb.set_vsp_host\" is not ported to purse-udb yet",
@@ -112,14 +92,6 @@ pub const SKIPPED: &[Skipped] = &[
                  pinned by `go_corpus_15_is_a_pinned_divergence` (`tests/groups.rs`) and, \
                  frozen, by `replay_go_corpus_15_vectors` (`tests/frozen.rs`), with the \
                  script without those groups compared but for its one recorded divergence",
-    },
-    Skipped {
-        name: "18-wallet-addresses",
-        at: 4,
-        refusal: "operation \"wallet.branch_next_indexes\" is not ported to purse-udb yet",
-        reason: "the wallet package's address issuance comes with the address buffers (brief \
-                 Phase 4, P3); `wallet.open` before it runs, and the prefix closes the session \
-                 it opens (`prefix`)",
     },
 ];
 
@@ -275,4 +247,220 @@ pub fn check_go15_rest_divergence(go: &Value, rust: &Value) {
         json!({"ok": {"has": false, "unlocked": false}}),
         "Rust: {rust}"
     );
+}
+
+/// The Go corpus script whose records and exports differ by the recorded
+/// divergence of OQ4 (b) (QK-0253; PARITY.md, `purse-wallet`, item (5)).
+pub const WALLET_ADDRESSES: &str = "18-wallet-addresses";
+
+/// The records of [`WALLET_ADDRESSES`] that differ: the two
+/// `mgr.account_properties` after a session (30, 43), and, after the
+/// reopen, `wallet.branch_next_indexes` (35) and the external address it
+/// announces (36).
+pub const WALLET_ADDRESSES_DIVERGENT: [usize; 4] = [30, 35, 36, 43];
+
+/// The highest child the Rust run of `script` returned on each (account,
+/// branch) before record `upto`, from its `wallet.new_external_address`
+/// and `wallet.new_internal_address` records (the account from the
+/// script's argument: Go's `Path` reports 0 for an imported xpub
+/// account).
+fn returned_children(
+    script: &Value,
+    rust: &[Value],
+    upto: usize,
+) -> std::collections::BTreeMap<(u64, u64), u64> {
+    let ops = script["ops"].as_array().expect("ops");
+    let mut out = std::collections::BTreeMap::new();
+    for r in rust.iter().take(upto) {
+        let i = usize::try_from(r["i"].as_u64().expect("i")).expect("index");
+        let branch = match r["op"].as_str().unwrap_or_default() {
+            "wallet.new_external_address" => 0,
+            "wallet.new_internal_address" => 1,
+            _ => continue,
+        };
+        let Some(child) = r["ok"]["path"]["child"].as_u64() else {
+            continue;
+        };
+        let account = ops[i]["account"].as_u64().expect("account");
+        let e = out.entry((account, branch)).or_insert(child);
+        *e = (*e).max(child);
+    }
+    out
+}
+
+/// OQ4 (b)'s rule for a last returned child: dcr-purse's is the higher of
+/// Go's (`u32::MAX` standing for none) and the highest child the Rust run
+/// returned on that branch.
+fn stated_returned(go: u64, returned: Option<u64>) -> u64 {
+    match (go, returned) {
+        (_, None) => go,
+        (0xFFFF_FFFF, Some(c)) => c,
+        (g, Some(c)) => g.max(c),
+    }
+}
+
+/// Checks the Rust run of [`WALLET_ADDRESSES`] against Go's records:
+/// every record equal (`check_record`) but [`WALLET_ADDRESSES_DIVERGENT`],
+/// each of which must be Go's with OQ4 (b) applied: the account
+/// properties' `extret` and `intret` by [`stated_returned`], the next
+/// indexes after the reopen the higher of Go's and one past the highest
+/// child the Rust run returned on the branch, and the address after the
+/// reopen at the external index the Rust run announced, its account name
+/// and path otherwise Go's.
+pub fn check_wallet_addresses_records(script: &Value, go: &[Value], rust: &[Value]) {
+    let what = WALLET_ADDRESSES;
+    assert_eq!(go.len(), rust.len(), "{what}: record count");
+    for (i, (g, r)) in go.iter().zip(rust).enumerate() {
+        if !WALLET_ADDRESSES_DIVERGENT.contains(&i) {
+            super::compare::check_record(what, g, r);
+        }
+    }
+    for i in [30, 43] {
+        assert_eq!(go[i]["op"], "mgr.account_properties", "{what}: op {i}");
+        let acct = go[i]["ok"]["account"].as_u64().expect("account");
+        let returned = returned_children(script, rust, i);
+        let mut want = go[i].clone();
+        for (field, branch) in [("extret", 0), ("intret", 1)] {
+            let g = go[i]["ok"][field].as_u64().expect(field);
+            want["ok"][field] = json!(stated_returned(g, returned.get(&(acct, branch)).copied()));
+        }
+        assert_ne!(go[i], want, "{what}: op {i}: OQ4 (b) changes the record");
+        assert_eq!(
+            comparable(&want),
+            comparable(&rust[i]),
+            "{what}: op {i} (OQ4 (b))"
+        );
+    }
+    assert_eq!(go[35]["op"], "wallet.branch_next_indexes", "{what}: op 35");
+    let returned = returned_children(script, rust, 35);
+    let mut want = go[35].clone();
+    for (field, branch) in [("external", 0), ("internal", 1)] {
+        let g = go[35]["ok"][field].as_u64().expect(field);
+        let past = returned
+            .get(&(0, branch))
+            .map_or(0, |c| c.saturating_add(1));
+        want["ok"][field] = json!(g.max(past));
+    }
+    assert_ne!(go[35], want, "{what}: op 35: OQ4 (b) changes the record");
+    assert_eq!(want, rust[35], "{what}: op 35 (OQ4 (b))");
+    assert_eq!(go[36]["op"], "wallet.new_external_address", "{what}: op 36");
+    let next = rust[35]["ok"]["external"].clone();
+    assert_eq!(
+        rust[36]["ok"]["path"]["child"], next,
+        "{what}: op 36's child"
+    );
+    assert_ne!(
+        go[36]["ok"]["path"]["child"], next,
+        "{what}: op 36: Go issues again"
+    );
+    assert_eq!(
+        go[36]["ok"]["accountname"], rust[36]["ok"]["accountname"],
+        "{what}: op 36: accountname"
+    );
+    for k in ["account", "branch"] {
+        assert_eq!(
+            go[36]["ok"]["path"][k], rust[36]["ok"]["path"][k],
+            "{what}: op 36: {k}"
+        );
+    }
+}
+
+/// Edits Go's export `go` of [`WALLET_ADDRESSES`] (final, or the
+/// checkpoint taken before record `upto`) to state OQ4 (b): each account's
+/// `extret` and `intret`, in `[accounts]` and in `[derived]`'s
+/// `acctprops`, by [`stated_returned`] from the children the Rust run
+/// returned before `upto`; and, in `[addresses]`, the rows of the Rust
+/// export for children the Rust run returned and Go's records never did
+/// (after the reopen Go issues a child again, dcr-purse the next one),
+/// inserted in key order.
+pub fn state_wallet_addresses_export(
+    go: &mut purse_export_check::Export,
+    rust: &purse_export_check::Export,
+    script: &Value,
+    go_records: &[Value],
+    rust_records: &[Value],
+    upto: usize,
+) {
+    let returned = returned_children(script, rust_records, upto);
+    let go_returned: BTreeSetPaths = returned_paths(script, go_records, upto);
+    let rust_returned: BTreeSetPaths = returned_paths(script, rust_records, upto);
+    let extra: Vec<_> = rust_returned.difference(&go_returned).copied().collect();
+    let mut rows: Vec<purse_export_check::Record> = Vec::new();
+    if let Some(s) = rust.section("addresses") {
+        for r in &s.records {
+            let ty = &s.types[r.ty];
+            let get = |f: &str| {
+                ty.field_index(f)
+                    .and_then(|k| r.values.get(k))
+                    .and_then(|v| v.parse::<u64>().ok())
+            };
+            if let (Some(a), Some(b), Some(c)) = (get("account"), get("branch"), get("index"))
+                && extra.contains(&(a, b, c))
+            {
+                rows.push(r.clone());
+            }
+        }
+    }
+    assert_eq!(
+        rows.len(),
+        extra.len(),
+        "{WALLET_ADDRESSES}: the Rust rows of {extra:?}"
+    );
+    for sec in &mut go.sections {
+        let (ty_name, num, ext, int) = match sec.name.as_str() {
+            "accounts" => ("account", "num", "extret", "intret"),
+            "derived" => ("acctprops", "num", "extret", "intret"),
+            "addresses" => {
+                for row in &rows {
+                    let key = row.values[0].clone();
+                    let at = sec
+                        .records
+                        .iter()
+                        .position(|r| r.ty == row.ty && r.values[0] > key)
+                        .unwrap_or(sec.records.len());
+                    sec.records.insert(at, row.clone());
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        for r in &mut sec.records {
+            let ty = &sec.types[r.ty];
+            if ty.name != ty_name {
+                continue;
+            }
+            let acct: u64 = r.values[ty.field_index(num).expect("num")]
+                .parse()
+                .expect("account number");
+            for (field, branch) in [(ext, 0), (int, 1)] {
+                let k = ty.field_index(field).expect("field");
+                let Ok(g) = r.values[k].parse::<u64>() else {
+                    continue;
+                };
+                r.values[k] =
+                    stated_returned(g, returned.get(&(acct, branch)).copied()).to_string();
+            }
+        }
+    }
+}
+
+type BTreeSetPaths = std::collections::BTreeSet<(u64, u64, u64)>;
+
+/// The (account, branch, child) of every address a run's records returned
+/// before record `upto`.
+fn returned_paths(script: &Value, records: &[Value], upto: usize) -> BTreeSetPaths {
+    let ops = script["ops"].as_array().expect("ops");
+    let mut out = BTreeSetPaths::new();
+    for r in records.iter().take(upto) {
+        let i = usize::try_from(r["i"].as_u64().expect("i")).expect("index");
+        let branch = match r["op"].as_str().unwrap_or_default() {
+            "wallet.new_external_address" => 0,
+            "wallet.new_internal_address" => 1,
+            _ => continue,
+        };
+        if let Some(child) = r["ok"]["path"]["child"].as_u64() {
+            out.insert((ops[i]["account"].as_u64().expect("account"), branch, child));
+        }
+    }
+    out
 }

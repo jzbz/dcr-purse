@@ -837,6 +837,7 @@ dependencies = [
  "dcroxide-chainhash",
  "dcroxide-crypto",
  "dcroxide-dcrec",
+ "dcroxide-dcrjson",
  "dcroxide-gcs",
  "dcroxide-stake",
  "dcroxide-txscript",
@@ -847,6 +848,7 @@ dependencies = [
  "purse-snacl",
  "purse-store",
  "purse-txauthor",
+ "purse-txrules",
  "purse-udb",
  "zeroize",
 ]

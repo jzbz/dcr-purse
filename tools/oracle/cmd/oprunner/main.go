@@ -106,7 +106,8 @@
 //	transaction store creation date        txdb.go:2181                        seam.Now
 //	address add time written in a wallet   addressdb.go:1360, from the         seam.Now
 //	  session (Wallet.nextAddress through    wallet copy
-//	  SyncAccountToAddrIndex)
+//	  SyncAccountToAddrIndex; also
+//	  SyncLastReturnedAddress)
 //	passphrase-hasher key of the wallet    addressmanager.go:2783, from        seeded stream (32 bytes
 //	  session's Manager                      wallet.Open's udb.Open            at each wallet.open)
 //	passphrase-hasher key of each account  addressmanager.go:512, from         seeded stream (32 bytes
@@ -277,6 +278,17 @@
 //	Wallet.SelectInputs,                   wallet.select_inputs,
 //	  ReserveOutputsForAmount                wallet.reserve_outputs_for_amount
 //	                                         (ops_wallet_select.go; rand?)
+//	Wallet.SetAccountPassphrase            wallet.set_account_passphrase
+//	                                         (ops_wallet_watch.go)
+//	Wallet.LoadActiveDataFilters (the      wallet.load_active_data_filters (reload;
+//	  exported path to watchHDAddrs)         the backend's LoadTxFilter calls, sorted)
+//	the recording backend's LoadTxFilter   wallet.backend_filter_loads (the calls
+//	  calls (no wallet call)                 since the last report, sorted)
+//	Wallet.CurrentAddress, AddressAtIdx,   wallet.current_address, wallet.address_at_idx,
+//	  KnownAddress, ImportedAddresses,       wallet.known_address, wallet.imported_addresses,
+//	  NewChangeAddress,                      wallet.new_change_address,
+//	  SyncLastReturnedAddress                wallet.sync_last_returned_address
+//	                                         (ops_wallet_addr.go)
 //
 // Not covered, and why:
 //

@@ -34,24 +34,28 @@
 //! "branch", "index"}`, `{"p2sh": hex}`), resolved inside the operation's
 //! transaction with Go's texts.
 //!
-//! Its randomness comes from a SplitMix64 stream keyed by `setup.rand`:
-//! reproducible from run to run, but not Go's stream (ADR-0002 open item
-//! 2; creation and opening draw in Go's order and sizes, which
-//! `creation_draws_on_gos_stream` in `tests/oracle.rs` checks on Go's
-//! stream, but this runner does not feed the manager that stream), so the
-//! differential compares exports under the masked profile.
+//! Its randomness is Go's stream: dcrd's generator (dcroxide's
+//! `Prng::from_seed`, the ChaCha20 stream of spec 23 §5.6.2) keyed by
+//! `setup.rand`, as Go's runner seeds its injected `crypto/rand`, one
+//! stream for the setup, every address manager the runner or a wallet
+//! session opens, and the transaction store's random operations
+//! (ADR-0002 open item 2, placed in Phase 4, and its addendum of
+//! 2026-11-24 as revised on 2026-11-29). The address manager draws what
+//! Go's draws, in Go's order, so the stream stands where Go's does after
+//! every operation; `support::compare::check_wallet_draws` checks every
+//! operation's count, and the differential compares a script's final
+//! export unmasked as well as masked when the runner ran all of it.
 //!
 //! The transaction store's random operations (`store.random_utxo`,
 //! `store.select_inputs`) and the wallet session's selections
 //! (`wallet.select_inputs`, `wallet.reserve_outputs_for_amount`, which draw
-//! from the same stream) are the exception: they draw from dcrd's
-//! generator keyed by their `rand` argument, which restarts Go's stream
-//! under the same key (ADR-0002 section 2), so their `~r` results and
-//! their `drawn` are Go's exactly. Without `rand` such an operation
-//! continues the stream of the last one, which the runner allows only when
-//! nothing has drawn since (no address manager, `rt.*` or wallet operation
-//! in between); otherwise the script is refused as a script fault, since
-//! the runner cannot know where Go's stream stands.
+//! from the same stream) restart the stream under their `rand` argument,
+//! as Go's runner does (ADR-0002 section 2), so their `~r` results and
+//! their `drawn` are Go's exactly, and the stream goes on from there for
+//! whatever draws next. Without `rand` such an operation continues the
+//! stream where it stands, as Go's does: before the address manager drew
+//! from Go's stream the runner refused that unless the operation came
+//! right after another random store operation.
 //!
 //! `rt.checkpoint` writes the export of the store as it stands, as Go's
 //! runner writes its snapshot's (`<name>.pe` beside the store), and the
@@ -66,8 +70,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use dcroxide_txscript::stdaddr::{self, hash160};
 use purse_dcrutil::SignatureType;
@@ -75,7 +79,7 @@ use purse_errors::AnyError;
 use purse_snacl::{Limits, RandomSourceError};
 use purse_store::{Store, WriteTx};
 use purse_testutil::serde_json::{Map, Value, json};
-use purse_testutil::{SplitMix64, hex, unhex};
+use purse_testutil::{hex, unhex};
 use purse_udb::Manager;
 use purse_udb::addrmgr::{
     self, Address, BoxedRandom, ChainParams, ExtendedKey, ManagedAddress, StoreRead, Wif,
@@ -260,6 +264,18 @@ pub const SUPPORTED: &[&str] = &[
     "wallet.verify_message",
     "wallet.select_inputs",
     "wallet.reserve_outputs_for_amount",
+    "wallet.set_account_passphrase",
+    "wallet.load_active_data_filters",
+    "wallet.backend_filter_loads",
+    "wallet.new_external_address",
+    "wallet.new_internal_address",
+    "wallet.branch_next_indexes",
+    "wallet.current_address",
+    "wallet.address_at_idx",
+    "wallet.known_address",
+    "wallet.imported_addresses",
+    "wallet.new_change_address",
+    "wallet.sync_last_returned_address",
 ];
 
 /// The `@exporter` meta of this runner's exports.
@@ -282,8 +298,7 @@ pub struct Run {
     /// directory, as Go's runner writes it).
     pub checkpoints: Vec<(String, String)>,
     /// The bytes the setup drew (`initialize` or `initialize_watch_only`
-    /// and the opening), as Go's run reports its `setup_drawn`. This
-    /// runner's stream is not Go's, so only the count is comparable.
+    /// and the opening), as Go's run reports its `setup_drawn`.
     pub setup_drawn: u64,
 }
 
@@ -344,7 +359,9 @@ struct Runner {
     acct_pass: BTreeMap<u32, Vec<u8>>,
     /// `setup.ncpu`: the processor count new Argon2id parameters record.
     ncpu: usize,
-    rng: SplitMix64,
+    /// Go's stream (the module documentation), shared by every source the
+    /// runner hands out.
+    rng: Arc<Mutex<dcroxide_crypto::rand::Prng>>,
     /// The bytes the manager's sources have handed out (`drawn`).
     drawn: Arc<AtomicU64>,
     clock: i64,
@@ -369,14 +386,6 @@ struct Runner {
     digest: bool,
     /// The members' records of the group the last operation was.
     group_ops: Option<Vec<Value>>,
-    /// The stream the transaction store's random selections draw from:
-    /// dcrd's generator keyed by the last `rand` argument, as Go's
-    /// injected stream restarts under it, with the value of `drawn` after
-    /// the last random store operation (`stream_mark`). The address
-    /// manager draws from a stream of its own, so the runner continues
-    /// this one only while nothing else has drawn (`txops.rs`).
-    stream: Option<dcroxide_crypto::rand::Prng>,
-    stream_mark: u64,
     /// The exports of the checkpoints so far, by name (`Run::checkpoints`).
     checkpoints: Vec<(String, String)>,
     /// Whether the wallet was converted to watching-only in this process
@@ -448,13 +457,13 @@ fn resolve_err(what: &str, entry: &str, err: AnyError) -> AnyError {
     AnyError::wrap(text, [err])
 }
 
-/// A seeded random source for the manager, adding the bytes it hands out
-/// to `drawn`.
-fn source(rng: &mut SplitMix64, drawn: &Arc<AtomicU64>) -> BoxedRandom {
-    let mut r = SplitMix64(rng.next_u64());
+/// A random source for the manager drawing from the runner's stream,
+/// adding the bytes it hands out to `drawn`.
+fn source(rng: &Arc<Mutex<dcroxide_crypto::rand::Prng>>, drawn: &Arc<AtomicU64>) -> BoxedRandom {
+    let r = Arc::clone(rng);
     let drawn = Arc::clone(drawn);
     Box::new(move |buf: &mut [u8]| -> Result<(), RandomSourceError> {
-        r.fill(buf);
+        r.lock().unwrap_or_else(PoisonError::into_inner).read(buf);
         drawn.fetch_add(
             u64::try_from(buf.len()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
@@ -737,7 +746,7 @@ impl Runner {
         self.store = Some(Arc::new(
             Store::open(&self.path).map_err(|e| fault(format!("open store: {e}")))?,
         ));
-        let rng = source(&mut self.rng, &self.drawn);
+        let rng = source(&self.rng, &self.drawn);
         let opened = self.view(cx, |tx| {
             Manager::open(tx, &self.chain, &self.pub_pass, rng, Limits::DEFAULT)
         })?;
@@ -760,18 +769,6 @@ impl Runner {
             .to_owned();
         let a = Args { op: &name, map };
         walletops::session_allows(self.session.is_some(), &name)?;
-        // Go's address manager, runtime and wallet operations may draw from
-        // the injected stream; the runner's draw from another, so the store's
-        // stream no longer stands where Go's does. The wallet operations
-        // that draw nothing in Go, or only from that stream as the store's
-        // selections do, leave it standing (`walletops::keeps_stream`).
-        if ["mgr.", "rt.", "wallet."]
-            .iter()
-            .any(|p| name.starts_with(p))
-            && !walletops::keeps_stream(&name)
-        {
-            self.stream = None;
-        }
         let account_arg = |a: &Args<'_>| -> Result<u32, String> {
             a.check(&["account"])?;
             a.u32("account")
@@ -1522,20 +1519,16 @@ fn run_with(script: &Value, dir: &Path, corrupt: Option<Corruption>) -> Result<R
             .filter(|n| (1..=1024).contains(n))
             .ok_or_else(|| fault("setup.ncpu out of range"))?,
     };
-    let mut state = 0u64;
-    for chunk in rand_key.chunks(8) {
-        let mut b = [0u8; 8];
-        b[..chunk.len()].copy_from_slice(chunk);
-        state ^= u64::from_le_bytes(b);
-        state = SplitMix64(state).next_u64();
-    }
-    let mut rng = SplitMix64(state);
+    let rand_key: [u8; 32] = rand_key
+        .try_into()
+        .map_err(|_| fault("setup.rand must be 32 bytes of hex"))?;
+    let rng = Arc::new(Mutex::new(dcroxide_crypto::rand::Prng::from_seed(rand_key)));
 
     std::fs::create_dir_all(dir).map_err(|e| fault(format!("create {}: {e}", dir.display())))?;
     let path = dir.join(purse_store::STORE_FILE_NAME);
     let store = Store::create(&path).map_err(|e| fault(format!("create store: {e}")))?;
     let drawn = Arc::new(AtomicU64::new(0));
-    let mut create_rng = source(&mut rng, &drawn);
+    let mut create_rng = source(&rng, &drawn);
     // Go's setup: udb.Initialize or udb.InitializeWatchOnly, the address
     // manager and the transaction store in one transaction.
     let created = match &wallet_key {
@@ -1588,8 +1581,6 @@ fn run_with(script: &Value, dir: &Path, corrupt: Option<Corruption>) -> Result<R
         nonce: 0,
         digest,
         group_ops: None,
-        stream: None,
-        stream_mark: 0,
         checkpoints: Vec::new(),
         converted_live: false,
         op_index: 0,

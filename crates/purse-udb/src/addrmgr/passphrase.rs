@@ -84,9 +84,12 @@ impl Manager {
     /// again only from a snapshot holding the new sealed key; the kept
     /// private key is tied to that sealed key, so after a rollback the
     /// account reads as the store has it, unlocked or not as it was
-    /// (QK-0733, not reproduced). Go also draws 32 bytes for a new
-    /// passphrase hasher here; this draws the salt and the nonce only (see
-    /// the crate documentation, "Randomness").
+    /// (QK-0733, not reproduced). Setting a passphrase draws what Go
+    /// draws, in Go's order: 32 bytes for the account's passphrase hasher
+    /// (drawn and discarded, `Inner::draw_account_hasher_key`), the
+    /// Argon2id salt and the seal's nonce, after the 32 bytes the load of
+    /// an account with its own passphrase draws when it is the first since
+    /// open (see the crate documentation, "Randomness").
     ///
     /// # Errors
     ///
@@ -172,6 +175,7 @@ impl Manager {
             return Ok(());
         }
 
+        inner.draw_account_hasher_key()?;
         let pass_hash = inner.account_pass_hash(account, passphrase);
         let kdf = Argon2idParams::new_with(&mut *inner.rng, self.num_cpu)?;
         let key = kdf.derive_key_with(passphrase, &self.limits)?;

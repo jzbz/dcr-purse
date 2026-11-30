@@ -34,7 +34,7 @@ mod rows;
 mod watchonly;
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{PoisonError, RwLock, RwLockWriteGuard};
 
@@ -248,6 +248,15 @@ struct Inner {
     /// rolled back, never puts stale key material in the cache; until then
     /// every use reads the row.
     rekeyed: BTreeMap<u32, Vec<u8>>,
+    /// The accounts Go's `acctInfo` cache would hold: every account a
+    /// `loadAccountInfo` read successfully since open, whatever the
+    /// transaction (Go caches in a write transaction too, and never drops
+    /// an entry). It only times the per-account hasher draws
+    /// ([`Inner::draw_account_hasher_key`]): Go draws 32 bytes when it
+    /// first caches an account with its own passphrase, so this manager
+    /// draws them at the same load, while what it caches itself follows
+    /// [`Inner::cacheable`].
+    go_loaded: BTreeSet<u32>,
 }
 
 impl Inner {
@@ -366,6 +375,9 @@ impl Inner {
     ) -> Result<Cow<'_, AccountInfo>> {
         if !self.accounts.contains_key(&account) {
             let mut info = self.read_account_info(tx, chain, account)?;
+            if self.go_loaded.insert(account) && info.unique_key.is_some() {
+                self.draw_account_hasher_key()?;
+            }
             if !self.cacheable(tx, account, &info)? {
                 if let Some(u) = self.unlocked_entry(account, &info) {
                     info.key_priv = Some(u.key_priv.clone());
@@ -383,6 +395,26 @@ impl Inner {
                 Cow::Owned(copy)
             }
             None => Cow::Borrowed(info),
+        })
+    }
+
+    /// Draws the 32 bytes of a per-account passphrase hasher's key and
+    /// discards them: Go keys a new BLAKE2b-256 hasher with them when
+    /// `loadAccountInfo` first caches an account with its own passphrase
+    /// (`wallet/udb/addressmanager.go:510-517`) and on each successful
+    /// `SetAccountPassphrase` that sets one (`:1734-1740`). The hasher only
+    /// tells whether a passphrase is the one an unlocked account was
+    /// opened with, in memory; this manager answers that with its account
+    /// hasher ([`Inner::account_pass_hash`]), so the bytes are drawn only
+    /// to keep the stream where Go's stands (ADR-0002 open item 2, placed
+    /// in Phase 4).
+    fn draw_account_hasher_key(&mut self) -> Result<()> {
+        let mut key = Zeroizing::new([0u8; 32]);
+        self.rng.fill(&mut key[..]).map_err(|err| {
+            AnyError::from(e!(
+                Kind::Other,
+                format!("account passphrase hasher key: {}", err.message())
+            ))
         })
     }
 
@@ -809,6 +841,7 @@ impl Manager {
                 coin_type_upgraded: false,
                 account_unlocks: BTreeMap::new(),
                 rekeyed: BTreeMap::new(),
+                go_loaded: BTreeSet::new(),
             }),
         })
     }

@@ -20,6 +20,7 @@ pub mod generator;
 pub mod gocorpus;
 pub mod ptrgen;
 pub mod runner;
+pub mod sendgen;
 pub mod sweep;
 pub mod txgen;
 pub mod unminedgen;

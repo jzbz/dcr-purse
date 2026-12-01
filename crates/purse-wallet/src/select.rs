@@ -150,7 +150,7 @@ fn mul64(x: u64, n: u64) -> (u64, u64) {
 /// a mask for a power of two, else the high half of `Uint64() * n`, drawn
 /// again while the low half is below `2⁶⁴ mod n` (computed only when the
 /// low half is below `n`, which changes no draw).
-fn uint64n(rng: &mut (impl RandomSource + ?Sized), n: u64) -> Result<u64, AnyError> {
+pub(crate) fn uint64n(rng: &mut (impl RandomSource + ?Sized), n: u64) -> Result<u64, AnyError> {
     if n & n.wrapping_sub(1) == 0 {
         return Ok(uint64(rng)? & n.wrapping_sub(1));
     }

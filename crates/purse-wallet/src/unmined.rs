@@ -79,7 +79,7 @@ const PROCESS_OP: Op = Op::new("wallet.processTransactionRecord");
 
 /// The system clock in Unix seconds, as Go's `time.Now()` is stored
 /// (`Time.Unix`, rounded toward negative infinity before 1970).
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
         Err(before) => {
@@ -216,8 +216,10 @@ impl Wallet {
     /// owned address of each output (an output paying several owned keys
     /// is listed once for each, as in Go).
     ///
-    /// The caller is [`add_transaction_received`](Self::add_transaction_received)
-    /// here and, from slice P6, `recordAuthoredTx`.
+    /// The callers are [`add_transaction_received`](Self::add_transaction_received)
+    /// here, `recordAuthoredTx` and
+    /// [`publish_transaction_received`](Self::publish_transaction_received)
+    /// (module `createtx`).
     ///
     /// # Errors
     ///

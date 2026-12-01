@@ -1,6 +1,6 @@
 [package]
 name = "purse-wallet"
-description = "dcrwallet's wallet package over purse-udb: the wallet skeleton with its store, chain parameters and configuration, the passphrase lock state, the relay fee, outpoint locks, the NetworkBackend trait and the unmined record path"
+description = "dcrwallet's wallet package over purse-udb: the wallet skeleton with its store, chain parameters and configuration, the passphrase lock state, the relay fee, outpoint locks, the NetworkBackend trait, the unmined record path, and transaction creation and sends"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -33,13 +33,14 @@ dcroxide-gcs.workspace = true
 # `stake.TxType`: `LockedOutpoints` reports the stake tree for every
 # transaction that is not regular; the unmined record path's vote,
 # treasury-spend and ticket-commitment checks (`IsSSGen`, `IsTSpend`,
-# `SSGenBlockVotedOn`, `AddrFromSStxPkScrCommitment`). Without the
-# `storage` feature, as purse-udb takes it (ADR-0006 rule 5).
+# `SSGenBlockVotedOn`, `AddrFromSStxPkScrCommitment`); the treasury
+# transaction version a treasury add is given (`TX_VERSION_TREASURY`).
+# Without the `storage` feature, as purse-udb takes it (ADR-0006 rule 5).
 dcroxide-stake.workspace = true
 # Addresses (`stdaddr`) for `LoadTxFilter`, and `stdscript.ExtractAddrs`
 # for `LockedOutpoints`' account filter and the unmined record path,
-# with the multisig signature script helpers it reads. Without `std`, as
-# purse-udb takes it.
+# with the multisig signature script helpers it reads, and `hash160` for
+# `isRelevantTx`. Without `std`, as purse-udb takes it.
 dcroxide-txscript.workspace = true
 # MsgTx, MsgBlock, OutPoint and the mixing messages a NetworkBackend
 # carries.
@@ -53,8 +54,9 @@ purse-errors.workspace = true
 # (`sign_tx_input`) that `SignTransaction` signs each input with; and
 # `InputDetail`, the answer of `SelectInputs` (the store's input
 # source's); and the `ChangeSource` trait the wallet's change sources
-# implement (dcrwallet's `txauthor.ChangeSource`). Already in the graph
-# through purse-udb.
+# implement (dcrwallet's `txauthor.ChangeSource`); the authoring loop
+# (`NewUnsignedTransaction`, `AuthoredTx` and its signing) the wallet's
+# transaction creation runs. Already in the graph through purse-udb.
 purse-txauthor.workspace = true
 # `Create`'s seed-length check and random seed (hdkeychain's
 # `MinSeedBytes`, `MaxSeedBytes`, `RecommendedSeedLen`, `GenerateSeed`
@@ -68,8 +70,9 @@ purse-snacl = { path = "../purse-snacl" }
 # `Wallet` holds its `walletdb.DB`.
 purse-store = { path = "../purse-store" }
 # `txsizes.P2PKHPkScriptSize` and `P2PKHPkTreasuryScriptSize`, the change
-# sources' script sizes, and `StakeSubScriptType` for the unmined record
-# path. Already in the graph through purse-udb.
+# sources' script sizes, `StakeSubScriptType` for the unmined record
+# path, and `CheckOutput` and `PaysHighFees` for the sends. Already in the
+# graph through purse-udb.
 purse-txrules.workspace = true
 # The address manager and the transaction store (dcrwallet's
 # `wallet/udb`), and wallet creation (`Initialize`, `InitializeWatchOnly`).

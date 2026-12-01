@@ -201,6 +201,17 @@
 //! recording backend's filter loads and the bytes drawn (the imported
 //! scripts' seals) compared exactly, and every checkpoint and final export
 //! equal.
+//!
+//! The wallet's transaction creation and sends (ADR-0002, addendum "The
+//! wallet's transaction creation and sends"; `purse-wallet`'s `createtx`
+//! module) run as the hand-written scripts `79` to `83` (the four networks
+//! and a watching-only wallet), OQ4 (b) stated in the scripts, and as
+//! generated scripts (`support::sendgen`,
+//! `generated_wallet_send_scripts_match_go`,
+//! `PURSE_UDB_WALLET_SEND_SCRIPTS`), every record equal with the
+//! transactions, the published transactions, the filter loads and the
+//! bytes drawn compared exactly, and every checkpoint and final export
+//! equal.
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -231,6 +242,7 @@ use support::gocorpus::{
 use support::runner::auxops::AUX_OPS;
 use support::runner::{self, SUPPORTED};
 use support::scratch;
+use support::sendgen::{SEND_GEN_OPS, generate_wallet_send, send_outcomes};
 use support::sweep::{
     Entities, IMPORTED, Kind, SHAPES, check_entities, check_run, entities, mined_double_spends,
     missing_definition, multisig_rollbacks, sweep, ticket_states,
@@ -344,7 +356,7 @@ fn go_corpus_scripts_match_go() {
     );
     assert_eq!(whole + SKIPPED.len(), corpus.len());
     // The counts PARITY.md and ADR-0002 record.
-    assert_eq!((whole, ops, before), (19, 893, 16), "Go corpus counts");
+    assert_eq!((whole, ops, before), (19, 906, 16), "Go corpus counts");
 }
 
 /// The Go corpus script `18-wallet-addresses` on both sides, whole: its
@@ -2273,6 +2285,89 @@ fn generated_wallet_unmined_scripts_match_go() {
                 .any(|k| k.starts_with("wallet.add_transaction ")),
             "no wallet.add_transaction refused"
         );
+    }
+}
+
+/// The transaction creation and sends' generated scripts
+/// (`support::sendgen`, `PURSE_UDB_WALLET_SEND_SCRIPTS`, default 8) on the
+/// four networks in turn through the live differential: every record (the
+/// transactions authored and published, the published transactions' hex,
+/// the filter loads and the bytes drawn compared exactly), every
+/// checkpoint and the final export, masked and unmasked. Across the
+/// scripts at least one send must succeed, one must fail at its publish,
+/// one of the transactions only `isRelevantTx`'s redeem-script or output
+/// branch makes relevant must be published, every operation of
+/// [`SEND_GEN_OPS`] must run and every network must run.
+#[test]
+fn generated_wallet_send_scripts_match_go() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let count: usize = std::env::var("PURSE_UDB_WALLET_SEND_SCRIPTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let mut rng = SplitMix64::from_env("purse-udb-wallet-send-generated");
+    let (mut ops, mut sent, mut failed_publish, mut drawn) = (0, 0, 0, 0);
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut errors: BTreeMap<String, usize> = BTreeMap::new();
+    let mut networks: BTreeMap<String, usize> = BTreeMap::new();
+    // Successful publishes of the transactions only `isRelevantTx`'s
+    // redeem-script and output branches make relevant.
+    let mut relevance: BTreeMap<String, usize> = BTreeMap::new();
+    for id in 0..count {
+        let script = generate_wallet_send(&mut rng, id);
+        let what = format!("generated wallet sends {id}: {script}");
+        let results = differential(&mut o, &what, &script);
+        ops += results.len();
+        let (ok, fp) = send_outcomes(&results);
+        sent += ok;
+        failed_publish += fp;
+        *networks
+            .entry(
+                script["setup"]["network"]
+                    .as_str()
+                    .expect("network")
+                    .to_owned(),
+            )
+            .or_default() += 1;
+        for r in &results {
+            let op = r["op"].as_str().expect("op").to_owned();
+            if let Some(e) = r.get("err") {
+                *errors
+                    .entry(format!("{op} {}", e["kind"].as_str().unwrap_or_default()))
+                    .or_default() += 1;
+            }
+            if op.starts_with("wallet.send") || op == "wallet.new_unsigned_transaction" {
+                drawn += r["drawn"].as_u64().unwrap_or(0);
+            }
+            if op == "wallet.publish_transaction" && r.get("ok").is_some() {
+                let i = usize::try_from(r["i"].as_u64().expect("i")).expect("index");
+                let tx = script["ops"][i]["tx"].as_str().expect("tx");
+                if tx == "rsonly" || tx == "outpay" {
+                    *relevance.entry(tx.to_owned()).or_default() += 1;
+                }
+            }
+            *seen.entry(op).or_default() += 1;
+        }
+    }
+    eprintln!(
+        "{count} generated wallet send scripts, {ops} operations equal; {sent} sends \
+         succeeded, {failed_publish} failed at the publish; {drawn} bytes drawn by the \
+         authoring operations; networks {networks:?}; redeem-script and output-only \
+         publishes {relevance:?}; by operation {seen:?}; errors {errors:?}"
+    );
+    if count >= 8 {
+        assert!(
+            !relevance.is_empty(),
+            "no redeem-script or output-only transaction published"
+        );
+        assert_eq!(networks.len(), 4, "all four networks");
+        assert!(sent > 0, "no send succeeded");
+        assert!(failed_publish > 0, "no send failed at its publish");
+        for op in SEND_GEN_OPS {
+            assert!(seen.contains_key(*op), "{op} never ran");
+        }
     }
 }
 

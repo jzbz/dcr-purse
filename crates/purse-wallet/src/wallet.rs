@@ -132,8 +132,11 @@ pub struct Wallet {
     locked_outpoints: Mutex<HashSet<(Hash, u32)>>,
     /// Go's `recentlyPublished` under `recentlyPublishedMu`: the hashes of
     /// transactions the wallet published itself, which
-    /// [`Wallet::add_transaction`] skips. Nothing publishes yet (slice P6
-    /// fills it), so it stays empty.
+    /// [`Wallet::add_transaction`] skips. Go adds to it in three places:
+    /// `purchaseTickets` (`wallet/createtx.go:1476` and `:1588`) and
+    /// `VoteOnOwnedTickets` (`wallet/chainntfns.go:883`). None of them is
+    /// ported yet, so the set stays empty; neither the sends of `createtx`
+    /// nor `PublishTransaction` add to it, as in Go.
     recently_published: Mutex<HashSet<Hash>>,
     /// The receiver of the notifications Go's `NotificationServer` sends
     /// (OQ2 (a)); none until one is set.
@@ -586,9 +589,17 @@ impl Wallet {
     /// [`add_transaction`](Self::add_transaction),
     /// [`reserve_outputs`](Self::reserve_outputs),
     /// [`reserve_outputs_for_amount`](Self::reserve_outputs_for_amount),
-    /// [`select_inputs`](Self::select_inputs) and
-    /// [`load_active_data_filters`](Self::load_active_data_filters); one
-    /// called from the holding thread deadlocks, as Go's mutex does.
+    /// [`select_inputs`](Self::select_inputs),
+    /// [`load_active_data_filters`](Self::load_active_data_filters),
+    /// [`new_unsigned_transaction`](Self::new_unsigned_transaction),
+    /// [`send_outputs`](Self::send_outputs) and
+    /// [`send_outputs_with`](Self::send_outputs_with),
+    /// [`send_outputs_to_treasury`](Self::send_outputs_to_treasury) and
+    /// [`send_outputs_to_treasury_with`](Self::send_outputs_to_treasury_with),
+    /// and [`publish_transaction`](Self::publish_transaction) and
+    /// [`publish_transaction_received`](Self::publish_transaction_received)
+    /// for a transaction the wallet finds relevant; one called from the
+    /// holding thread deadlocks, as Go's mutex does.
     pub fn hold_outpoints(&self) -> HeldOutpoints<'_> {
         HeldOutpoints {
             set: self.outpoints(),

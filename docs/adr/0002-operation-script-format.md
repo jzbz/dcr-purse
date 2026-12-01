@@ -1995,3 +1995,237 @@ set. The Go runner's
 own `TestWalletAddTransaction` (`ops_wallet_unmined_test.go`) checks the
 record, the lock removal, the repeat, the mined transaction, the session
 without a backend and the script faults without the Rust side.
+
+## Addendum, 2026-12-01 — The wallet's transaction creation and sends
+
+Brief Phase 4's slice P6 (`purse-wallet`'s `createtx.rs`; spec 10 §4.7 to
+§4.10) adds six session operations to both runners, each one call on the
+wallet copy, and two that read or script the recording backend
+(`tools/oracle/cmd/oprunner/ops_wallet_send.go`; the Rust runner's
+`crates/purse-udb/tests/support/runner/sendops.rs`):
+
+- **`wallet.send_outputs`** and **`wallet.send_outputs_to_treasury`**
+  {outputs, account, change_account?, minconf, rand?, label?}:
+  `Wallet.SendOutputs` and `SendOutputsToTreasury`
+  (`wallet/wallet.go:4572-4643`: `CheckOutput` of every output, then
+  `authorTx`, `recordAuthoredTx` and `publishAndWatch`,
+  `wallet/createtx.go:388-502`, `:510-540`, `:331-365`), `change_account`
+  defaulting to `account`. Each output is `{value, pay | script,
+  version?}`: any `int64` value (`CheckOutput` judges it), the payment
+  script of an address reference resolved in the session (a derived
+  address through `Wallet.AccountXpub`, as the signing addendum's) or a
+  hex script, and a script version (0 by default). The record is `{hash,
+  published, loads}`: the hash the call returns, the recording backend's
+  `PublishTransactions` calls during the call (each the list of its
+  transactions' hex) and its `LoadTxFilter` calls in
+  `wallet.load_active_data_filters`' order and shape; both lists are
+  empty with no backend. A failing call's record is its error; a publish
+  it made before failing is reported by the next `wallet.backend_published`.
+  With `label`, the published transaction is recorded under it as
+  `tx.build` records one (the injected clock as its received time).
+- **`wallet.new_unsigned_transaction`** {outputs, relay_fee, account,
+  minconf, algo?, change?, change_script?, change_version?, change_addr?,
+  rand?, label?}: `Wallet.NewUnsignedTransaction`
+  (`wallet/createtx.go:82-161`) with no input source (the wallet's,
+  asked as `algo` says: `default` or `all`) and the change source
+  `change` names: `default`, the wallet's (nil in Go), `script`, a script
+  change source of `change_script` and `change_version`, or `address`, one
+  of the payment script of the address `change_addr`, as dcrwallet's RPC
+  servers build `scriptChangeSource`
+  (`internal/rpc/jsonrpc/methods.go:5220-5231`). The record is `{tx, hash,
+  changeindex, totalinput, prevscripts, estimatedsize}`, the
+  `AuthoredTx`'s fields. With `label`, the unsigned transaction is
+  recorded under it, for `wallet.sign_transaction` and
+  `wallet.publish_transaction`.
+- **`wallet.publish_transaction`** {tx}: `Wallet.PublishTransaction`
+  (`wallet/wallet.go:5108-5167`) with the labelled transaction and the
+  session's backend; `{hash, published, loads}` as the sends'. With no
+  backend the record is `NetworkBackend`'s error (kind `NoPeers`), as
+  dcrwallet's callers return it before calling.
+- **`wallet.abandon_transaction`** {hash} and **`wallet.set_published`**
+  {hash, published}: `Wallet.AbandonTransaction` (`:5073-5092`) and
+  `SetPublished` (`:5636-5649`), the hash given as 64 hex digits or as a
+  transaction label.
+- **`wallet.backend_published`** {}: calls nothing in the wallet; every
+  `PublishTransactions` call the recording backend took since the
+  session's `wallet.open` or the previous report, failed ones included.
+- **`wallet.backend_fail_publish`** {kind?, text}: calls nothing in the
+  wallet; queues `errors.E(kind, text)` (a Go kind name, `Other` by
+  default) as the result of a later `PublishTransactions` call, which
+  records the call and returns the error, failures answered in the order
+  queued (`purse-wallet`'s `ScriptedBackend::script_publish`). The
+  recording backend of the addendum on the wallet's configuration gains
+  the queue and the report's mark; with nothing queued it answers as
+  before.
+
+The slice also widens one operation of the address readers' addendum:
+**`wallet.known_address`**'s `addr` may be a derived reference of exactly
+{acct, branch, index}, which both runners resolve to the address
+`Wallet.AddressAtIdx` returns (`wallet/addresses.go:671-713`: the branch
+key of the wallet's address buffers, no database read; Go's
+`walletArgAddress` in `ops_wallet_addr.go`, the Rust runner's
+`wallet.known_address` arm in `walletops.rs`), its error the operation's
+result. Before, a derived reference was a script fault in the wallet
+session (no operation transaction to resolve it in); the other address
+forms are unchanged. It lets a script ask whether a child's address row
+exists without knowing the encoded address (OQ4 (b) below).
+
+The two backend operations answer `NoPeers` with no backend, as
+`wallet.backend_filter_loads` does. An unknown `algo` or `change`, a
+change argument without its `change` value, an output with both or
+neither of `pay` and `script`, an unknown kind, a label already used and
+a transaction label the runner does not hold are script faults on both
+sides.
+
+**Draws.** The three authoring operations draw from the seeded stream:
+the store's input source (`RandomUTXO` and `ShuffleSlice`), then, for
+`wallet.send_outputs` with a change output, `RandomizeChangePosition`'s
+`Int32N` (`wallet/txauthor/author.go:168-181`, the copy's `rand` import).
+Each takes the optional `rand` key of the random store operations: the
+stream restarts under it right before the call. They are in `RANDOM_OPS`
+(`crates/purse-udb/tests/support/compare.rs`), so their records and
+`drawn` are compared exactly, and `check_wallet_draws` compares every
+count. Signing, the change sources, the record path, the publish and the
+two backend operations draw nothing; `CheckOutput`'s refusals draw
+nothing, which the records show.
+
+**OQ4 (b) in the scripts.** `NewUnsignedTransaction` with the wallet's
+change source writes the change child's address rows in a write
+transaction of its own (`changeSourceUpdates.UpdateDB`), which raises the
+branch's last returned child in dcr-purse and not in Go (OQ4 (b);
+PARITY.md, `purse-wallet`, item (5)). A send's change rows are written in
+the record's transaction, whose `processTransactionRecord` marks the
+change address used on both sides, so sends are unaffected. The
+hand-written scripts state the difference in their input: each
+`NewUnsignedTransaction` with the wallet's change source is preceded by a
+`wallet.branch_next_indexes` and, when it took a change address, followed
+by a `wallet.sync_last_returned_address` of that child, which raises Go's
+last returned child as dcr-purse's write does (the child read from a run
+of the oracle of the script without the syncs). Every record and export
+is then equal; without them the exports differ in account 0's last
+returned internal child, and the cursor rebuilt at the next `wallet.open`
+with it. The generated scripts use only the script and address change
+sources.
+
+The sync writes everything the call's own write does (Go's
+`SyncLastReturnedAddress`, `wallet/addresses.go:845-890`, runs
+`SyncAccountToAddrIndex` and `MarkReturnedChildIndex`; Go's
+`accountBranchChildUpdates.UpdateDB`, `:468-502`, the first alone), so
+the call's write has to be read before it. Between the call and the
+sync, each script asks `wallet.known_address` of the change child and of
+the next child, by derived reference. Go's write adds a row only for a
+child past the rows already recorded (`syncAccountToAddrIndex`,
+`wallet/udb/addressmanager.go:1985-2050`), and once a branch has a used
+address `markUsedAddress` has recorded its rows to the last used child
+plus the gap limit (`wallet/addresses.go:715-746`), past which the error
+gap policy takes no child (`:572-576`); so only a branch with no used
+address can show the write. The fifth session's
+`NewUnsignedTransaction` from account 3, whose internal branch has no
+used address and no row, does: child 0's row exists after the call and child 1's does not, on
+both sides, and a port that skipped the write fails there. The
+last-returned half of dcr-purse's write is not asked of Go, which never
+writes it; `new_unsigned_transaction_records_and_locks_nothing_but_the_change_row`
+in `purse-wallet`'s `tests/createtx.rs` checks it.
+
+**Notifications.** The Rust runner empties its `RecordingSink` after each
+operation of this addendum, so that `wallet.add_transaction`'s check sees
+its own call's notifications only, and holds a successful send to Go's
+control flow: exactly one unmined transaction notification, of the sent
+transaction, and a successful abandon to one removed transaction
+notification of its hash. A breach is a runner fault. Go's runner has no
+notification client; the notifications are compared in Phase 5.
+
+**Tests.** Hand-written scripts `79-wallet-send` to
+`82-wallet-send-mainnet` (`crates/purse-udb/tests/data/opscripts`: the
+same 321 operations on simnet, regnet, testnet3 and mainnet, each
+network's seed and coin type): five BIP0044 accounts, an imported key, an
+imported xpub account and an imported voting account; mined credits of
+each, unmined credits eligible at no confirmations only; five sessions
+(the recording backend at relay fee 10,000 atoms per kB, the same with
+high fees allowed, no backend, and the recording backend twice more), around which the branch cursors are
+read after every failure (risk R2 of the plan). In them: a send refused at
+signing while locked (QK-0796); `CheckOutput`'s refusals (negative,
+above `MaxAmount`, one atom below the dust limit) and a send at the dust
+limit; sends to P2PKH, P2SH and the wallet's own addresses, of one and
+three outputs; `minconf` 0 against 1 for an amount only the unmined
+credit reaches; an insufficient balance (no change taken); a send with no
+change; change to another account, to the imported xpub account, from the
+imported account (to account 0), to the voting account (refused) and to an
+account that does not exist; the imported xpub account as the source
+(refused at signing) and an account that does not exist; the high-fee
+guard at four relay fees (at the rates where the change is dust, all of
+the remainder goes to the fee); a treasury add (version 3, change last,
+no position drawn) and a negative one; two publishes from account 1 refused by
+the backend (QK-0804), with a checkpoint between them; `NewUnsignedTransaction`
+with the wallet's, a script (versions 0 and 1) and an address change
+source, the imported xpub account and a missing account (QK-0261), the
+imported account, a relay fee of 0, an insufficient balance, two sweeps
+with `algo` all; their signing and publishing, a repeated publish and a
+foreign transaction's; eight more with the wallet's change source, until
+its error gap policy refuses; a relevant transaction whose publish fails,
+after a lock of its input (QK-0805); abandons and publication marks
+(QK-0203); in the second session, sends at no confirmations whose record
+fails with `DoubleSpend` where the network's selection takes a credit an
+unmined transaction spends (simnet, testnet3 and mainnet; QK-0105) and a
+high-fee send allowed; in the third, a send recorded and then refused with
+`NoPeers` (QK-0204). Before the fourth, an imported 1-of-1 multisig script
+of the imported key (`mgr.import_script`) and a mined transaction paying it
+and the imported key, neither output recorded as a credit; in the
+fourth: treasury sends from account 4 while locked, each refused at
+signing after taking a change address, until the treasury change
+source's error gap policy refuses the next address (operation 234), the
+cursor read after each, then, unlocked, the treasury refusal again and a
+`SendOutputs` whose change source wraps to child 0; and
+`wallet.publish_transaction` of transactions that only one of
+`isRelevantTx`'s branches can make relevant (QK-0214): signed spends of
+the two outputs (the P2SH redeem script and a P2PKH input's public key
+as the final push), a foreign input whose signature script ends in a
+push of the imported script, the same push followed by `OP_1` or a
+truncated `OP_PUSHDATA1`, a push of a multisig script the wallet does not
+record, a foreign input paying a recorded address, and a P2PK output of
+the imported key, then `store.unmined_tx_hashes` after the session. In
+the fifth, over a block paying account 2 three outputs and account 3
+one: a `NewUnsignedTransaction` from account 3, whose internal branch
+has no used address and no row, with the row probes of OQ4 (b) above; then,
+with account 2's largest output locked, `NewUnsignedTransaction` with
+the wallet's change source, a sweep with `algo` all and one with a
+script change source, then the same three with the same stream keys
+after `wallet.unlock_outpoint`, so that the selection and the bytes
+drawn depend on the lock filter (Go's `ignoreInput` over
+`w.lockedOutpoints`, `wallet/createtx.go:87-93` and `:392-439`); a send
+with the output locked again, which spends the other two and leaves the
+explicit lock in place, a send that the locked output alone could pay,
+refused with an insufficient balance, and the same send after the
+unlock. `83-wallet-send-watching` (43 operations) runs on a
+watching-only wallet: each send refused at signing, `NewUnsignedTransaction`
+and a sweep authored, `wallet.sign_transaction` unable to sign, an
+unsigned spend published (`PublishTransaction` checks no signature) and
+abandoned, a refused publish. They run against Go in
+`hand_written_scripts_match_go`, every record, checkpoint and final export
+equal, and are frozen with the corpus (`addrmgr_opvectors.txt`: 82
+scripts and 8721 result lines, and their final and checkpoint exports
+under `opvectors/`). The Phase 0 corpus script `21-wallet-select` gains
+thirteen operations at its session's end (a `NewUnsignedTransaction`
+with a script change source, a send refused at
+signing, a treasury send recorded and then refused with `NoPeers`, the
+publishing and backend operations without a backend, an abandon and a
+publication mark; 113 operations), so that `corpus_covers_the_vocabulary`
+holds; `go_corpus_scripts_match_go` then runs 19 of the 21 scripts whole,
+906 records, with the 16 records before `12-policies`' refused operation.
+Generated scripts (`crates/purse-udb/tests/support/sendgen.rs`,
+`generated_wallet_send_scripts_match_go`, `PURSE_UDB_WALLET_SEND_SCRIPTS`,
+default 8; the four networks in turn) import a 1-of-1 multisig script
+before the session and build, besides a foreign transaction and a spend,
+one whose signature script's final push is that script and one paying a
+recorded address from a foreign input, for `wallet.publish_transaction`;
+they draw sends, treasury sends and
+`NewUnsignedTransaction`s with drawn outputs, accounts, change accounts,
+`minconf` and stream keys, queued publish failures, relay fee changes,
+publishes, abandons, publication marks and outpoint locks over one or two
+sessions; across eight scripts at least one send must succeed, one must
+fail at its publish, one of the redeem-script and output-only
+transactions must be published, and every drawn operation must run. They have no
+frozen set. The Go runner's own `TestWalletSendOps`
+(`ops_wallet_send_test.go`) checks the record shapes, the queued failure
+and its report, the key's determinism, the script change source, the
+abandon and the script faults without the Rust side.

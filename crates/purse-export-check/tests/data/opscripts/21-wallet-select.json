@@ -1024,6 +1024,84 @@
    }
   },
   {
+   "op": "wallet.reset_locked_outpoints"
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 1000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 0,
+   "account": 0,
+   "minconf": 1,
+   "change": "script",
+   "change_script": "76a914abababababababababababababababababababab88ac",
+   "rand": "541019aad6fb7430b06d002af3057c974330c374ff7efc9939f613f4734dad93",
+   "label": "n21"
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 1500,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 1,
+   "rand": "ca63f7d9c0102139eb68fc6f48d9f567f7804e293d351dd8657f88a640937dba"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.unlock",
+   "pass": "private"
+  },
+  {
+   "op": "wallet.send_outputs_to_treasury",
+   "outputs": [
+    {
+     "value": 1500,
+     "script": "c1"
+    }
+   ],
+   "account": 0,
+   "minconf": 1,
+   "rand": "1df8ae346709668e7db958e68a1735ddd1fc4fa040c890ebb72ed966e46f338b"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.publish_transaction",
+   "tx": "n21"
+  },
+  {
+   "op": "wallet.backend_published"
+  },
+  {
+   "op": "wallet.backend_fail_publish",
+   "text": "refused"
+  },
+  {
+   "op": "wallet.abandon_transaction",
+   "hash": "ua"
+  },
+  {
+   "op": "wallet.set_published",
+   "hash": "u1",
+   "published": false
+  },
+  {
+   "op": "wallet.lock"
+  },
+  {
    "op": "wallet.close"
   }
  ]

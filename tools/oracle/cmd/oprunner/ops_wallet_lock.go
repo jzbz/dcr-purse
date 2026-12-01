@@ -87,14 +87,15 @@ func installBackend(w *wallet.Wallet, backend string) {
 }
 
 // recordingBackend is the session's network backend when wallet.open asks
-// for one: it records PublishTransactions in call order and LoadTxFilter
-// calls, answers StakeDifficulty with 0 and Synced with (false, 0) as
+// for one: it records PublishTransactions in call order (answering each
+// with the next failure wallet.backend_fail_publish queued, nil when none
+// is left) and LoadTxFilter calls, answers StakeDifficulty with 0 and Synced with (false, 0) as
 // network_test.go's mockNetwork does, and answers "not scripted" for
 // Blocks, CFiltersV2, Rescan and PublishMixMessages. Every method but
 // Synced and WrapContext returns the context's error, recording nothing,
 // when called with a cancelled context. It is purse-wallet's
-// ScriptedBackend (crates/purse-wallet/src/scripted.rs) with nothing
-// scripted; wallet.network_backend reports that it is installed, and the
+// ScriptedBackend (crates/purse-wallet/src/scripted.rs) with at most
+// publish failures scripted; wallet.network_backend reports that it is installed, and the
 // operations that read its records come with the wallet calls that reach
 // it (brief Phase 4, P3 on).
 type recordingBackend struct {
@@ -104,6 +105,12 @@ type recordingBackend struct {
 	// reported is how many of loads wallet.backend_filter_loads has
 	// reported (ops_wallet_watch.go).
 	reported int
+	// reportedPublished is how many of published wallet.backend_published
+	// has reported, and publishFailures the results
+	// wallet.backend_fail_publish queued for later PublishTransactions
+	// calls (ops_wallet_send.go).
+	reportedPublished int
+	publishFailures   []error
 }
 
 // filterLoad is one LoadTxFilter call: reload, the addresses encoded, the
@@ -141,6 +148,11 @@ func (b *recordingBackend) PublishTransactions(ctx context.Context, txs ...*wire
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.published = append(b.published, txs)
+	if len(b.publishFailures) > 0 {
+		err := b.publishFailures[0]
+		b.publishFailures = b.publishFailures[1:]
+		return err
+	}
 	return nil
 }
 

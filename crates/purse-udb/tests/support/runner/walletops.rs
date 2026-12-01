@@ -153,25 +153,29 @@ const DEFAULT_GAP_LIMIT: u32 = 20;
 
 /// An open wallet session.
 pub struct Session {
-    wallet: Wallet,
+    pub(super) wallet: Wallet,
     /// The lock state's log lines since the last `wallet.unlock` began.
     log: Arc<Mutex<Vec<&'static str>>>,
     /// The recording backend `wallet.open` installed, if it was asked
     /// for one: `wallet.network_backend` checks that the wallet's backend
     /// is this one, and the operations that read its records come with
     /// the wallet calls that reach it (brief Phase 4, P3 on).
-    backend: Option<Arc<ScriptedBackend>>,
+    pub(super) backend: Option<Arc<ScriptedBackend>>,
     /// The backend's calls `wallet.backend_filter_loads` has reported.
     reported: Vec<FilterLoad>,
-    /// The wallet's notification sink, which `wallet.add_transaction`
-    /// empties after each call to check what it was sent.
-    sink: Arc<RecordingSink>,
+    /// How many of the backend's `PublishTransactions` calls
+    /// `wallet.backend_published` has reported (`sendops.rs`).
+    pub(super) reported_published: usize,
+    /// The wallet's notification sink, which `wallet.add_transaction` and
+    /// the operations of `sendops.rs` empty after each call to check what
+    /// it was sent.
+    pub(super) sink: Arc<RecordingSink>,
 }
 
 /// The calls of `after` that `before` does not hold, as multisets (the
 /// backend sorts its records, so they are compared as multisets, not by
 /// position).
-fn loads_taken(before: &[FilterLoad], after: Vec<FilterLoad>) -> Vec<FilterLoad> {
+pub(super) fn loads_taken(before: &[FilterLoad], after: Vec<FilterLoad>) -> Vec<FilterLoad> {
     let mut seen: Vec<&FilterLoad> = before.iter().collect();
     let mut taken = Vec::new();
     for l in after {
@@ -188,7 +192,7 @@ fn loads_taken(before: &[FilterLoad], after: Vec<FilterLoad>) -> Vec<FilterLoad>
 /// `LoadTxFilter` calls in Go's runner's order (by the reload flag, the
 /// encoded addresses, then the outpoints by hash string, index and tree;
 /// `ops_wallet_watch.go`'s `filterLoadsValue`), encoded as its records.
-fn filter_loads_value(mut loads: Vec<FilterLoad>) -> Value {
+pub(super) fn filter_loads_value(mut loads: Vec<FilterLoad>) -> Value {
     let key = |l: &FilterLoad| {
         (
             l.reload,
@@ -368,6 +372,7 @@ impl Runner {
                 log,
                 backend,
                 reported: Vec::new(),
+                reported_published: 0,
                 sink,
             });
             Value::Null
@@ -849,9 +854,21 @@ impl Runner {
                     .map(|addr| xpub_value(&addr))
             }
             "wallet.known_address" => {
+                // Go's walletArgAddress: a derived reference of exactly
+                // {acct, branch, index} is the address AddressAtIdx
+                // returns, its error the result.
                 a.check(&["addr"])?;
+                let exact = a.value("addr")?.as_object().is_some_and(|o| o.len() == 3);
                 let addr = match self.addr_ref(a, "addr")? {
-                    AddrRef::Ready(addr) => addr,
+                    AddrRef::Ready(addr) => Ok(addr),
+                    AddrRef::Derived {
+                        acct,
+                        branch,
+                        index,
+                    } if exact => self
+                        .wallet()
+                        .address_at_idx(acct, branch, index)
+                        .map(|x| x.address().clone()),
                     AddrRef::Derived { .. } => {
                         return Err(fault(format!(
                             "{} addr: a derived address needs a transaction",
@@ -859,7 +876,8 @@ impl Runner {
                         )));
                     }
                 };
-                self.wallet().known_address(&addr).map(|k| known_value(&k))
+                addr.and_then(|addr| self.wallet().known_address(&addr))
+                    .map(|k| known_value(&k))
             }
             "wallet.imported_addresses" => {
                 a.check(&["account"])?;

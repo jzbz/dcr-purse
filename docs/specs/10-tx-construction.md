@@ -710,6 +710,23 @@ backend finds it already recorded.
 `randomizeChangeIdx` (true vs false), `isTreasury` (false vs true) and op (`"wallet.SendOutputs"` vs
 `"wallet.SendOutputsToTreasury"`).
 
+*Status (2026-12-01, slice P6 of Phase 4): §4.7 to §4.10, with `SendOutputs`, `SendOutputsToTreasury`,
+`AbandonTransaction`, `PublishTransaction` and `SetPublished`, are built in `crates/purse-wallet/src/createtx.rs`,
+in the order and with the errors above; the change position is drawn after the selection from the same
+stream (`rand.Int32N`, which draws what `Uint64N` of the same bound draws); the one difference is question 9's
+design row ([PARITY.md](../PARITY.md), `purse-wallet`, transaction creation and sends). Checked so far by
+`crates/purse-wallet/tests/createtx.rs` against a model of these steps, and against the wallet copy by the
+operation-script differential (ADR-0002, addendum "The wallet's transaction creation and sends": the
+hand-written scripts `79` to `83` of `crates/purse-udb/tests/data/opscripts` and generated scripts, the
+transactions, the published transactions, the backend's filter loads, the bytes drawn and the exports equal).
+They also reach the treasury change source's error gap policy (quirk 7) against Go: locked treasury sends
+from one account, each taking a change address, until the unused-address gap limit refuses the next, where the
+default change source of `SendOutputs` wraps. The scripts confirm quirk 1 (QK-0796), QK-0105's double spend at
+the record, QK-0203, QK-0204, QK-0214 (`isRelevantTx`'s final push) and QK-0261, and
+two findings of this slice: a send whose publish fails leaves its change address marked used
+([QK-0804](../QUIRKS.md)), and `PublishTransaction` of a relevant transaction whose publish fails releases the
+locks on its inputs ([QK-0805](../QUIRKS.md)).*
+
 ### 4.11 Pay to multisig (`txToMultisig`, `wallet/createtx.go:544-724`)
 
 `txToMultisig` locks `lockedOutpointMu`, runs `txToMultisigInternal` inside a single write transaction, and
@@ -2197,7 +2214,7 @@ with many behaviours (section 9) that need explicit keep-or-fix decisions and ne
 9. **Concurrent double selection (quirk 11).** Keep the window between authoring and recording, or hold
    the inputs locked across it? Holding them changes only failure timing for racing sends.
 
-   *Answered (2026-11-29) under ADR-0012 Rule 1 (QK-0259, disposition of this date): the outcome depends on thread interleaving and does not repeat for the same input, so dcr-purse holds the inputs locked from authoring through recording and releases them on a recording failure or an abandon; a PARITY.md design row, outside the deterministic differential.*
+   *Answered (2026-11-29) under ADR-0012 Rule 1 (QK-0259, disposition of this date): the outcome depends on thread interleaving and does not repeat for the same input, so dcr-purse holds the inputs locked from authoring through recording and releases them on a recording failure or an abandon; a PARITY.md design row, outside the deterministic differential.* *(2026-12-01, slice P6: built so. A send holds the lock set from the start of authoring until its record's write transaction has ended, with its inputs in the set; they leave it when authoring fails and when the record ends, committed (the record removes them as the transaction's inputs, as Go's does) or not, so an abandon after a failed publish finds them already released. The lock order is the record path's: the lock set, a store transaction, the address-buffer lock.)*
 
 10. **Random selection distribution.** `randomUTXO` is not uniform over outputs (it is weighted by gaps in
     transaction-hash space). Is statistical equivalence required, or is any privacy-preserving random

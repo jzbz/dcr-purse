@@ -89,6 +89,7 @@ use purse_udb::txstore::{TxRecord, TxStore};
 
 pub mod auxops;
 pub mod groups;
+pub mod sendops;
 pub mod signops;
 mod txops;
 pub mod walletops;
@@ -277,6 +278,14 @@ pub const SUPPORTED: &[&str] = &[
     "wallet.new_change_address",
     "wallet.sync_last_returned_address",
     "wallet.add_transaction",
+    "wallet.send_outputs",
+    "wallet.send_outputs_to_treasury",
+    "wallet.new_unsigned_transaction",
+    "wallet.publish_transaction",
+    "wallet.abandon_transaction",
+    "wallet.set_published",
+    "wallet.backend_published",
+    "wallet.backend_fail_publish",
 ];
 
 /// The `@exporter` meta of this runner's exports.
@@ -1242,6 +1251,7 @@ impl Runner {
             other if txops::handles(other) => self.tx_op(cx, &a)?,
             other if auxops::handles(other) => self.aux_op(cx, &a)?,
             other if signops::handles(other) => self.sign_op(&a)?,
+            other if sendops::handles(other) => self.send_ops(&a)?,
             other if walletops::handles(other) => self.wallet_op(&a)?,
             other => {
                 return Err(fault(format!(

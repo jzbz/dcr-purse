@@ -16,6 +16,10 @@ package main
 //	wallet.new_change_address         Wallet.NewChangeAddress (wallet/addresses.go:815-822)
 //	wallet.sync_last_returned_address Wallet.SyncLastReturnedAddress (wallet/addresses.go:842-912)
 //
+// wallet.known_address's addr may also be a derived reference, the address
+// Wallet.AddressAtIdx returns for it (walletArgAddress; addendum "The
+// wallet's transaction creation and sends").
+//
 // None of them draws from the seeded stream or reads the clock in the
 // wallet package; new_change_address and sync_last_returned_address write
 // address rows through SyncAccountToAddrIndex, which udb stamps with the
@@ -40,6 +44,9 @@ package main
 // which the session has closed, so it is a script fault.
 
 import (
+	"bytes"
+	"encoding/json"
+
 	"github.com/decred/dcrd/txscript/v4/stdaddr"
 	"github.com/jzbz/dcr-purse/tools/oracle/cmd/oprunner/internal/wallet"
 )
@@ -128,7 +135,7 @@ var walletAddrOps = map[string]opDef{
 		return walletAddressValue(addr), nil
 	}},
 	"wallet.known_address": {walletSession, "Wallet.KnownAddress", func(r *runner, c *opCtx, a *opArgs) (any, error) {
-		addr, err := r.argAddress(c, a, "addr")
+		addr, err := r.walletArgAddress(c, a, "addr")
 		if err != nil {
 			return nil, err
 		}
@@ -171,4 +178,30 @@ var walletAddrOps = map[string]opDef{
 		}
 		return nil, r.session.SyncLastReturnedAddress(r.ctx, acct, branch, child)
 	}},
+}
+
+// walletArgAddress resolves a wallet operation's address argument as
+// argAddress does, except that a derived reference {"acct", "branch",
+// "index"}, which argAddress resolves only in an operation's transaction,
+// is the address Wallet.AddressAtIdx returns for it (wallet/addresses.go:
+// 671-713: the branch key of the wallet's address buffers, no database
+// read); its error is the operation's result. wallet.known_address takes
+// it so that a script can ask whether a child's address row exists, the
+// row NewUnsignedTransaction's change write adds (createtx.go:153-158).
+func (r *runner) walletArgAddress(c *opCtx, a *opArgs, key string) (stdaddr.Address, error) {
+	raw, ok := a.raw(key)
+	if !ok {
+		return nil, scriptErrorf("%s: missing argument %q", a.op, key)
+	}
+	var o struct {
+		Acct   *uint32 `json:"acct"`
+		Branch *uint32 `json:"branch"`
+		Index  *uint32 `json:"index"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&o) == nil && o.Acct != nil && o.Branch != nil && o.Index != nil {
+		return r.session.AddressAtIdx(r.ctx, *o.Acct, *o.Branch, *o.Index)
+	}
+	return r.address(c, raw, a.op+" "+key)
 }

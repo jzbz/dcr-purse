@@ -6,8 +6,9 @@
 //! `NotificationServer` sends (`wallet/notifications.go`), and
 //! [`RecordingSink`], which keeps them.
 //!
-//! Phase 4 builds only the sending side the unmined record path needs
-//! (OQ2 (a), decided 2026-11-29): `processTransactionRecord` calls Go's
+//! Phase 4 builds only the sending side of the two notifications its
+//! paths send (OQ2 (a), decided 2026-11-29). The first is the unmined
+//! record path's: `processTransactionRecord` calls Go's
 //! `notifyUnminedTransaction(dbtx, details)` with the open database
 //! transaction and the new record's details, and here
 //! [`NotificationSink::unmined_transaction`] receives both: a [`TxView`]
@@ -18,14 +19,20 @@
 //! the balances), so the new transaction's hash and credits are in them
 //! though nothing has committed (spec 08 section 5.23); a read
 //! transaction of the store, a snapshot of the last commit, would see
-//! neither. What the server builds from the view is Phase 5's, as are
-//! the comparison of the notifications with Go's and spec 08's open
+//! neither. The second is `AbandonTransaction`'s: Go calls
+//! `notifyRemovedTransaction(hash)` after its `walletdb.Update` returned
+//! (`wallet/wallet.go:5073-5092`), with the abandoned hash alone, and
+//! [`NotificationSink::removed_transaction`] receives it after the
+//! store's write transaction committed, with no lock held and no view.
+//! What the server builds from either is Phase 5's, as are the
+//! comparison of the notifications with Go's and spec 08's open
 //! questions on delivery (section 13 items 1 to 3).
 
 use std::fmt;
 use std::ops::Bound;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use dcroxide_chainhash::Hash;
 use purse_store::wallet::WalletRecord;
 use purse_store::{BirthState, Hash32, Table, TableId, Tip, WriteTx};
 use purse_udb::addrmgr::StoreRead;
@@ -129,20 +136,27 @@ impl StoreRead for TxView<'_, '_> {
     }
 }
 
-/// The receiver of the notifications the wallet sends.
+/// The receiver of the notifications the wallet sends, in two call
+/// contexts, each where Go calls its notification server.
 ///
-/// The wallet calls it inside the write transaction that recorded what it
-/// notifies, with the outpoint lock set held, where Go calls its
-/// notification server (`wallet/chainntfns.go:658-675`). A sink reads
-/// that transaction through the [`TxView`] it is passed, with the
-/// wallet's [`manager`](crate::Wallet::manager) and
+/// [`unmined_transaction`](Self::unmined_transaction) comes inside the
+/// write transaction that recorded the transaction, with the outpoint
+/// lock set held (`wallet/chainntfns.go:658-675`). The sink reads that
+/// transaction through the [`TxView`] it is passed, with the wallet's
+/// [`manager`](crate::Wallet::manager) and
 /// [`tx_store`](crate::Wallet::tx_store), as Go's server reads `dbtx`
 /// through `w.manager` and `w.txStore`; it must not call the wallet's
 /// methods that take the outpoint lock set or begin a store transaction,
-/// or it waits for itself. A notification is sent before the transaction
-/// commits, so one whose commit then fails has still been sent, as in Go;
-/// and the call that sent it can still fail after the commit (Go's
-/// `AddTransaction` returns `watchHDAddrs`' error, `:423-427`).
+/// or it waits for itself. That notification is sent before the
+/// transaction commits, so one whose commit then fails has still been
+/// sent, as in Go; and the call that sent it can still fail after the
+/// commit (Go's `AddTransaction` returns `watchHDAddrs`' error,
+/// `:423-427`).
+///
+/// [`removed_transaction`](Self::removed_transaction) comes after the
+/// abandon's write transaction committed, with no lock held and no view
+/// (`wallet/wallet.go:5073-5092`); a sink may begin its own store
+/// transaction there.
 pub trait NotificationSink: Send + Sync {
     /// Go's `notifyUnminedTransaction(dbtx, details)`
     /// (`wallet/notifications.go:225`): an unmined transaction was
@@ -150,14 +164,30 @@ pub trait NotificationSink: Send + Sync {
     /// recorded it; `details` are the store's details of its unmined
     /// record (`UniqueTxDetails` with no block), read in that transaction.
     fn unmined_transaction(&self, dbtx: &mut TxView<'_, '_>, details: &TxDetails);
+
+    /// Go's `notifyRemovedTransaction(hash)`
+    /// (`wallet/notifications.go:574-587`): the wallet removed the
+    /// unmined transaction `hash` ([`Wallet::abandon_transaction`](crate::Wallet::abandon_transaction),
+    /// after its write transaction committed, with no lock held). Only
+    /// the abandoned hash is notified, not the spenders removed with it
+    /// (QK-0203). The default does nothing.
+    fn removed_transaction(&self, hash: &Hash) {
+        let _ = hash;
+    }
 }
 
 /// One notification a [`RecordingSink`] kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a test recorder's entries, kept in a vector; boxing the details would only change the match sites"
+)]
 pub enum Notification {
     /// [`NotificationSink::unmined_transaction`]'s details.
     UnminedTransaction(TxDetails),
+    /// [`NotificationSink::removed_transaction`]'s hash.
+    RemovedTransaction(Hash),
 }
 
 /// A [`NotificationSink`] that keeps every notification, in the order the
@@ -194,5 +224,10 @@ impl NotificationSink for RecordingSink {
     fn unmined_transaction(&self, _dbtx: &mut TxView<'_, '_>, details: &TxDetails) {
         self.recorded()
             .push(Notification::UnminedTransaction(details.clone()));
+    }
+
+    fn removed_transaction(&self, hash: &Hash) {
+        self.recorded()
+            .push(Notification::RemovedTransaction(*hash));
     }
 }

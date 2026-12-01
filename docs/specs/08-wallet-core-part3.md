@@ -1825,6 +1825,8 @@ unknown. Outputs paying directly to a wallet public key (P2PK) are not
 relevant because pubkey addresses do not implement `Hash160er`
 (`wallet/wallet.go:4970-4976`), although `processTransactionRecord` would
 credit them.
+*Confirmed by the oracle (2026-12-01, slice P6 of Phase 4) and reproduced:
+[QK-0214](../QUIRKS.md).*
 
 **Q20. `UnstableAPI`.** An exported function returning an unexported type;
 its ops are `wallet.TxDetails`, `wallet.RangeTransactions`,

@@ -1,0 +1,2519 @@
+{
+ "format": "purse-opscript 1",
+ "name": "wallet session: transaction creation, sends, publishing and abandoning (mainnet)",
+ "setup": {
+  "network": "mainnet",
+  "seed": "5252525252525252525252525252525252525252525252525252525252525252",
+  "pubpass": "public",
+  "privpass": "private",
+  "rand": "5252525252525252525252525252525252525252525252525252525252525252",
+  "clock": 1796300000
+ },
+ "ops": [
+  {
+   "op": "mgr.unlock",
+   "pass": "private"
+  },
+  {
+   "op": "mgr.new_account",
+   "name": "second"
+  },
+  {
+   "op": "mgr.import_private_key",
+   "key": "0000000000000000000000000000000000000000000000000000000000000001",
+   "label": "k1"
+  },
+  {
+   "op": "mgr.new_account",
+   "name": "third"
+  },
+  {
+   "op": "mgr.new_account",
+   "name": "fourth"
+  },
+  {
+   "op": "mgr.new_account",
+   "name": "fifth"
+  },
+  {
+   "op": "mgr.import_xpub_account",
+   "name": "watched",
+   "xpub": {
+    "seed": "5252525252525252525252525252525252525252525252525252525252525252",
+    "path": [
+     "44'",
+     "42'",
+     "5'"
+    ]
+   }
+  },
+  {
+   "op": "mgr.import_voting_account",
+   "name": "vote",
+   "pass": "v",
+   "xpriv": {
+    "seed": "5252525252525252525252525252525252525252525252525252525252525252",
+    "path": [
+     "44'",
+     "42'",
+     "7'"
+    ]
+   }
+  },
+  {
+   "op": "mgr.sync_account_to_addr_index",
+   "account": 0,
+   "index": 7,
+   "branch": 0
+  },
+  {
+   "op": "mgr.sync_account_to_addr_index",
+   "account": 1,
+   "index": 2,
+   "branch": 0
+  },
+  {
+   "op": "mgr.sync_account_to_addr_index",
+   "account": 2,
+   "index": 2,
+   "branch": 0
+  },
+  {
+   "op": "mgr.sync_account_to_addr_index",
+   "account": 3,
+   "index": 1,
+   "branch": 0
+  },
+  {
+   "op": "mgr.sync_account_to_addr_index",
+   "account": 4,
+   "index": 1,
+   "branch": 0
+  },
+  {
+   "op": "mgr.sync_account_to_addr_index",
+   "account": 2147483648,
+   "index": 1,
+   "branch": 0
+  },
+  {
+   "op": "mgr.lock"
+  },
+  {
+   "op": "store.extend_main_chain",
+   "label": "b1"
+  },
+  {
+   "op": "tx.build",
+   "label": "fund",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+      "index": 0
+     },
+     "value": 900000000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 100000000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 0
+     }
+    },
+    {
+     "value": 50000000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 1
+     }
+    },
+    {
+     "value": 20000000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 2
+     }
+    },
+    {
+     "value": 7000000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 3
+     }
+    },
+    {
+     "value": 3000000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 4
+     }
+    },
+    {
+     "value": 30000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 6
+     }
+    },
+    {
+     "value": 40000000,
+     "pay": {
+      "acct": 1,
+      "branch": 0,
+      "index": 0
+     }
+    },
+    {
+     "value": 25000000,
+     "pay": {
+      "ref": "k1"
+     }
+    },
+    {
+     "value": 10000000,
+     "pay": {
+      "acct": 2147483648,
+      "branch": 0,
+      "index": 0
+     }
+    },
+    {
+     "value": 9000000,
+     "pay": {
+      "acct": 1,
+      "branch": 0,
+      "index": 1
+     }
+    },
+    {
+     "value": 5000000,
+     "pay": {
+      "acct": 2,
+      "branch": 0,
+      "index": 0
+     }
+    },
+    {
+     "value": 9000000,
+     "pay": {
+      "acct": 3,
+      "branch": 0,
+      "index": 0
+     }
+    },
+    {
+     "value": 3000000,
+     "pay": {
+      "acct": 4,
+      "branch": 0,
+      "index": 0
+     }
+    }
+   ]
+  },
+  {
+   "op": "store.insert_mined_tx",
+   "tx": "fund",
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 0,
+   "account": 0,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 1,
+   "account": 0,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 2,
+   "account": 0,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 3,
+   "account": 0,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 4,
+   "account": 0,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 5,
+   "account": 0,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 6,
+   "account": 1,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 7,
+   "account": 2147483647,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 8,
+   "account": 2147483648,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 9,
+   "account": 1,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 10,
+   "account": 2,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 11,
+   "account": 3,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 12,
+   "account": 4,
+   "block": "b1"
+  },
+  {
+   "op": "store.extend_main_chain",
+   "label": "bt"
+  },
+  {
+   "op": "store.update_processed_txs_block_marker",
+   "block": "bt"
+  },
+  {
+   "op": "tx.build",
+   "label": "ufund",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+      "index": 0
+     },
+     "value": 19000000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 8000000,
+     "pay": {
+      "acct": 2,
+      "branch": 0,
+      "index": 1
+     }
+    },
+    {
+     "value": 6000000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 5
+     }
+    }
+   ]
+  },
+  {
+   "op": "store.insert_mem_pool_tx",
+   "tx": "ufund"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "ufund",
+   "index": 0,
+   "account": 2
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "ufund",
+   "index": 1,
+   "account": 0
+  },
+  {
+   "op": "tx.build",
+   "label": "foreign",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "index": 0
+     },
+     "value": 70000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 60000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "pfail",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "fund",
+      "index": 12
+     },
+     "value": 3000000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 2990000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "fund2",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4",
+      "index": 0
+     },
+     "value": 90000000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 80000000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 7
+     }
+    }
+   ]
+  },
+  {
+   "op": "wallet.open",
+   "gap_limit": 6,
+   "backend": "recording",
+   "relay_fee": 10000
+  },
+  {
+   "op": "wallet.load_active_data_filters"
+  },
+  {
+   "op": "wallet.backend_filter_loads"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 1,
+   "rand": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.backend_published"
+  },
+  {
+   "op": "wallet.unlock",
+   "pass": "private"
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": -1,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 1,
+   "rand": "1212121212121212121212121212121212121212121212121212121212121212"
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 6029,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 1,
+   "rand": "1212121212121212121212121212121212121212121212121212121212121212"
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 2100000000000001,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 1,
+   "rand": "1212121212121212121212121212121212121212121212121212121212121212"
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 6030,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 1,
+   "rand": "1313131313131313131313131313131313131313131313131313131313131313",
+   "label": "sdust"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 1,
+   "rand": "1414141414141414141414141414141414141414141414141414141414141414",
+   "label": "s1"
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 3000000,
+     "pay": {
+      "p2sh": "512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f951ae"
+     }
+    },
+    {
+     "value": 1500000,
+     "pay": {
+      "acct": 1,
+      "branch": 0,
+      "index": 2
+     }
+    },
+    {
+     "value": 700000,
+     "script": "76a914cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 1,
+   "rand": "1515151515151515151515151515151515151515151515151515151515151515",
+   "label": "s2"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 1
+  },
+  {
+   "op": "wallet.backend_filter_loads"
+  },
+  {
+   "op": "wallet.locked_outpoints"
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 10000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 2,
+   "minconf": 1,
+   "rand": "1616161616161616161616161616161616161616161616161616161616161616"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 2
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 10000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 2,
+   "minconf": 0,
+   "rand": "1616161616161616161616161616161616161616161616161616161616161616",
+   "label": "s3"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 2
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 900000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 0,
+   "rand": "1717171717171717171717171717171717171717171717171717171717171717"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 8997000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 3,
+   "minconf": 1,
+   "rand": "1818181818181818181818181818181818181818181818181818181818181818",
+   "label": "s4"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 3
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 2000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 1,
+   "minconf": 1,
+   "rand": "1919191919191919191919191919191919191919191919191919191919191919",
+   "change_account": 0,
+   "label": "s5"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 1
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 2147483647,
+   "minconf": 1,
+   "rand": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+   "label": "s6"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 2147483648,
+   "minconf": 1,
+   "rand": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b",
+   "change_account": 0
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 0,
+   "rand": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b",
+   "change_account": 2147483649
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 0,
+   "rand": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b",
+   "change_account": 2147483648
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 7,
+   "minconf": 1,
+   "rand": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b"
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 0,
+   "rand": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b",
+   "change_account": 7
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.set_relay_fee",
+   "fee": 20000000
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 20000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 0,
+   "rand": "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.set_relay_fee",
+   "fee": 10000000
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 20000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 0,
+   "rand": "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.set_relay_fee",
+   "fee": 8500000
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 20000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 0,
+   "rand": "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.set_relay_fee",
+   "fee": 8000000
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 20000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 0,
+   "rand": "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.set_relay_fee",
+   "fee": 10000
+  },
+  {
+   "op": "wallet.send_outputs_to_treasury",
+   "outputs": [
+    {
+     "value": 1500000,
+     "script": "c1"
+    }
+   ],
+   "account": 0,
+   "minconf": 0,
+   "rand": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+   "label": "t1"
+  },
+  {
+   "op": "wallet.send_outputs_to_treasury",
+   "outputs": [
+    {
+     "value": -5,
+     "script": "c1"
+    }
+   ],
+   "account": 0,
+   "minconf": 0,
+   "rand": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 1
+  },
+  {
+   "op": "wallet.backend_fail_publish",
+   "kind": "Protocol",
+   "text": "rejected by the network"
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 1200000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 1,
+   "minconf": 1,
+   "rand": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e"
+  },
+  {
+   "op": "wallet.backend_published"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 1
+  },
+  {
+   "op": "wallet.locked_outpoints"
+  },
+  {
+   "op": "rt.checkpoint",
+   "name": "afterfail"
+  },
+  {
+   "op": "wallet.backend_fail_publish",
+   "text": "plain failure"
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 1300000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 1,
+   "minconf": 1,
+   "rand": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"
+  },
+  {
+   "op": "wallet.backend_published"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 1
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 4000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 0,
+   "minconf": 0,
+   "rand": "2121212121212121212121212121212121212121212121212121212121212121",
+   "label": "n1"
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 0,
+    "branch": 1,
+    "index": 11
+   }
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 0,
+    "branch": 1,
+    "index": 12
+   }
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 0,
+   "branch": 1,
+   "child": 11
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 4000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 0,
+   "minconf": 0,
+   "rand": "2222222222222222222222222222222222222222222222222222222222222222",
+   "change": "script",
+   "change_script": "76a914cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd88ac"
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 4000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 0,
+   "minconf": 0,
+   "rand": "2222222222222222222222222222222222222222222222222222222222222222",
+   "change": "script",
+   "change_script": "76a914cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd88ac",
+   "change_version": 1
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 4000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 0,
+   "minconf": 0,
+   "rand": "2323232323232323232323232323232323232323232323232323232323232323",
+   "change": "address",
+   "change_addr": {
+    "acct": 1,
+    "branch": 1,
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 2147483648
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 4000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 2147483648,
+   "minconf": 1,
+   "rand": "2424242424242424242424242424242424242424242424242424242424242424"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 9
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 4000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 9,
+   "minconf": 1,
+   "rand": "2424242424242424242424242424242424242424242424242424242424242424"
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 4000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 2147483647,
+   "minconf": 1,
+   "rand": "2424242424242424242424242424242424242424242424242424242424242424",
+   "change": "script",
+   "change_script": "76a914cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd88ac"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 4000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 0,
+   "account": 0,
+   "minconf": 0,
+   "rand": "2525252525252525252525252525252525252525252525252525252525252525"
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 0,
+    "branch": 1,
+    "index": 12
+   }
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 0,
+    "branch": 1,
+    "index": 13
+   }
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 0,
+   "branch": 1,
+   "child": 12
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 900000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 0,
+   "minconf": 0,
+   "rand": "2626262626262626262626262626262626262626262626262626262626262626"
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [],
+   "relay_fee": 10000,
+   "account": 1,
+   "minconf": 1,
+   "rand": "2727272727272727272727272727272727272727272727272727272727272727",
+   "algo": "all",
+   "change": "script",
+   "change_script": "76a914abababababababababababababababababababab88ac",
+   "label": "sweep"
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [],
+   "relay_fee": 10000,
+   "account": 1,
+   "minconf": 0,
+   "rand": "2727272727272727272727272727272727272727272727272727272727272727",
+   "algo": "all",
+   "change": "address",
+   "change_addr": {
+    "acct": 0,
+    "branch": 1,
+    "index": 9
+   }
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 1
+  },
+  {
+   "op": "wallet.sign_transaction",
+   "tx": "n1",
+   "label": "n1s"
+  },
+  {
+   "op": "wallet.sign_transaction",
+   "tx": "sweep",
+   "label": "sweeps"
+  },
+  {
+   "op": "wallet.publish_transaction",
+   "tx": "n1s"
+  },
+  {
+   "op": "wallet.publish_transaction",
+   "tx": "sweeps"
+  },
+  {
+   "op": "wallet.publish_transaction",
+   "tx": "n1s"
+  },
+  {
+   "op": "wallet.publish_transaction",
+   "tx": "foreign"
+  },
+  {
+   "op": "wallet.backend_published"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 0,
+   "minconf": 0,
+   "rand": "3030303030303030303030303030303030303030303030303030303030303030"
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 0,
+    "branch": 1,
+    "index": 13
+   }
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 0,
+    "branch": 1,
+    "index": 14
+   }
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 0,
+   "branch": 1,
+   "child": 13
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 0,
+   "minconf": 0,
+   "rand": "3131313131313131313131313131313131313131313131313131313131313131"
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 0,
+    "branch": 1,
+    "index": 14
+   }
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 0,
+    "branch": 1,
+    "index": 15
+   }
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 0,
+   "branch": 1,
+   "child": 14
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 0,
+   "minconf": 0,
+   "rand": "3232323232323232323232323232323232323232323232323232323232323232"
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 0,
+    "branch": 1,
+    "index": 15
+   }
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 0,
+    "branch": 1,
+    "index": 16
+   }
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 0,
+   "branch": 1,
+   "child": 15
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 0,
+   "minconf": 0,
+   "rand": "3333333333333333333333333333333333333333333333333333333333333333"
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 0,
+    "branch": 1,
+    "index": 16
+   }
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 0,
+    "branch": 1,
+    "index": 17
+   }
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 0,
+   "branch": 1,
+   "child": 16
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 0,
+   "minconf": 0,
+   "rand": "3434343434343434343434343434343434343434343434343434343434343434"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 0,
+   "minconf": 0,
+   "rand": "3535353535353535353535353535353535353535353535353535353535353535"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 0,
+   "minconf": 0,
+   "rand": "3636363636363636363636363636363636363636363636363636363636363636"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 0,
+   "minconf": 0,
+   "rand": "3737373737373737373737373737373737373737373737373737373737373737"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.lock_outpoint",
+   "outpoint": {
+    "tx": "fund",
+    "index": 12
+   }
+  },
+  {
+   "op": "wallet.sign_transaction",
+   "tx": "pfail",
+   "label": "pfails"
+  },
+  {
+   "op": "wallet.backend_fail_publish",
+   "kind": "NoPeers",
+   "text": "gone"
+  },
+  {
+   "op": "wallet.publish_transaction",
+   "tx": "pfails"
+  },
+  {
+   "op": "wallet.locked_outpoint",
+   "outpoint": {
+    "tx": "fund",
+    "index": 12
+   }
+  },
+  {
+   "op": "wallet.backend_published"
+  },
+  {
+   "op": "wallet.locked_outpoints"
+  },
+  {
+   "op": "wallet.abandon_transaction",
+   "hash": "s5"
+  },
+  {
+   "op": "wallet.abandon_transaction",
+   "hash": "s5"
+  },
+  {
+   "op": "wallet.abandon_transaction",
+   "hash": "fund"
+  },
+  {
+   "op": "wallet.abandon_transaction",
+   "hash": "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"
+  },
+  {
+   "op": "wallet.set_published",
+   "hash": "s4",
+   "published": false
+  },
+  {
+   "op": "wallet.set_published",
+   "hash": "s1",
+   "published": true
+  },
+  {
+   "op": "wallet.set_published",
+   "hash": "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2",
+   "published": false
+  },
+  {
+   "op": "rt.checkpoint",
+   "name": "session1"
+  },
+  {
+   "op": "wallet.close"
+  },
+  {
+   "op": "store.unmined_tx_hashes"
+  },
+  {
+   "op": "store.account_balances",
+   "minconf": 0
+  },
+  {
+   "op": "store.tx_details",
+   "tx": "s1"
+  },
+  {
+   "op": "store.extend_main_chain",
+   "label": "b3"
+  },
+  {
+   "op": "store.insert_mined_tx",
+   "tx": "fund2",
+   "block": "b3"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund2",
+   "index": 0,
+   "account": 0,
+   "block": "b3"
+  },
+  {
+   "op": "store.update_processed_txs_block_marker",
+   "block": "b3"
+  },
+  {
+   "op": "wallet.open",
+   "gap_limit": 6,
+   "backend": "recording",
+   "relay_fee": 10000,
+   "allow_high_fees": true
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.unlock",
+   "pass": "private"
+  },
+  {
+   "op": "wallet.set_relay_fee",
+   "fee": 20000000
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 20000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 0,
+   "rand": "4141414141414141414141414141414141414141414141414141414141414141"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.backend_published"
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 20000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 1,
+   "rand": "4141414141414141414141414141414141414141414141414141414141414141",
+   "label": "h1"
+  },
+  {
+   "op": "wallet.set_relay_fee",
+   "fee": 10000
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 0,
+   "rand": "4242424242424242424242424242424242424242424242424242424242424242"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.locked_outpoints"
+  },
+  {
+   "op": "wallet.close"
+  },
+  {
+   "op": "store.extend_main_chain",
+   "label": "b4"
+  },
+  {
+   "op": "tx.build",
+   "label": "fund3",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5",
+      "index": 0
+     },
+     "value": 9000000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 8000000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 3
+     }
+    }
+   ]
+  },
+  {
+   "op": "store.insert_mined_tx",
+   "tx": "fund3",
+   "block": "b4"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund3",
+   "index": 0,
+   "account": 0,
+   "block": "b4"
+  },
+  {
+   "op": "wallet.open",
+   "gap_limit": 6,
+   "relay_fee": 10000
+  },
+  {
+   "op": "wallet.unlock",
+   "pass": "private"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 0,
+   "minconf": 1,
+   "rand": "5151515151515151515151515151515151515151515151515151515151515151"
+  },
+  {
+   "op": "wallet.publish_transaction",
+   "tx": "foreign"
+  },
+  {
+   "op": "wallet.backend_published"
+  },
+  {
+   "op": "wallet.backend_fail_publish",
+   "text": "x"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.close"
+  },
+  {
+   "op": "store.unmined_tx_hashes"
+  },
+  {
+   "op": "mgr.unlock",
+   "pass": "private"
+  },
+  {
+   "op": "mgr.import_script",
+   "script": "51210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179851ae",
+   "label": "msk1"
+  },
+  {
+   "op": "mgr.lock"
+  },
+  {
+   "op": "store.extend_main_chain",
+   "label": "b5"
+  },
+  {
+   "op": "tx.build",
+   "label": "msfund",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6",
+      "index": 0
+     },
+     "value": 9000000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 5000000,
+     "pay": {
+      "ref": "msk1"
+     }
+    },
+    {
+     "value": 2000000,
+     "pay": {
+      "ref": "k1"
+     }
+    }
+   ]
+  },
+  {
+   "op": "store.insert_mined_tx",
+   "tx": "msfund",
+   "block": "b5"
+  },
+  {
+   "op": "store.update_processed_txs_block_marker",
+   "block": "b5"
+  },
+  {
+   "op": "tx.build",
+   "label": "msspend",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "msfund",
+      "index": 0
+     },
+     "value": 5000000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 4990000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "pkspend",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "msfund",
+      "index": 1
+     },
+     "value": 2000000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 1990000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "rsonly",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7",
+      "index": 0
+     },
+     "value": 800000,
+     "script": "002551210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179851ae"
+    }
+   ],
+   "outputs": [
+    {
+     "value": 790000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "msforeign",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7",
+      "index": 1
+     },
+     "value": 800000,
+     "script": "0025512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f951ae"
+    }
+   ],
+   "outputs": [
+    {
+     "value": 790000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "rstail",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7",
+      "index": 4
+     },
+     "value": 800000,
+     "script": "002551210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179851ae51"
+    }
+   ],
+   "outputs": [
+    {
+     "value": 790000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "rsbad",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7",
+      "index": 5
+     },
+     "value": 800000,
+     "script": "002551210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179851ae4c"
+    }
+   ],
+   "outputs": [
+    {
+     "value": 790000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "outpay",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7",
+      "index": 2
+     },
+     "value": 800000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 100000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    },
+    {
+     "value": 690000,
+     "pay": {
+      "acct": 3,
+      "branch": 0,
+      "index": 1
+     }
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "p2pkout",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7",
+      "index": 3
+     },
+     "value": 800000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 790000,
+     "script": "210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac"
+    }
+   ]
+  },
+  {
+   "op": "wallet.open",
+   "gap_limit": 6,
+   "backend": "recording",
+   "relay_fee": 10000
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 4
+  },
+  {
+   "op": "wallet.send_outputs_to_treasury",
+   "outputs": [
+    {
+     "value": 400000,
+     "script": "c1"
+    }
+   ],
+   "account": 4,
+   "minconf": 1,
+   "rand": "7070707070707070707070707070707070707070707070707070707070707070"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 4
+  },
+  {
+   "op": "wallet.send_outputs_to_treasury",
+   "outputs": [
+    {
+     "value": 400000,
+     "script": "c1"
+    }
+   ],
+   "account": 4,
+   "minconf": 1,
+   "rand": "7171717171717171717171717171717171717171717171717171717171717171"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 4
+  },
+  {
+   "op": "wallet.send_outputs_to_treasury",
+   "outputs": [
+    {
+     "value": 400000,
+     "script": "c1"
+    }
+   ],
+   "account": 4,
+   "minconf": 1,
+   "rand": "7272727272727272727272727272727272727272727272727272727272727272"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 4
+  },
+  {
+   "op": "wallet.send_outputs_to_treasury",
+   "outputs": [
+    {
+     "value": 400000,
+     "script": "c1"
+    }
+   ],
+   "account": 4,
+   "minconf": 1,
+   "rand": "7373737373737373737373737373737373737373737373737373737373737373"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 4
+  },
+  {
+   "op": "wallet.send_outputs_to_treasury",
+   "outputs": [
+    {
+     "value": 400000,
+     "script": "c1"
+    }
+   ],
+   "account": 4,
+   "minconf": 1,
+   "rand": "7474747474747474747474747474747474747474747474747474747474747474"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 4
+  },
+  {
+   "op": "wallet.send_outputs_to_treasury",
+   "outputs": [
+    {
+     "value": 400000,
+     "script": "c1"
+    }
+   ],
+   "account": 4,
+   "minconf": 1,
+   "rand": "7575757575757575757575757575757575757575757575757575757575757575"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 4
+  },
+  {
+   "op": "wallet.send_outputs_to_treasury",
+   "outputs": [
+    {
+     "value": 400000,
+     "script": "c1"
+    }
+   ],
+   "account": 4,
+   "minconf": 1,
+   "rand": "7676767676767676767676767676767676767676767676767676767676767676"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 4
+  },
+  {
+   "op": "wallet.send_outputs_to_treasury",
+   "outputs": [
+    {
+     "value": 400000,
+     "script": "c1"
+    }
+   ],
+   "account": 4,
+   "minconf": 1,
+   "rand": "7777777777777777777777777777777777777777777777777777777777777777"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 4
+  },
+  {
+   "op": "wallet.unlock",
+   "pass": "private"
+  },
+  {
+   "op": "wallet.send_outputs_to_treasury",
+   "outputs": [
+    {
+     "value": 400000,
+     "script": "c1"
+    }
+   ],
+   "account": 4,
+   "minconf": 1,
+   "rand": "7878787878787878787878787878787878787878787878787878787878787878"
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 400000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 4,
+   "minconf": 1,
+   "rand": "7979797979797979797979797979797979797979797979797979797979797979"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 4
+  },
+  {
+   "op": "wallet.backend_published"
+  },
+  {
+   "op": "wallet.sign_transaction",
+   "tx": "msspend",
+   "label": "msspends"
+  },
+  {
+   "op": "wallet.sign_transaction",
+   "tx": "pkspend",
+   "label": "pkspends"
+  },
+  {
+   "op": "wallet.publish_transaction",
+   "tx": "msspends"
+  },
+  {
+   "op": "wallet.publish_transaction",
+   "tx": "pkspends"
+  },
+  {
+   "op": "wallet.publish_transaction",
+   "tx": "rsonly"
+  },
+  {
+   "op": "wallet.publish_transaction",
+   "tx": "rstail"
+  },
+  {
+   "op": "wallet.publish_transaction",
+   "tx": "rsbad"
+  },
+  {
+   "op": "wallet.publish_transaction",
+   "tx": "msforeign"
+  },
+  {
+   "op": "wallet.publish_transaction",
+   "tx": "outpay"
+  },
+  {
+   "op": "wallet.publish_transaction",
+   "tx": "p2pkout"
+  },
+  {
+   "op": "wallet.backend_published"
+  },
+  {
+   "op": "wallet.backend_filter_loads"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 3
+  },
+  {
+   "op": "wallet.close"
+  },
+  {
+   "op": "store.unmined_tx_hashes"
+  },
+  {
+   "op": "store.tx_details",
+   "tx": "outpay"
+  },
+  {
+   "op": "store.account_balances",
+   "minconf": 0
+  },
+  {
+   "op": "store.extend_main_chain",
+   "label": "b6"
+  },
+  {
+   "op": "tx.build",
+   "label": "fund5",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8",
+      "index": 0
+     },
+     "value": 21000000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 6000000,
+     "pay": {
+      "acct": 2,
+      "branch": 0,
+      "index": 2
+     }
+    },
+    {
+     "value": 5000000,
+     "pay": {
+      "acct": 2,
+      "branch": 0,
+      "index": 0
+     }
+    },
+    {
+     "value": 4000000,
+     "pay": {
+      "acct": 2,
+      "branch": 0,
+      "index": 1
+     }
+    },
+    {
+     "value": 5000000,
+     "pay": {
+      "acct": 3,
+      "branch": 0,
+      "index": 0
+     }
+    }
+   ]
+  },
+  {
+   "op": "store.insert_mined_tx",
+   "tx": "fund5",
+   "block": "b6"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund5",
+   "index": 0,
+   "account": 2,
+   "block": "b6"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund5",
+   "index": 1,
+   "account": 2,
+   "block": "b6"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund5",
+   "index": 2,
+   "account": 2,
+   "block": "b6"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund5",
+   "index": 3,
+   "account": 3,
+   "block": "b6"
+  },
+  {
+   "op": "store.update_processed_txs_block_marker",
+   "block": "b6"
+  },
+  {
+   "op": "wallet.open",
+   "gap_limit": 6,
+   "backend": "recording",
+   "relay_fee": 10000
+  },
+  {
+   "op": "wallet.unlock",
+   "pass": "private"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 3
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 3,
+   "minconf": 1,
+   "rand": "8686868686868686868686868686868686868686868686868686868686868686"
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 3,
+    "branch": 1,
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 3,
+    "branch": 1,
+    "index": 1
+   }
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 3,
+   "branch": 1,
+   "child": 0
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 3
+  },
+  {
+   "op": "wallet.lock_outpoint",
+   "outpoint": {
+    "tx": "fund5",
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.locked_outpoints"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 2
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 7000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 2,
+   "minconf": 1,
+   "rand": "8181818181818181818181818181818181818181818181818181818181818181"
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 2,
+    "branch": 1,
+    "index": 1
+   }
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 2,
+    "branch": 1,
+    "index": 2
+   }
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 2,
+   "branch": 1,
+   "child": 1
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [],
+   "relay_fee": 10000,
+   "account": 2,
+   "minconf": 1,
+   "rand": "8282828282828282828282828282828282828282828282828282828282828282",
+   "algo": "all",
+   "change": "script",
+   "change_script": "76a914cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd88ac"
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 7000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 2,
+   "minconf": 1,
+   "rand": "8383838383838383838383838383838383838383838383838383838383838383",
+   "change": "script",
+   "change_script": "76a914cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd88ac"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 2
+  },
+  {
+   "op": "wallet.unlock_outpoint",
+   "outpoint": {
+    "tx": "fund5",
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.locked_outpoints"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 2
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 7000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 2,
+   "minconf": 1,
+   "rand": "8181818181818181818181818181818181818181818181818181818181818181"
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 2,
+    "branch": 1,
+    "index": 2
+   }
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 2,
+    "branch": 1,
+    "index": 3
+   }
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 2,
+   "branch": 1,
+   "child": 2
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [],
+   "relay_fee": 10000,
+   "account": 2,
+   "minconf": 1,
+   "rand": "8282828282828282828282828282828282828282828282828282828282828282",
+   "algo": "all",
+   "change": "script",
+   "change_script": "76a914cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd88ac"
+  },
+  {
+   "op": "wallet.new_unsigned_transaction",
+   "outputs": [
+    {
+     "value": 7000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "relay_fee": 10000,
+   "account": 2,
+   "minconf": 1,
+   "rand": "8383838383838383838383838383838383838383838383838383838383838383",
+   "change": "script",
+   "change_script": "76a914cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd88ac"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 2
+  },
+  {
+   "op": "wallet.lock_outpoint",
+   "outpoint": {
+    "tx": "fund5",
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 7000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 2,
+   "minconf": 1,
+   "rand": "8484848484848484848484848484848484848484848484848484848484848484",
+   "label": "l1"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 2
+  },
+  {
+   "op": "wallet.locked_outpoints"
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 2,
+   "minconf": 1,
+   "rand": "8585858585858585858585858585858585858585858585858585858585858585"
+  },
+  {
+   "op": "wallet.unlock_outpoint",
+   "outpoint": {
+    "tx": "fund5",
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.send_outputs",
+   "outputs": [
+    {
+     "value": 1000000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ],
+   "account": 2,
+   "minconf": 1,
+   "rand": "8585858585858585858585858585858585858585858585858585858585858585",
+   "label": "l2"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 2
+  },
+  {
+   "op": "wallet.locked_outpoints"
+  },
+  {
+   "op": "wallet.backend_published"
+  },
+  {
+   "op": "wallet.close"
+  },
+  {
+   "op": "store.unmined_tx_hashes"
+  },
+  {
+   "op": "store.account_balances",
+   "minconf": 0
+  }
+ ]
+}

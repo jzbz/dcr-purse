@@ -15,9 +15,13 @@
 //! `initialize_watch_only`; opening ([`Wallet::open`]); the passphrase
 //! lock state with an injected [`Timeout`]; the relay fee; the outpoint
 //! lock set; the [`NetworkBackend`] trait with the offline backend
-//! and a scripted one for tests ([`ScriptedBackend`]); and the unmined
+//! and a scripted one for tests ([`ScriptedBackend`]); the unmined
 //! record path ([`Wallet::add_transaction`]) with the
-//! [`NotificationSink`] it notifies (OQ2 (a)).
+//! [`NotificationSink`] it notifies (OQ2 (a)); and transaction creation
+//! and sends ([`Wallet::new_unsigned_transaction`],
+//! [`Wallet::send_outputs`], [`Wallet::send_outputs_to_treasury`],
+//! [`Wallet::publish_transaction`], [`Wallet::abandon_transaction`],
+//! [`Wallet::set_published`]; module `createtx`).
 //!
 //! | Go (`wallet`) | Rust | Status |
 //! |---|---|---|
@@ -68,8 +72,14 @@
 //! | `SignMessage` | [`Wallet::sign_message`] | ported (a zero key refused, QK-0682) |
 //! | `VerifyMessage` | [`verify_message`] | ported (dcrd's `RecoverCompact` texts: [`recover_compact_error_text`]) |
 //! | `AddTransaction` with a nil block hash (`wallet/chainntfns.go:318-436`) | [`Wallet::add_transaction`], [`Wallet::add_transaction_received`] | ported (the received time from the system clock, or given; the block-hash argument and the mined branch are Phase 5's; module `unmined`) |
-//! | `processTransactionRecord`, its header-less branch (`:438-676`) | crate-internal (`recordAuthoredTx` calls it from slice P6) | ported (QK-0219, QK-0801, QK-0802, QK-0803 reproduced) |
-//! | `recentlyPublished` | crate-internal | the set `AddTransaction` reads; nothing publishes yet, so it stays empty |
+//! | `processTransactionRecord`, its header-less branch (`:438-676`) | crate-internal (`recordAuthoredTx` and `PublishTransaction` record through it) | ported (QK-0219, QK-0801, QK-0802, QK-0803 reproduced) |
+//! | `recentlyPublished` | crate-internal | the set `AddTransaction` reads; Go fills it in `purchaseTickets` (`wallet/createtx.go:1476`, `:1588`) and `VoteOnOwnedTickets` (`wallet/chainntfns.go:883`), none of them ported yet, so it stays empty (the sends and `PublishTransaction` do not add to it, as in Go) |
+//! | `OutputSelectionAlgorithm`, `NewUnsignedTransaction` (`wallet/createtx.go:59-161`) | [`OutputSelectionAlgorithm`], [`Wallet::new_unsigned_transaction`] | ported (QK-0261 and spec 10 quirks 7, 9 and 10 reproduced; an unknown algorithm unrepresentable, ADR-0012 Rule 4; module `createtx`) |
+//! | `checkHighFees` | [`Wallet::check_high_fees`] | ported |
+//! | `authorTx`, `recordAuthoredTx`, `publishAndWatch` | crate-internal | ported (one stream for the selection, then the change position; the inputs held in the lock set from authoring through recording, QK-0259's design row; QK-0796 reproduced; Go's log lines not written) |
+//! | `SendOutputs`, `SendOutputsToTreasury` | [`Wallet::send_outputs`], [`Wallet::send_outputs_with`], [`Wallet::send_outputs_to_treasury`], [`Wallet::send_outputs_to_treasury_with`] | ported (QK-0204 reproduced; the stream and the received time given to the `_with` forms) |
+//! | `AbandonTransaction`, `PublishTransaction`, `SetPublished`, `isRelevantTx` | [`Wallet::abandon_transaction`], [`Wallet::publish_transaction`], [`Wallet::publish_transaction_received`], [`Wallet::set_published`] | ported (QK-0203 and QK-0214 reproduced; `isRelevantTx` crate-internal) |
+//! | `NotificationServer.notifyRemovedTransaction` (the sending side) | [`NotificationSink::removed_transaction`] | the hash passed after the abandon commits; recorded by [`RecordingSink`] |
 //! | `NotificationServer.notifyUnminedTransaction` (the sending side) | [`NotificationSink`], [`TxView`], [`RecordingSink`], [`Notification`], [`Wallet::set_notification_sink`] | both of Go's arguments passed (a read-only view of the open write transaction, and the details), the details recorded; the server and the comparison with Go are Phase 5's |
 //!
 //! # Concurrency
@@ -107,6 +117,18 @@
 //! must not call the wallet's methods that take the lock set or begin a
 //! store transaction.
 //!
+//! A send ([`Wallet::send_outputs`], [`Wallet::send_outputs_to_treasury`])
+//! takes the lock set before its authoring's read transaction and holds
+//! it, with the inputs it chose in it, until its record's write
+//! transaction has ended, where Go releases the set and the inputs
+//! between the two (QK-0259, the design row of spec 10 §12 question 9;
+//! `docs/PARITY.md`): the lock set, then a store transaction, then the
+//! address-buffer lock, the order the record path uses. The publish and
+//! the abandon of a failed publish come after, with no lock held.
+//! [`Wallet::new_unsigned_transaction`] holds the set across its read
+//! transaction and its change row's write transaction, as Go does;
+//! [`Wallet::publish_transaction`] takes it around its record only.
+//!
 //! # Divergences
 //!
 //! Each is tested and recorded in `docs/PARITY.md`, `purse-wallet`:
@@ -125,6 +147,9 @@
 //!   subtraction wraps and loads none of it (QK-0138, QK-0248).
 //! - The store's write transaction is taken before the address-buffer
 //!   lock at every site (QK-0255).
+//! - A send holds its inputs in the outpoint lock set from authoring
+//!   through recording (QK-0259, a design row: only a concurrent caller,
+//!   waiting longer, can tell).
 //!
 //! - [`Wallet::lock`] inherits `purse-udb`'s QK-0160 divergence: the
 //!   address manager drops every account key on every lock, also when
@@ -264,6 +289,41 @@
 //! Go's rule, which Go's runner, with no client on its notification
 //! server, cannot show.
 //!
+//! Transaction creation and the sends (module `createtx`) are checked by
+//! `tests/createtx.rs` against the pinned source: a model of Go's
+//! `authorTx` over a twin of the random stream (the store's input source
+//! on the twin, the change address from the buffers, `purse_txauthor`'s
+//! loop, then `rand.Int32N` drawn with dcroxide's own `Prng::int32n`)
+//! holds the published transaction's outputs, their order and its inputs,
+//! and the bytes drawn, in sends over random UTXO sets, fees, confirmation
+//! counts and accounts (`PURSE_WALLET_CREATETX_SCRIPTS` sends, 12 by
+//! default), double spends of QK-0105's unmined credits refused by the
+//! record included; targeted tests cover the output check before any
+//! draw, the high-fee guard after signing (and the option that skips it),
+//! a locked and a watching-only wallet, an insufficient balance, the
+//! record, a failed publish abandoning the transaction, no backend
+//! (QK-0204), the change cursor left advanced by failures (QK-0796),
+//! treasury adds, `NewUnsignedTransaction`'s account check (QK-0261), its
+//! algorithms, the caller's sources and its error gap policy,
+//! `AbandonTransaction`, `PublishTransaction` with each of `isRelevantTx`'s
+//! branches (the final push of any signature script, QK-0214),
+//! `SetPublished`, a failed record releasing the inputs, and the lock order with sends on several
+//! threads; unit tests pin the inputs held from authoring to the record
+//! (QK-0259) and the change position drawn as `Int32N`. In the
+//! operation-script differential (ADR-0002, addendum "The wallet's
+//! transaction creation and sends"): `SendOutputs`,
+//! `SendOutputsToTreasury`, `NewUnsignedTransaction`, `PublishTransaction`,
+//! `AbandonTransaction` and `SetPublished`, over the recording backend with
+//! scripted publish failures, in the hand-written scripts `79` to `83` of
+//! `purse-udb` (the four networks and a watching-only wallet; OQ4 (b)
+//! stated in them after each `NewUnsignedTransaction` with the wallet's
+//! change source) and in generated scripts
+//! (`generated_wallet_send_scripts_match_go`), every transaction, published
+//! transaction, filter load and bytes-drawn count compared exactly, and
+//! every export; the hand-written scripts reach each of `isRelevantTx`'s
+//! branches and the treasury change source's error gap policy, and they
+//! confirm QK-0214, QK-0796, QK-0804 and QK-0805.
+//!
 //! The address buffers and issuance: upstream's `TestAddresses` (the
 //! wallet-level part) and `TestAccountIndexes` (`wallet/addresses_test.go`)
 //! are ported (`tests/upstream_addresses.rs`); `tests/addresses.rs` covers
@@ -292,6 +352,7 @@
 //! Go call of the oracle runner reaches.
 
 mod addresses;
+mod createtx;
 mod ctx;
 mod lock;
 pub mod maturity;
@@ -313,6 +374,7 @@ pub use addresses::{
     derive_child_addresses, hd_to_address,
 };
 
+pub use createtx::OutputSelectionAlgorithm;
 pub use ctx::{CANCELED, Cancel, Ctx};
 pub use lock::{LockEvent, LockLog, Timeout};
 pub use message::{

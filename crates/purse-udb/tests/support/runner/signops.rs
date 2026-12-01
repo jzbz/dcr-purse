@@ -123,7 +123,11 @@ fn read_keys(a: &Args<'_>) -> Result<Option<Vec<Value>>, String> {
 impl Runner {
     /// Go's `sessionAddress`: an address argument resolved inside the
     /// session; a derived address through the wallet.
-    fn session_addr(&self, a: &Args<'_>, key: &str) -> Result<Result<Address, AnyError>, String> {
+    pub(super) fn session_addr(
+        &self,
+        a: &Args<'_>,
+        key: &str,
+    ) -> Result<Result<Address, AnyError>, String> {
         let what = format!("{} {key}", a.op);
         Ok(match self.addr_ref(a, key)? {
             AddrRef::Ready(addr) => Ok(addr),

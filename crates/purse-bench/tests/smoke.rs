@@ -44,7 +44,7 @@ fn smoke_session_agrees_with_go() {
     let rust_out = report::parse(&rust_run, Side::Rust).expect("parse rust");
     assert!(rust_out.skips.is_empty(), "{:?}", rust_out.skips);
     let rust_names: Vec<&str> = rust_out.results.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(rust_names.len(), 25, "{rust_names:?}");
+    assert_eq!(rust_names.len(), 32, "{rust_names:?}");
     for (name, _) in &go_out.results {
         assert!(rust_names.contains(&name.as_str()), "{name}");
     }
@@ -84,6 +84,34 @@ fn smoke_session_agrees_with_go() {
             assert_eq!(rust, Some(&count.to_string()), "{name}");
         }
     }
+
+    // The signing workloads: the same wallet addresses and funding
+    // transactions on both sides, and the same signed transactions (their
+    // bytes' digests), signatures and verdict at smoke mode's input counts.
+    let mut sign_checks = vec![
+        "sign.addresses_sha256".to_owned(),
+        "sign.funding_sha256".to_owned(),
+        "sign.create_signature".to_owned(),
+        "sign.hashes_sha256".to_owned(),
+        "sign.message".to_owned(),
+        "sign.verify_message".to_owned(),
+    ];
+    for n in purse_bench::workloads::sign_input_counts(true) {
+        sign_checks.push(format!("sign.tx_{n}_sha256"));
+        assert!(rust_names.contains(&format!("sign.tx_{n}").as_str()));
+    }
+    for name in &sign_checks {
+        let rust = rust_out.checks.get(name);
+        assert!(rust.is_some(), "no CHECK {name} on the Rust side");
+        assert_eq!(rust, go_out.checks.get(name), "{name}");
+    }
+    assert_eq!(
+        rust_out
+            .checks
+            .get("sign.verify_message")
+            .map(String::as_str),
+        Some("true")
+    );
 
     if std::env::var_os("PURSE_REQUIRE_ORACLE").is_some() {
         let version = go_out

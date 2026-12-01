@@ -60,6 +60,10 @@
 //! | `kdf.argon2id_t1`, `kdf.argon2id_t4` (once) | an account passphrase's Argon2id at dcrwallet's cost (time 1, 256 MiB), 1 and 4 lanes | — |
 //! | `dcrutil.amount_string` | `Amount`'s string form, amounts of every magnitude | — |
 //! | `mix.roots_20`, `mix.roots_64`, `mix.roots_512` (once) | the mixing root solver at three degrees | — |
+//! | `sign.tx_1`, `sign.tx_2`, `sign.tx_16` | `SignTransaction` of a transaction spending 1, 2 or 16 P2PKH outputs the wallet holds, `SigHashAll`, keys from the address manager and previous scripts from the store | — (Phase 4's signing clause, ≤ 1.15× Go, not judged by the driver) |
+//! | `sign.create_signature` | `CreateSignature` of one input of the two-input transaction | — |
+//! | `sign.hashes_4` | `SignHashes` of four 32-byte hashes | — |
+//! | `sign.message`, `sign.verify_message` | `SignMessage` and `VerifyMessage` of a 44-byte message | — |
 //!
 //! The base58 workloads (`crypto.base58check_*` and the two `hd.*xpub*`)
 //! take a different string, or the input of a different string, on every
@@ -70,10 +74,33 @@
 //! predictor and replayed, which favours a decoder whose cost lies in
 //! such branches (dcroxide's ledger, the base58 entry of 2026-11-20).
 //!
+//! The signing workloads (`sign.*`, ADR-0014's Phase 4 row) run
+//! `purse-wallet` against dcrwallet's upstream wallet package (the Go
+//! side's `sign.go` says why not the oracle's copy of it). Each side
+//! builds the same fixture outside the timed loops, and its cost is not
+//! timed: a simnet wallet (whose scrypt cost is negligible; signing does
+//! not depend on the network) created from the bytes 0 to 31 in a store on
+//! disk under the system's temporary directory (redb here, bbolt through
+//! the bdb driver there), opened and unlocked; the first 16 external
+//! addresses of account 0; and for each, an unmined transaction paying
+//! it, recorded with `AddTransaction`, its previous outpoint and value
+//! drawn from SplitMix64. The transactions signed spend those outputs to
+//! two drawn P2PKH hashes; each `SignTransaction` call starts from empty
+//! signature scripts. The cross-checks cover the fixture (the addresses'
+//! and funding transactions' digests) and every output: the SHA-256 of
+//! each signed transaction's serialization (signature scripts included),
+//! `CreateSignature`'s signature and public key, the digest of the
+//! `SignHashes` signatures and public key, the `SignMessage` signature and
+//! the `VerifyMessage` verdict. Signatures are RFC 6979 deterministic on
+//! both sides, so any divergence in what either side signs, or how, fails
+//! the session. The directory is removed at the end.
+//!
 //! Smoke mode reduces 20,000 addresses to 200, the extended keys the
 //! `hd.*xpub*` workloads cycle through to 256 (the 16,384 addresses of the
 //! base58check workloads are not reduced), scrypt's N to 1024, Argon2id's
-//! memory to 1 MiB and the solver's degrees to 4, 8 and 32.
+//! memory to 1 MiB, the solver's degrees to 4, 8 and 32, and the signing
+//! workloads' 16 inputs (and addresses and funding transactions) to 4
+//! (`sign.tx_4`).
 //!
 //! # Output
 //!

@@ -695,13 +695,17 @@ version = "0.1.0"
 dependencies = [
  "dcroxide-base58",
  "dcroxide-chaincfg",
+ "dcroxide-chainhash",
  "dcroxide-txscript",
+ "dcroxide-wire",
  "hmac",
  "purse-dcrutil",
  "purse-hdkeychain",
  "purse-mixsolver",
  "purse-snacl",
+ "purse-store",
  "purse-testutil",
+ "purse-wallet",
  "sha2",
 ]
 

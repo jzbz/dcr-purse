@@ -6,7 +6,8 @@
 // the same workloads on the same inputs, through the packages dcrwallet
 // links at the parity pin (dcrd hdkeychain v3.1.3, txscript/v4 stdaddr,
 // decred/base58, dcrutil/v4, dcrwallet's kdf and, through the verbatim copy
-// internal/snaclcopy, wallet/internal/snacl; the mixing root solver
+// internal/snaclcopy, wallet/internal/snacl; dcrwallet's wallet package over
+// its bdb driver for the signing workloads, sign.go; the mixing root solver
 // decred.org/cspp/v2 over FLINT when built with the tag "flint").
 //
 // It is not a linejson oracle: it runs every selected workload once and
@@ -274,6 +275,7 @@ func main() {
 	kdfWorkloads()
 	amounts()
 	mix()
+	signWorkloads()
 	meta("sink", sink&1)
 }
 

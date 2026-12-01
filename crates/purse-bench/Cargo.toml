@@ -21,6 +21,15 @@ purse-snacl = { path = "../purse-snacl" }
 dcroxide-base58.workspace = true
 dcroxide-chaincfg.workspace = true
 dcroxide-txscript.workspace = true
+# The wallet's signing for the `sign.*` workloads (ADR-0014's Phase 4
+# row): `SignTransaction`, `CreateSignature`, `SignHashes`, `SignMessage`
+# and `VerifyMessage` on a wallet the harness creates in a store on disk,
+# and the transactions they sign. Workspace crates and dcroxide crates
+# already in the graph through purse-wallet.
+dcroxide-chainhash.workspace = true
+dcroxide-wire.workspace = true
+purse-store = { path = "../purse-store" }
+purse-wallet = { path = "../purse-wallet" }
 # HMAC-SHA512 on its own, the same releases purse-hdkeychain derives with;
 # SHA-256 for the digests the two sides cross-check.
 hmac = { version = "0.13", default-features = false }

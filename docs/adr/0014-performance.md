@@ -303,7 +303,16 @@ At 40,002 addresses, R3, R6 and R7 are estimated to take the rescan from
   (addendum of 2026-11-20). Signing two inputs through `purse-txauthor`
   measured 0.86 of Go's time at the same pin, indicatively (best rounds,
   not this item's method; bench ledger, "Signing at dcroxide `2074168`"),
-  against the 1.72× in Phase 4's row.*
+  against the 1.72× in Phase 4's row.* *2026-12-01: the signing
+  workloads now exist in `purse-bench` and its Go counterpart
+  (`tools/oracle/cmd/bench`): `SignTransaction` of 1, 2 and 16 P2PKH
+  inputs, `CreateSignature`, `SignHashes`, `SignMessage` and
+  `VerifyMessage`, through `purse-wallet` against dcrwallet's wallet
+  package on the same fixture, each signed transaction's bytes and every
+  signature cross-checked between the sides (`crates/purse-bench/src/lib.rs`,
+  "Workloads"). They ran only as smoke and indicative checks; no figure is
+  recorded, and the row is not measured. Which of them the row's
+  "signing" clause holds is not settled.*
 
   *2026-11-20: the row for Phases 2 and 3 measured for `purse-store` as
   built against dcrwallet's udb on one generated wallet, on the shared

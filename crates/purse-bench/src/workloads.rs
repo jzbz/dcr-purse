@@ -7,15 +7,23 @@
 //! SplitMix64 with a seed of its own, so the two sides build them alike;
 //! the `CHECK` lines prove it.
 
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use dcroxide_chaincfg::Params;
+use dcroxide_chainhash::Hash;
+use dcroxide_txscript::SIG_HASH_ALL;
 use dcroxide_txscript::stdaddr::{self, Address};
+use dcroxide_wire::{MsgTx, OutPoint, TxIn, TxOut};
 use hmac::{Hmac, KeyInit, Mac};
 use purse_dcrutil::Amount;
+use purse_dcrutil::wif::Wif;
 use purse_hdkeychain::{ExtendedKey, HARDENED_KEY_START, HdVersions};
-use purse_snacl::{Argon2idParams, CryptoKey, Limits, RandomSourceError, SecretKey};
+use purse_snacl::{Argon2idParams, CryptoKey, Limits, OsRandom, RandomSourceError, SecretKey};
 use purse_testutil::{SplitMix64, hex};
+use purse_wallet::{Ctx, GapPolicy, PrevScripts, Wallet, verify_message};
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::harness::Harness;
@@ -89,6 +97,7 @@ pub fn run_all<W: Write>(h: &mut Harness<W>) {
     kdf(h);
     amounts(h);
     mix(h);
+    sign(h);
 }
 
 /// SHA-256 over the lines, each followed by a newline, in hex.
@@ -548,6 +557,294 @@ fn mix<W: Write>(bench: &mut Harness<W>) {
             purse_mixsolver::roots(&coeffs).expect("roots").len() as u64
         });
     }
+}
+
+/// The number of P2PKH inputs of the transactions the three `sign.tx_*`
+/// workloads sign: 1, 2 and 16 (1, 2 and 4 in smoke mode, where the
+/// wallet's code runs unoptimised).
+pub fn sign_input_counts(smoke: bool) -> [usize; 3] {
+    if smoke { [1, 2, 4] } else { [1, 2, 16] }
+}
+
+/// The number of hashes `sign.hashes_4` signs in one `SignHashes` call.
+pub const SIGN_HASH_COUNT: usize = 4;
+
+/// The public passphrase of the signing workloads' wallet (dcrwallet's
+/// `InsecurePubPassphrase`).
+const SIGN_PUB_PASS: &[u8] = b"public";
+/// Its private passphrase.
+const SIGN_PRIV_PASS: &[u8] = b"private";
+/// The fee each input of a signed transaction pays, in atoms.
+const SIGN_FEE_PER_INPUT: i64 = 10_000;
+
+/// A directory of the process's own under the system's temporary
+/// directory, removed with everything in it when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the wallet's directory");
+        TempDir(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The P2PKH script paying the 20-byte hash `hash` on `params`.
+fn p2pkh_script(hash: &[u8], params: &Params) -> Vec<u8> {
+    let hash: [u8; 20] = hash.try_into().expect("a 20-byte hash");
+    stdaddr::new_address_pub_key_hash_ecdsa_secp256k1_v0(&hash, params)
+        .expect("a 20-byte hash")
+        .payment_script()
+        .1
+}
+
+/// A transaction spending output 0 of each of the first `n` funding
+/// transactions (hash and value), paying half of their value to `payee`
+/// and the rest, less [`SIGN_FEE_PER_INPUT`] per input, to `change`. Its
+/// signature scripts are empty.
+fn sign_spend(funding: &[(Hash, i64)], n: usize, payee: &[u8], change: &[u8]) -> MsgTx {
+    let params = dcroxide_chaincfg::simnet_params();
+    let mut tx = MsgTx::default();
+    let mut total = 0i64;
+    for &(hash, value) in &funding[..n] {
+        tx.tx_in.push(TxIn {
+            previous_out_point: OutPoint {
+                hash,
+                index: 0,
+                tree: 0,
+            },
+            sequence: u32::MAX,
+            value_in: value,
+            block_height: 0,
+            block_index: u32::MAX,
+            signature_script: Vec::new(),
+        });
+        total += value;
+    }
+    let pay = total / 2;
+    tx.tx_out.push(TxOut {
+        value: pay,
+        version: 0,
+        pk_script: p2pkh_script(payee, &params),
+    });
+    tx.tx_out.push(TxOut {
+        value: total - pay - SIGN_FEE_PER_INPUT * n as i64,
+        version: 0,
+        pk_script: p2pkh_script(change, &params),
+    });
+    tx
+}
+
+/// The signing workloads (ADR-0014's Phase 4 row, "signing"): dcrwallet's
+/// `Wallet.SignTransaction` over transactions spending 1, 2 and 16 P2PKH
+/// outputs the wallet holds, `CreateSignature` of one input, `SignHashes`
+/// of four hashes, `SignMessage` and `VerifyMessage`, through
+/// purse-wallet against the Go side's upstream wallet package.
+///
+/// The fixture, built outside every timed loop on both sides alike: a
+/// simnet wallet (whose scrypt cost is negligible; signing does not
+/// depend on the network) created from the bytes 0 to 31 in a store on
+/// disk under the temporary directory, opened and unlocked; the first 16
+/// (4 in smoke mode) external addresses of account 0; and for each, an
+/// unmined transaction paying it, recorded with `AddTransaction`. Its
+/// previous outpoint and its value are drawn from SplitMix64. The store
+/// is removed at the end.
+fn sign<W: Write>(bench: &mut Harness<W>) {
+    let counts = sign_input_counts(bench.config().smoke);
+    let tx_names: Vec<String> = counts.iter().map(|n| format!("sign.tx_{n}")).collect();
+    let mut names: Vec<&str> = tx_names.iter().map(String::as_str).collect();
+    names.extend([
+        "sign.create_signature",
+        "sign.hashes_4",
+        "sign.message",
+        "sign.verify_message",
+    ]);
+    if !bench.any_selected(&names) {
+        return;
+    }
+    let params = dcroxide_chaincfg::simnet_params();
+    let seed: Vec<u8> = (0..32u8).collect();
+    // Declared first, so dropped last: after the wallet and its store.
+    let dir = TempDir::new("purse-bench-sign");
+    let store = purse_store::Store::create(&dir.path().join("wallet.redb")).expect("create");
+    purse_wallet::create(
+        &store,
+        &params,
+        SIGN_PUB_PASS,
+        SIGN_PRIV_PASS,
+        Some(&seed),
+        &mut OsRandom,
+        &Limits::DEFAULT,
+    )
+    .expect("create the wallet");
+    let wallet = Wallet::open(
+        Arc::new(store),
+        params.clone(),
+        SIGN_PUB_PASS,
+        purse_wallet::Config {
+            gap_limit: 20,
+            relay_fee: Amount(100_000),
+            ..purse_wallet::Config::default()
+        },
+        Box::new(OsRandom),
+        Limits::DEFAULT,
+    )
+    .expect("open the wallet");
+    wallet.unlock(SIGN_PRIV_PASS, None).expect("unlock");
+    let ctx = Ctx::background();
+    let max = counts[2];
+    let addrs: Vec<Address> = (0..max)
+        .map(|_| {
+            wallet
+                .new_external_address(&ctx, 0, GapPolicy::Error)
+                .expect("address")
+                .address()
+                .clone()
+        })
+        .collect();
+    let scripts: Vec<Vec<u8>> = addrs.iter().map(|a| a.payment_script().1).collect();
+
+    let mut rng = SplitMix64(0x7369_676e);
+    let payee = rng.bytes(20);
+    let change = rng.bytes(20);
+    let mut funding = Vec::with_capacity(max);
+    let mut funding_hex = Vec::with_capacity(max);
+    for (i, script) in scripts.iter().enumerate() {
+        let mut prev = [0u8; 32];
+        rng.fill(&mut prev);
+        let value = 100_000_000 + (rng.next_u64() % 100_000_000) as i64;
+        let mut tx = MsgTx::default();
+        tx.tx_in.push(TxIn {
+            previous_out_point: OutPoint {
+                hash: Hash(prev),
+                index: i as u32,
+                tree: 0,
+            },
+            sequence: u32::MAX,
+            value_in: value + SIGN_FEE_PER_INPUT,
+            block_height: 0,
+            block_index: u32::MAX,
+            signature_script: vec![0x51],
+        });
+        tx.tx_out.push(TxOut {
+            value,
+            version: 0,
+            pk_script: script.clone(),
+        });
+        wallet
+            .add_transaction(&ctx, &tx)
+            .expect("record a funding transaction");
+        funding_hex.push(hex(&tx.serialize()));
+        funding.push((tx.tx_hash(), value));
+    }
+    let addr_strings: Vec<String> = addrs.iter().map(Address::encode).collect();
+    bench.check("sign.addresses_sha256", sha256_lines(&addr_strings));
+    bench.check("sign.funding_sha256", sha256_lines(&funding_hex));
+
+    // SignTransaction: the wallet's keys and the previous scripts the store
+    // holds (no supplied script, key or redeem script), SigHashAll. Each
+    // call starts from empty signature scripts, as the CHECK's did.
+    let prev = PrevScripts::new();
+    let keys: BTreeMap<String, Wif> = BTreeMap::new();
+    let redeem: HashMap<String, Vec<u8>> = HashMap::new();
+    let sign_all = |tx: &mut MsgTx| {
+        for input in &mut tx.tx_in {
+            input.signature_script.clear();
+        }
+        let (errs, res) = wallet.sign_transaction(tx, SIG_HASH_ALL, &prev, &keys, &redeem);
+        assert!(errs.is_empty(), "SignTransaction: {errs:?}");
+        res.expect("SignTransaction");
+    };
+    for (&n, name) in counts.iter().zip(&tx_names) {
+        let mut tx = sign_spend(&funding, n, &payee, &change);
+        sign_all(&mut tx);
+        bench.check(
+            &format!("{name}_sha256"),
+            hex(&Sha256::digest(tx.serialize())),
+        );
+        bench.bench(name, |k| {
+            let mut x = 0u64;
+            for _ in 0..k {
+                sign_all(&mut tx);
+                x ^= u64::from(tx.tx_in[0].signature_script[5]);
+            }
+            x
+        });
+    }
+
+    // CreateSignature: the last input of the two-input transaction.
+    let tx2 = sign_spend(&funding, counts[1], &payee, &change);
+    let idx = counts[1] - 1;
+    let create = || {
+        wallet
+            .create_signature(&tx2, idx as u32, &addrs[idx], SIG_HASH_ALL, &scripts[idx])
+            .expect("CreateSignature")
+    };
+    let (sig, pub_key) = create();
+    bench.check(
+        "sign.create_signature",
+        format!("{}:{}", hex(&sig), hex(&pub_key)),
+    );
+    bench.bench("sign.create_signature", |k| {
+        let mut x = 0u64;
+        for _ in 0..k {
+            x ^= u64::from(create().0[5]);
+        }
+        x
+    });
+
+    // SignHashes: SIGN_HASH_COUNT drawn 32-byte hashes, by the first
+    // address's key.
+    let hashes: Vec<Vec<u8>> = (0..SIGN_HASH_COUNT).map(|_| rng.bytes(32)).collect();
+    let (sigs, pub_key) = wallet.sign_hashes(&hashes, &addrs[0]).expect("SignHashes");
+    let mut lines: Vec<String> = sigs.iter().map(|s| hex(s)).collect();
+    lines.push(hex(&pub_key));
+    bench.check("sign.hashes_sha256", sha256_lines(&lines));
+    bench.bench("sign.hashes_4", |k| {
+        let mut x = 0u64;
+        for _ in 0..k {
+            let (sigs, _) = wallet.sign_hashes(&hashes, &addrs[0]).expect("SignHashes");
+            x ^= u64::from(sigs[0][5]);
+        }
+        x
+    });
+
+    // SignMessage and VerifyMessage: a drawn message, the first address.
+    let msg = format!("purse-bench {}", hex(&rng.bytes(16)));
+    let sig = wallet.sign_message(&msg, &addrs[0]).expect("SignMessage");
+    let verified = verify_message(&msg, &addrs[0], &sig, &params).expect("VerifyMessage");
+    bench.check("sign.message", hex(&sig));
+    bench.check("sign.verify_message", verified);
+    bench.bench("sign.message", |k| {
+        let mut x = 0u64;
+        for _ in 0..k {
+            let s = wallet.sign_message(&msg, &addrs[0]).expect("SignMessage");
+            x ^= u64::from(s[1]);
+        }
+        x
+    });
+    bench.bench("sign.verify_message", |k| {
+        let mut x = 0u64;
+        for _ in 0..k {
+            let ok = verify_message(&msg, &addrs[0], &sig, &params).expect("VerifyMessage");
+            assert!(ok, "VerifyMessage");
+            x ^= u64::from(ok);
+        }
+        x
+    });
+    drop(wallet);
+    drop(dir);
 }
 
 #[cfg(test)]

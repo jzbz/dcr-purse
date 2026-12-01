@@ -14,8 +14,10 @@
 //! [`create_watch_only`]) through `purse_udb::initialize` and
 //! `initialize_watch_only`; opening ([`Wallet::open`]); the passphrase
 //! lock state with an injected [`Timeout`]; the relay fee; the outpoint
-//! lock set; and the [`NetworkBackend`] trait with the offline backend
-//! and a scripted one for tests ([`ScriptedBackend`]).
+//! lock set; the [`NetworkBackend`] trait with the offline backend
+//! and a scripted one for tests ([`ScriptedBackend`]); and the unmined
+//! record path ([`Wallet::add_transaction`]) with the
+//! [`NotificationSink`] it notifies (OQ2 (a)).
 //!
 //! | Go (`wallet`) | Rust | Status |
 //! |---|---|---|
@@ -31,7 +33,7 @@
 //! | `GapLimit`, `InitialHeight`, `ChainParams` | [`Wallet::gap_limit`], [`Wallet::initial_height`], [`Wallet::chain_params`] | ported |
 //! | `LockedOutpoint`, `LockOutpoint`, `UnlockOutpoint`, `ResetLockedOutpoints` | [`Wallet::locked_outpoint`], [`Wallet::lock_outpoint`], [`Wallet::unlock_outpoint`], [`Wallet::reset_locked_outpoints`] | ported (keyed by hash and index, the tree ignored) |
 //! | `LockedOutpoints` | [`Wallet::locked_outpoints`] | ported (sorted by the map's key, where Go answers in map order; an error without the partial list) |
-//! | `findEligibleOutputs`, `findEligibleOutputsAmount` | [`Wallet::find_eligible_outputs`], [`Wallet::find_eligible_outputs_amount`] | ported (the random phase and the shuffle drawn from one [`purse_snacl::RandomSource`] as Go draws from its generator; module `select`) |
+//! | `findEligibleOutputs`, `findEligibleOutputsAmount` | [`Wallet::find_eligible_outputs`], [`Wallet::find_eligible_outputs_amount`] | ported (the random phase and the shuffle drawn from one [`purse_snacl::RandomSource`] as Go draws from its generator; the outpoint lock set Go's callers hold passed in held, [`HeldOutpoints`]; module `select`) |
 //! | `reserveOutputs`, `ReserveOutputsForAmount` | [`Wallet::reserve_outputs`], [`Wallet::reserve_outputs_for_amount`] | ported |
 //! | `SelectInputs` (`wallet/utxos.go`) | [`Wallet::select_inputs`] | ported (QK-0205 reproduced: the lock set is held and excludes nothing) |
 //! | `Input` | [`Input`] | ported (amounts in atoms) |
@@ -65,6 +67,10 @@
 //! | `SignHashes` | [`Wallet::sign_hashes`] | ported (hashes of any length, as dcrd's `ecdsa.Sign` reads them: [`normalize_hash`]; a zero key refused, QK-0682) |
 //! | `SignMessage` | [`Wallet::sign_message`] | ported (a zero key refused, QK-0682) |
 //! | `VerifyMessage` | [`verify_message`] | ported (dcrd's `RecoverCompact` texts: [`recover_compact_error_text`]) |
+//! | `AddTransaction` with a nil block hash (`wallet/chainntfns.go:318-436`) | [`Wallet::add_transaction`], [`Wallet::add_transaction_received`] | ported (the received time from the system clock, or given; the block-hash argument and the mined branch are Phase 5's; module `unmined`) |
+//! | `processTransactionRecord`, its header-less branch (`:438-676`) | crate-internal (`recordAuthoredTx` calls it from slice P6) | ported (QK-0219, QK-0801, QK-0802, QK-0803 reproduced) |
+//! | `recentlyPublished` | crate-internal | the set `AddTransaction` reads; nothing publishes yet, so it stays empty |
+//! | `NotificationServer.notifyUnminedTransaction` (the sending side) | [`NotificationSink`], [`TxView`], [`RecordingSink`], [`Notification`], [`Wallet::set_notification_sink`] | both of Go's arguments passed (a read-only view of the open write transaction, and the details), the details recorded; the server and the comparison with Go are Phase 5's |
 //!
 //! # Concurrency
 //!
@@ -79,6 +85,27 @@
 //! them, as Go's goroutine keeps the wallet. Store transactions take no
 //! context (ADR-0008 item 6); the network calls take a [`Ctx`], a minimal
 //! context that moves to ADR-0008's context crate when that exists.
+//!
+//! The outpoint lock set is taken before any store transaction begun while
+//! it is held, as Go locks `lockedOutpointMu` before its `walletdb.View`
+//! or `walletdb.Update`. The unmined record path holds it from before its
+//! write transaction to the commit, and so holds it while it waits for
+//! the store's write lock; [`Wallet::reserve_outputs`],
+//! [`Wallet::reserve_outputs_for_amount`], [`Wallet::select_inputs`] and
+//! the outpoint loads of [`Wallet::load_active_data_filters`] hold it
+//! around a read transaction. [`Wallet::find_eligible_outputs`] and
+//! [`Wallet::find_eligible_outputs_amount`], which Go calls with the mutex
+//! already held and which read through a transaction their caller passes,
+//! take the set from their caller ([`HeldOutpoints`], from
+//! [`Wallet::hold_outpoints`]), held from before that transaction began.
+//! Taking the set inside a write transaction (a `Store::update` closure)
+//! reverses that order and can deadlock against the unmined record path;
+//! `tests/unmined.rs` runs the selection inside a write transaction
+//! against concurrent records in Go's order. The [`NotificationSink`] is
+//! called inside the record path's transaction with the lock set held, so
+//! a sink reads that transaction through the [`TxView`] it is passed and
+//! must not call the wallet's methods that take the lock set or begin a
+//! store transaction.
 //!
 //! # Divergences
 //!
@@ -213,6 +240,30 @@
 //! operation, Go's package reaching them only through `Consolidate` and a
 //! ticket purchase.
 //!
+//! The unmined record path ([`Wallet::add_transaction`]) is checked by
+//! `tests/unmined.rs` against the pinned source: credits to every account
+//! kind with their accounts and change flags, the addresses marked used
+//! and the branches synced, ticket commitments, votes and revocations
+//! keeping their inputs locked, treasury spends and orphan votes dropped,
+//! the input checks (the wrong tree, a failing script), multisig
+//! signature scripts importing their script with its filter load,
+//! multisig outputs recorded (only for a script with a key the wallet
+//! holds) and spent (the spending input's index kept), duplicates
+//! unmined and mined, double spends, a failure after the lock set
+//! changed (QK-0802), a watching-only wallet, the notifications and the
+//! lock order against selection inside a write transaction; and a
+//! property test
+//! (`PURSE_WALLET_UNMINED_SCRIPTS` sequences, 8 by default) holding
+//! generated transactions to a model of Go's rules computed from what the
+//! test wrote. It also runs against Go through the wallet session's
+//! `wallet.add_transaction` (ADR-0002, addendum "The wallet's unmined
+//! record path"; hand-written, corpus and generated scripts in
+//! `purse-udb`'s `tests/oracle.rs` and `frozen.rs`), every record compared
+//! exactly, the recording backend's filter loads and the bytes drawn
+//! included, and every export; the Rust runner holds the notifications to
+//! Go's rule, which Go's runner, with no client on its notification
+//! server, cannot show.
+//!
 //! The address buffers and issuance: upstream's `TestAddresses` (the
 //! wallet-level part) and `TestAccountIndexes` (`wallet/addresses_test.go`)
 //! are ported (`tests/upstream_addresses.rs`); `tests/addresses.rs` covers
@@ -246,10 +297,12 @@ mod lock;
 pub mod maturity;
 mod message;
 mod network;
+mod notify;
 mod scripted;
 mod secrets;
 mod select;
 mod sign;
+mod unmined;
 mod wallet;
 mod watch;
 
@@ -270,6 +323,7 @@ pub use network::{
     AgendaInfo, DeploymentsQuerier, ERR_OFFLINE_NETWORK_BACKEND, FilterProof, MixMessage,
     NetworkBackend, OfflineNetworkBackend, RescanSave,
 };
+pub use notify::{Notification, NotificationSink, RecordingSink, TxView};
 pub use scripted::{FilterLoad, NOT_SCRIPTED_TEXT, ScriptedBackend, ScriptedError};
 pub use secrets::SecretsSource;
 pub use select::{Input, ProcessRandom, prng_source};
@@ -277,4 +331,4 @@ pub use sign::{
     PREV_OUTPUT_OUT_OF_RANGE, PrevScripts, REDACTED, SANITY_VERIFY_FLAGS, SCRIPT_VERSION_ASSUMED,
     SignatureError, outpoint_key, validate_msg_tx, validate_tx_input,
 };
-pub use wallet::{Config, LockedOutpoint, Wallet, create, create_watch_only};
+pub use wallet::{Config, HeldOutpoints, LockedOutpoint, Wallet, create, create_watch_only};

@@ -59,7 +59,7 @@ use purse_udb::addrmgr::{IMPORTED_ADDR_ACCOUNT, StoreRead};
 use purse_udb::txstore::{Credit, TxRead};
 
 use crate::maturity::{coinbase_matured, confirmed, ticket_change_matured};
-use crate::wallet::Wallet;
+use crate::wallet::{HeldOutpoints, Wallet};
 
 /// Go's `scriptVersionAssumed` (`wallet/wallet.go:83`): every output
 /// script is classified at version 0.
@@ -355,7 +355,8 @@ impl Wallet {
     /// unmined transaction spends in outpoint order, then unmined credits
     /// of published transactions no unmined transaction spends) that is
     /// eligible for `account` at `min_conf` confirmations with the main
-    /// chain at `current_height`, in that order, read through `r`.
+    /// chain at `current_height`, in that order, read through `r`, with
+    /// the outpoint lock set `held`.
     ///
     /// Eligible, tested in Go's order: not in the outpoint lock set;
     /// confirmed; a version 0 script with exactly one address; P2PKH
@@ -366,8 +367,13 @@ impl Wallet {
     /// classes left out, QK-0267); and the address belongs to `account`.
     /// Zero-value outputs are kept, as in Go.
     ///
-    /// Go's callers hold the outpoint lock set's mutex around this call;
-    /// here it is taken for the call and released after it. No draw.
+    /// Go's callers hold the outpoint lock set's mutex from before their
+    /// database transaction begins, and Go's function reads the set
+    /// without locking it; here the caller passes the set it holds
+    /// ([`hold_outpoints`](Self::hold_outpoints)), taken before `r`'s
+    /// transaction began. Taking the set inside a write transaction instead
+    /// would reverse the order [`add_transaction`](Self::add_transaction)
+    /// takes the two in, and could deadlock against it. No draw.
     ///
     /// # Errors
     ///
@@ -377,14 +383,14 @@ impl Wallet {
     pub fn find_eligible_outputs<R: TxRead + StoreRead + ?Sized>(
         &self,
         r: &mut R,
+        held: &HeldOutpoints<'_>,
         account: u32,
         min_conf: i32,
         current_height: i32,
     ) -> Result<Vec<Input>, AnyError> {
-        let locked = self.outpoints();
         self.eligible_outputs(
             r,
-            &locked,
+            held.set(),
             Filter {
                 account,
                 min_conf,
@@ -418,8 +424,9 @@ impl Wallet {
     /// is then the answer (QK-0799); a negative `max_results` is never
     /// reached but enters the random phase, as Go's `int` does.
     ///
-    /// Go's callers hold the outpoint lock set's mutex around this call;
-    /// here it is taken for the call and released after it.
+    /// The outpoint lock set is `held`, passed by the caller as for
+    /// [`find_eligible_outputs`](Self::find_eligible_outputs), taken
+    /// before `r`'s transaction began.
     ///
     /// # Errors
     ///
@@ -434,11 +441,12 @@ impl Wallet {
     /// [`TxStore::unspent_outputs`]: purse_udb::txstore::TxStore::unspent_outputs
     #[allow(
         clippy::too_many_arguments,
-        reason = "Go's seven parameters (the reader for its dbtx) and the stream"
+        reason = "Go's seven parameters (the reader for its dbtx), the held lock set and the stream"
     )]
     pub fn find_eligible_outputs_amount<R: TxRead + StoreRead + ?Sized>(
         &self,
         r: &mut R,
+        held: &HeldOutpoints<'_>,
         account: u32,
         min_conf: i32,
         amount: Amount,
@@ -447,10 +455,9 @@ impl Wallet {
         max_results: i64,
         rng: &mut (impl RandomSource + ?Sized),
     ) -> Result<Vec<Input>, AnyError> {
-        let locked = self.outpoints();
         self.eligible_outputs_amount(
             r,
-            &locked,
+            held.set(),
             Filter {
                 account,
                 min_conf,

@@ -159,7 +159,8 @@
 //! `tests/groups.rs` and `tests/frozen.rs` pin. Its `19-wallet-lock` runs
 //! the wallet session's lock operations below, whole, and its
 //! `20-wallet-sign` the signing operations (`tests/wallet_sign.rs`), whole,
-//! and its `21-wallet-select` the input selection operations, whole.
+//! and its `21-wallet-select` the input selection operations and
+//! `wallet.add_transaction`, whole.
 //!
 //! The wallet session's configuration, lock state and outpoint locks
 //! (ADR-0002, addendum of 2026-11-29; `purse-wallet` under the Rust
@@ -190,6 +191,16 @@
 //! `qk0792_ignore_policy_addresses_are_watched_after_a_reopen` and
 //! `failed_sync_moves_only_gos_cursor` show Go's result beside
 //! dcr-purse's for QK-0138, QK-0792 and OQ6 (b).
+//!
+//! The wallet's unmined record path (ADR-0002, addendum "The wallet's
+//! unmined record path"; `purse-wallet`'s `unmined` module) runs as the
+//! hand-written scripts `74` to `78` (the four networks and a
+//! watching-only wallet) and as generated scripts (`support::unminedgen`,
+//! `generated_wallet_unmined_scripts_match_go`,
+//! `PURSE_UDB_WALLET_UNMINED_SCRIPTS`), every record equal with the
+//! recording backend's filter loads and the bytes drawn (the imported
+//! scripts' seals) compared exactly, and every checkpoint and final export
+//! equal.
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -228,6 +239,7 @@ use support::txgen::{
     CMS_OPS, CREDIT_OPS, SELECT_OPS, TX_OPS, generate_txstore, generate_txstore_cms,
     generate_txstore_credits, generate_txstore_select, group_txstore,
 };
+use support::unminedgen::{generate_wallet_unmined, multisig_reads, unmined_records};
 use support::walletgen::{WALLET_GEN_OPS, generate_wallet_lock, stake_tree_reports};
 use support::walletgen::{
     WALLET_SELECT_OPS, generate_wallet_select, nonempty_selections, revocation_reservations,
@@ -332,7 +344,7 @@ fn go_corpus_scripts_match_go() {
     );
     assert_eq!(whole + SKIPPED.len(), corpus.len());
     // The counts PARITY.md and ADR-0002 record.
-    assert_eq!((whole, ops, before), (19, 888, 16), "Go corpus counts");
+    assert_eq!((whole, ops, before), (19, 893, 16), "Go corpus counts");
 }
 
 /// The Go corpus script `18-wallet-addresses` on both sides, whole: its
@@ -2179,6 +2191,88 @@ fn generated_wallet_address_scripts_match_go() {
             assert!(seen.contains_key(*op), "{op} never drawn");
         }
         assert!(stated > 0, "no address issued");
+    }
+}
+
+/// The unmined record path's generated scripts (`support::unminedgen`,
+/// `PURSE_UDB_WALLET_UNMINED_SCRIPTS`, default 8) on the four networks in
+/// turn through the live differential: every record (the filter loads of
+/// each `wallet.add_transaction` included), the bytes drawn, every
+/// checkpoint and the final export, masked and unmasked. Each script must
+/// record at least one transaction; across the scripts, at least one
+/// record must load outpoints into the filter, one must be refused, a
+/// multisig output must be read back spent by an input other than the
+/// first, a P2SH output of the imported foreign multisig script must be
+/// credited with no multisig output, and every network must run.
+#[test]
+fn generated_wallet_unmined_scripts_match_go() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let count: usize = std::env::var("PURSE_UDB_WALLET_UNMINED_SCRIPTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let mut rng = SplitMix64::from_env("purse-udb-wallet-unmined-generated");
+    let (mut ops, mut recorded, mut watched) = (0, 0, 0);
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut errors: BTreeMap<String, usize> = BTreeMap::new();
+    let mut networks: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut later_spender, mut foreign_credited) = (0, 0);
+    for id in 0..count {
+        let script = generate_wallet_unmined(&mut rng, id);
+        let what = format!("generated unmined records {id}: {script}");
+        let results = differential(&mut o, &what, &script);
+        ops += results.len();
+        let (ok, w) = unmined_records(&results);
+        assert!(ok >= 1, "{what}: no transaction recorded");
+        let (l, f) = multisig_reads(&script, &results);
+        later_spender += l;
+        foreign_credited += f;
+        recorded += ok;
+        watched += w;
+        *networks
+            .entry(
+                script["setup"]["network"]
+                    .as_str()
+                    .expect("network")
+                    .to_owned(),
+            )
+            .or_default() += 1;
+        for r in &results {
+            let op = r["op"].as_str().expect("op").to_owned();
+            if let Some(e) = r.get("err") {
+                *errors
+                    .entry(format!("{op} {}", e["kind"].as_str().unwrap_or_default()))
+                    .or_default() += 1;
+            }
+            *seen.entry(op).or_default() += 1;
+        }
+    }
+    eprintln!(
+        "{count} generated unmined record scripts, {ops} operations equal; {recorded} \
+         wallet.add_transaction calls succeeded, {watched} of them loading outpoints; \
+         {later_spender} multisig outputs read back spent by an input other than the first, \
+         {foreign_credited} credited outputs of the imported foreign script read back with no \
+         multisig output; networks {networks:?}; by operation {seen:?}; errors {errors:?}"
+    );
+    if count >= 8 {
+        assert_eq!(networks.len(), 4, "all four networks");
+        assert!(watched > 0, "no record loaded an outpoint");
+        assert!(
+            later_spender > 0,
+            "no multisig output spent by a later input"
+        );
+        assert!(
+            foreign_credited > 0,
+            "no imported foreign script's output read back"
+        );
+        assert!(
+            errors
+                .keys()
+                .any(|k| k.starts_with("wallet.add_transaction ")),
+            "no wallet.add_transaction refused"
+        );
     }
 }
 

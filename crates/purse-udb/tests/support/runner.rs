@@ -276,6 +276,7 @@ pub const SUPPORTED: &[&str] = &[
     "wallet.imported_addresses",
     "wallet.new_change_address",
     "wallet.sync_last_returned_address",
+    "wallet.add_transaction",
 ];
 
 /// The `@exporter` meta of this runner's exports.

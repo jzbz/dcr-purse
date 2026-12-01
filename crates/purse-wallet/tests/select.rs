@@ -876,13 +876,15 @@ fn eligibility_follows_go_s_rules() {
             };
             world.set_locks(&locked);
             let w = &world.w;
+            let held = w.hold_outpoints();
             let got = w
                 .store()
                 .view(|tx| -> Result<_, AnyError> {
                     let mut r = tx;
-                    w.find_eligible_outputs(&mut r, q.account, q.min_conf, q.cur)
+                    w.find_eligible_outputs(&mut r, &held, q.account, q.min_conf, q.cur)
                 })
                 .expect("find_eligible_outputs");
+            drop(held);
             let want: Vec<(Hash, u32)> = world
                 .listing()
                 .into_iter()
@@ -972,10 +974,12 @@ fn amount_selection_is_go_s_loop_draw_for_draw() {
             let mut ours = Prng::from_seed(key);
             let mut twin = Prng::from_seed(key);
             let w = &world.w;
+            let held = w.hold_outpoints();
             let got = w.store().view(|tx| -> Result<_, AnyError> {
                 let mut r = tx;
                 Ok(w.find_eligible_outputs_amount(
                     &mut r,
+                    &held,
                     q.account,
                     q.min_conf,
                     Amount(amount),
@@ -985,6 +989,7 @@ fn amount_selection_is_go_s_loop_draw_for_draw() {
                     &mut prng_source(&mut ours),
                 ))
             });
+            drop(held);
             let got = got.expect("the store");
             let (want, phase) = model_amount(&world, q, amount, max_results, &locked, &mut twin);
             *phases.entry(phase).or_default() += 1;
@@ -1290,12 +1295,14 @@ impl Four {
             drawn: 0,
         };
         let w = &self.world.w;
+        let held = w.hold_outpoints();
         let got = w
             .store()
             .view(|tx| -> Result<_, AnyError> {
                 let mut r = tx;
                 Ok(w.find_eligible_outputs_amount(
                     &mut r,
+                    &held,
                     0,
                     min_conf,
                     Amount(amount),
@@ -1540,13 +1547,14 @@ fn an_outpoint_listed_twice_is_taken_twice() {
         "both unmined"
     );
     // The main chain tip is block 1 after the rollback.
+    let held = w.hold_outpoints();
     let found = w
         .store()
         .view(|tx| -> Result<_, AnyError> {
             let mut r = tx;
             Ok((
-                w.find_eligible_outputs(&mut r, 0, 0, 1)?,
-                w.find_eligible_outputs(&mut r, 0, 1, 1)?,
+                w.find_eligible_outputs(&mut r, &held, 0, 0, 1)?,
+                w.find_eligible_outputs(&mut r, &held, 0, 1, 1)?,
             ))
         })
         .expect("find_eligible_outputs");
@@ -1560,6 +1568,7 @@ fn an_outpoint_listed_twice_is_taken_twice() {
                 let mut r = tx;
                 w.find_eligible_outputs_amount(
                     &mut r,
+                    &held,
                     0,
                     0,
                     Amount(amount),
@@ -1577,6 +1586,7 @@ fn an_outpoint_listed_twice_is_taken_twice() {
         let mut r = tx;
         Ok(w.find_eligible_outputs_amount(
             &mut r,
+            &held,
             0,
             0,
             Amount(10_001),
@@ -1592,6 +1602,7 @@ fn an_outpoint_listed_twice_is_taken_twice() {
             .expect_err("10,001 atoms out of reach")
             .is_kind(Kind::InsufficientBalance)
     );
+    drop(held);
     let mut p = Prng::from_seed([0; 32]);
     let reserved = w
         .reserve_outputs_for_amount(0, Amount(6_000), 0, &mut prng_source(&mut p))

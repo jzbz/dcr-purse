@@ -1,0 +1,1659 @@
+{
+ "format": "purse-opscript 1",
+ "name": "wallet session: unmined transactions recorded through AddTransaction (mainnet)",
+ "setup": {
+  "network": "mainnet",
+  "seed": "7777777777777777777777777777777777777777777777777777777777777777",
+  "pubpass": "public",
+  "privpass": "private",
+  "rand": "7777777777777777777777777777777777777777777777777777777777777777",
+  "clock": 1796200000
+ },
+ "ops": [
+  {
+   "op": "mgr.unlock",
+   "pass": "private"
+  },
+  {
+   "op": "mgr.new_account",
+   "name": "second"
+  },
+  {
+   "op": "mgr.import_private_key",
+   "key": "0000000000000000000000000000000000000000000000000000000000000001",
+   "label": "k1"
+  },
+  {
+   "op": "mgr.import_private_key",
+   "key": "0000000000000000000000000000000000000000000000000000000000000002",
+   "label": "k2"
+  },
+  {
+   "op": "mgr.import_script",
+   "script": "52210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817982102c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee552ae",
+   "label": "ms12"
+  },
+  {
+   "op": "mgr.import_script",
+   "script": "512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f921025cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc52ae",
+   "label": "msforeign"
+  },
+  {
+   "op": "mgr.import_xpub_account",
+   "name": "watched",
+   "xpub": {
+    "seed": "7777777777777777777777777777777777777777777777777777777777777777",
+    "path": [
+     "44'",
+     "42'",
+     "5'"
+    ]
+   }
+  },
+  {
+   "op": "mgr.import_voting_account",
+   "name": "vote",
+   "pass": "v",
+   "xpriv": {
+    "seed": "7777777777777777777777777777777777777777777777777777777777777777",
+    "path": [
+     "44'",
+     "42'",
+     "7'"
+    ]
+   }
+  },
+  {
+   "op": "mgr.sync_account_to_addr_index",
+   "account": 0,
+   "index": 9,
+   "branch": 0
+  },
+  {
+   "op": "mgr.sync_account_to_addr_index",
+   "account": 0,
+   "index": 3,
+   "branch": 1
+  },
+  {
+   "op": "mgr.sync_account_to_addr_index",
+   "account": 1,
+   "index": 4,
+   "branch": 0
+  },
+  {
+   "op": "mgr.sync_account_to_addr_index",
+   "account": 1,
+   "index": 2,
+   "branch": 1
+  },
+  {
+   "op": "mgr.sync_account_to_addr_index",
+   "account": 2147483648,
+   "index": 3,
+   "branch": 0
+  },
+  {
+   "op": "mgr.sync_account_to_addr_index",
+   "account": 2147483649,
+   "index": 2,
+   "branch": 0
+  },
+  {
+   "op": "mgr.lock"
+  },
+  {
+   "op": "store.extend_main_chain",
+   "label": "b1"
+  },
+  {
+   "op": "tx.build",
+   "label": "fund",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "index": 0
+     },
+     "value": 9000000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 100000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 0
+     }
+    },
+    {
+     "value": 200000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 1
+     }
+    },
+    {
+     "value": 300000,
+     "pay": {
+      "acct": 1,
+      "branch": 0,
+      "index": 0
+     }
+    },
+    {
+     "value": 400000,
+     "pay": {
+      "ref": "ms12"
+     }
+    },
+    {
+     "value": 500000,
+     "pay": {
+      "ref": "k1"
+     }
+    },
+    {
+     "value": 600000,
+     "pay": {
+      "acct": 0,
+      "branch": 1,
+      "index": 0
+     }
+    }
+   ]
+  },
+  {
+   "op": "store.insert_mined_tx",
+   "tx": "fund",
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 0,
+   "account": 0,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 1,
+   "account": 0,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 2,
+   "account": 1,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 3,
+   "account": 2147483647,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 4,
+   "account": 2147483647,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 5,
+   "account": 0,
+   "block": "b1",
+   "change": true
+  },
+  {
+   "op": "store.add_multisig_out",
+   "tx": "fund",
+   "index": 3,
+   "block": "b1"
+  },
+  {
+   "op": "tx.build",
+   "label": "msofund",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+      "index": 0
+     },
+     "value": 80000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 70000,
+     "pay": {
+      "ref": "ms12"
+     }
+    }
+   ]
+  },
+  {
+   "op": "store.insert_mined_tx",
+   "tx": "msofund",
+   "block": "b1"
+  },
+  {
+   "op": "store.add_multisig_out",
+   "tx": "msofund",
+   "index": 0,
+   "block": "b1"
+  },
+  {
+   "op": "tx.build",
+   "label": "msospend",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "msofund",
+      "index": 0
+     },
+     "value": 70000,
+     "script": "4730303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030304752210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817982102c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee552ae"
+    }
+   ],
+   "outputs": [
+    {
+     "value": 69000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ]
+  },
+  {
+   "op": "store.insert_mined_tx",
+   "tx": "msospend",
+   "block": "b1"
+  },
+  {
+   "op": "store.spend_multisig_out",
+   "outpoint": {
+    "tx": "msofund",
+    "index": 0
+   },
+   "spender": "msospend",
+   "index": 0
+  },
+  {
+   "op": "tx.build",
+   "label": "msofund2",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+      "index": 0
+     },
+     "value": 90000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 80000,
+     "pay": {
+      "ref": "ms12"
+     }
+    }
+   ]
+  },
+  {
+   "op": "store.insert_mined_tx",
+   "tx": "msofund2",
+   "block": "b1"
+  },
+  {
+   "op": "store.add_multisig_out",
+   "tx": "msofund2",
+   "index": 0,
+   "block": "b1"
+  },
+  {
+   "op": "tx.build",
+   "label": "tick",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+      "index": 0
+     },
+     "value": 2200
+    }
+   ],
+   "outputs": [
+    {
+     "value": 2000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 2
+     },
+     "tag": "sstx"
+    },
+    {
+     "value": 0,
+     "commitment": {
+      "pay": {
+       "acct": 0,
+       "branch": 0,
+       "index": 2
+      },
+      "amount": 2200
+     }
+    },
+    {
+     "value": 0,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 2
+     },
+     "tag": "sstxchange"
+    }
+   ]
+  },
+  {
+   "op": "store.insert_mined_tx",
+   "tx": "tick",
+   "block": "b1"
+  },
+  {
+   "op": "store.add_ticket_commitment",
+   "tx": "tick",
+   "index": 1,
+   "account": 0
+  },
+  {
+   "op": "tx.build",
+   "label": "tick2",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4",
+      "index": 0
+     },
+     "value": 2200
+    }
+   ],
+   "outputs": [
+    {
+     "value": 2000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 3
+     },
+     "tag": "sstx"
+    },
+    {
+     "value": 0,
+     "commitment": {
+      "pay": {
+       "acct": 0,
+       "branch": 0,
+       "index": 3
+      },
+      "amount": 2200
+     }
+    },
+    {
+     "value": 0,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 3
+     },
+     "tag": "sstxchange"
+    }
+   ]
+  },
+  {
+   "op": "store.insert_mined_tx",
+   "tx": "tick2",
+   "block": "b1"
+  },
+  {
+   "op": "store.add_ticket_commitment",
+   "tx": "tick2",
+   "index": 1,
+   "account": 0
+  },
+  {
+   "op": "store.extend_main_chain",
+   "count": 3
+  },
+  {
+   "op": "store.extend_main_chain",
+   "label": "bt"
+  },
+  {
+   "op": "store.update_processed_txs_block_marker",
+   "block": "bt"
+  },
+  {
+   "op": "tx.build",
+   "label": "u1",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+      "index": 0
+     },
+     "value": 5000000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 1000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 5
+     }
+    },
+    {
+     "value": 1100,
+     "pay": {
+      "acct": 0,
+      "branch": 1,
+      "index": 2
+     }
+    },
+    {
+     "value": 1200,
+     "pay": {
+      "acct": 1,
+      "branch": 0,
+      "index": 3
+     }
+    },
+    {
+     "value": 1300,
+     "pay": {
+      "ref": "k2"
+     }
+    },
+    {
+     "value": 1400,
+     "pay": {
+      "ref": "ms12"
+     }
+    },
+    {
+     "value": 1500,
+     "pay": {
+      "acct": 2147483648,
+      "branch": 0,
+      "index": 1
+     }
+    },
+    {
+     "value": 1600,
+     "pay": {
+      "acct": 2147483649,
+      "branch": 0,
+      "index": 0
+     }
+    },
+    {
+     "value": 0,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 6
+     }
+    },
+    {
+     "value": 0,
+     "opreturn": "0102"
+    },
+    {
+     "value": 1700,
+     "script": "76a914abababababababababababababababababababab88ac"
+    },
+    {
+     "value": 1800,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 9
+     },
+     "tag": "sstxchange"
+    },
+    {
+     "value": 1900,
+     "script": "51210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817982102c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee552ae"
+    },
+    {
+     "value": 2000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 12
+     }
+    },
+    {
+     "value": 2100,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 40
+     }
+    },
+    {
+     "value": 2200,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 13
+     },
+     "tag": "ssgen"
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "ulock",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",
+      "index": 0
+     },
+     "value": 10000
+    },
+    {
+     "prev": {
+      "tx": "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",
+      "index": 1
+     },
+     "value": 10000
+    },
+    {
+     "prev": {
+      "tx": "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",
+      "index": 2
+     },
+     "value": 10000,
+     "script": "47303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303047512102e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd1321022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe452ae"
+    }
+   ],
+   "outputs": [
+    {
+     "value": 29000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 7
+     }
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "sspend",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "fund",
+      "index": 0
+     },
+     "value": 100000
+    },
+    {
+     "prev": {
+      "tx": "fund",
+      "index": 2
+     },
+     "value": 300000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 390000,
+     "pay": {
+      "acct": 0,
+      "branch": 1,
+      "index": 1
+     }
+    },
+    {
+     "value": 9000,
+     "script": "76a914abababababababababababababababababababab88ac"
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "sbad",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3",
+      "index": 0
+     },
+     "value": 1000
+    },
+    {
+     "prev": {
+      "tx": "fund",
+      "index": 1
+     },
+     "value": 200000,
+     "script": "51"
+    }
+   ],
+   "outputs": [
+    {
+     "value": 200000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 8
+     }
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "stree",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "fund",
+      "index": 1,
+      "tree": 1
+     },
+     "value": 200000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 199000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 8
+     }
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "sms",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "fund",
+      "index": 3
+     },
+     "value": 400000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 399000,
+     "pay": {
+      "ref": "k1"
+     }
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "smsu",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "u1",
+      "index": 4
+     },
+     "value": 1400
+    },
+    {
+     "prev": {
+      "tx": "u1",
+      "index": 0
+     },
+     "value": 1000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 2000,
+     "pay": {
+      "acct": 1,
+      "branch": 1,
+      "index": 0
+     }
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "p2sh",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4",
+      "index": 0
+     },
+     "value": 5000,
+     "script": "4730303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030304751210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179821022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe452ae"
+    },
+    {
+     "prev": {
+      "tx": "f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4",
+      "index": 1
+     },
+     "value": 5000,
+     "script": "47512103d9a85828ed47c159d459e31911676b60db0fb970c278a0bb1765de78264cae6821022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe452ae"
+    },
+    {
+     "prev": {
+      "tx": "f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4",
+      "index": 2
+     },
+     "value": 5000,
+     "script": "473030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030475121022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4210346530dc4851dff135bbbeed1b6e032c9b79fd4e53ae4c0ce1774cdc25acd20c952ae"
+    },
+    {
+     "prev": {
+      "tx": "f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4",
+      "index": 3
+     },
+     "value": 5000,
+     "script": "47303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303047512102e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd1321022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe452ae"
+    },
+    {
+     "prev": {
+      "tx": "f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4",
+      "index": 4
+     },
+     "value": 5000,
+     "script": "4730303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030304752210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817982102c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee552ae"
+    }
+   ],
+   "outputs": [
+    {
+     "value": 24000,
+     "pay": {
+      "p2sh": "51210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179821022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe452ae"
+     }
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "dbl",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5",
+      "index": 0
+     },
+     "value": 1000
+    },
+    {
+     "prev": {
+      "tx": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+      "index": 0
+     },
+     "value": 5000000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 4000000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 4
+     }
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "q802",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6",
+      "index": 0
+     },
+     "value": 1000,
+     "script": "47303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303047512102e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd1321022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe452ae"
+    },
+    {
+     "prev": {
+      "tx": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6",
+      "index": 1
+     },
+     "value": 1000,
+     "script": "47303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303047512102c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee52102e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd1352ae"
+    },
+    {
+     "prev": {
+      "tx": "msofund",
+      "index": 0
+     },
+     "value": 70000,
+     "script": "4730303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030304752210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817982102c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee552ae"
+    }
+   ],
+   "outputs": [
+    {
+     "value": 70000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 8
+     }
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "utk",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7",
+      "index": 0
+     },
+     "value": 2200
+    },
+    {
+     "prev": {
+      "tx": "f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7",
+      "index": 1
+     },
+     "value": 1100
+    }
+   ],
+   "outputs": [
+    {
+     "value": 3000,
+     "pay": {
+      "acct": 1,
+      "branch": 0,
+      "index": 1
+     },
+     "tag": "sstx"
+    },
+    {
+     "value": 0,
+     "commitment": {
+      "pay": {
+       "acct": 1,
+       "branch": 0,
+       "index": 1
+      },
+      "amount": 2200
+     }
+    },
+    {
+     "value": 0,
+     "pay": {
+      "acct": 1,
+      "branch": 1,
+      "index": 1
+     },
+     "tag": "sstxchange"
+    },
+    {
+     "value": 0,
+     "commitment": {
+      "pay": {
+       "ref": "k2"
+      },
+      "amount": 1100
+     }
+    },
+    {
+     "value": 100,
+     "pay": {
+      "acct": 1,
+      "branch": 1,
+      "index": 2
+     },
+     "tag": "sstxchange"
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "utk2",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8",
+      "index": 0
+     },
+     "value": 2200
+    }
+   ],
+   "outputs": [
+    {
+     "value": 2000,
+     "script": "ba76a914abababababababababababababababababababab88ac"
+    },
+    {
+     "value": 0,
+     "commitment": {
+      "pay": {
+       "acct": 2147483648,
+       "branch": 0,
+       "index": 2
+      },
+      "amount": 2200
+     }
+    },
+    {
+     "value": 0,
+     "script": "bd76a914abababababababababababababababababababab88ac"
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "utkms",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "fafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafa",
+      "index": 0
+     },
+     "value": 3200
+    }
+   ],
+   "outputs": [
+    {
+     "value": 3000,
+     "pay": {
+      "ref": "ms12"
+     },
+     "tag": "sstx"
+    },
+    {
+     "value": 0,
+     "commitment": {
+      "pay": {
+       "acct": 0,
+       "branch": 0,
+       "index": 10
+      },
+      "amount": 3200
+     }
+    },
+    {
+     "value": 100,
+     "pay": {
+      "ref": "ms12"
+     },
+     "tag": "sstxchange"
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "vote",
+   "version": 1,
+   "inputs": [
+    {
+     "prev": "stakebase",
+     "value": 300
+    },
+    {
+     "prev": {
+      "tx": "tick",
+      "index": 0,
+      "tree": 1
+     },
+     "value": 2000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 0,
+     "voteblock": "bt"
+    },
+    {
+     "value": 0,
+     "votebits": "0100"
+    },
+    {
+     "value": 2300,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 14
+     },
+     "tag": "ssgen"
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "orphan",
+   "version": 1,
+   "inputs": [
+    {
+     "prev": "stakebase",
+     "value": 300
+    },
+    {
+     "prev": {
+      "tx": "tick2",
+      "index": 0,
+      "tree": 1
+     },
+     "value": 2000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 0,
+     "voteblock": "b1"
+    },
+    {
+     "value": 0,
+     "votebits": "0100"
+    },
+    {
+     "value": 2300,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 14
+     },
+     "tag": "ssgen"
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "revoke",
+   "version": 2,
+   "inputs": [
+    {
+     "prev": {
+      "tx": "tick2",
+      "index": 0,
+      "tree": 1
+     },
+     "value": 2000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 2000,
+     "pay": {
+      "acct": 0,
+      "branch": 1,
+      "index": 3
+     },
+     "tag": "ssrtx"
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "tspend",
+   "version": 3,
+   "expiry": 200,
+   "inputs": [
+    {
+     "prev": "stakebase",
+     "value": 5000,
+     "script": "4011111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798c2"
+    }
+   ],
+   "outputs": [
+    {
+     "value": 0,
+     "script": "6a202222222222222222222222222222222222222222222222222222222222222222"
+    },
+    {
+     "value": 5000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 11
+     },
+     "tag": "tgen"
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "u2",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9",
+      "index": 0
+     },
+     "value": 9000,
+     "script": "47303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303047512102e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179852ae"
+    }
+   ],
+   "outputs": [
+    {
+     "value": 3000,
+     "pay": {
+      "acct": 1,
+      "branch": 0,
+      "index": 4
+     }
+    },
+    {
+     "value": 3000,
+     "pay": {
+      "acct": 0,
+      "branch": 1,
+      "index": 3
+     }
+    },
+    {
+     "value": 2000,
+     "pay": {
+      "ref": "k1"
+     }
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "msidx",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+      "index": 0
+     },
+     "value": 9000
+    },
+    {
+     "prev": {
+      "tx": "msofund2",
+      "index": 0
+     },
+     "value": 80000,
+     "script": "4730303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030304752210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817982102c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee552ae"
+    }
+   ],
+   "outputs": [
+    {
+     "value": 88000,
+     "pay": {
+      "p2sh": "512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f921025cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc52ae"
+     }
+    }
+   ]
+  },
+  {
+   "op": "wallet.open",
+   "gap_limit": 5,
+   "backend": "recording"
+  },
+  {
+   "op": "wallet.load_active_data_filters"
+  },
+  {
+   "op": "wallet.backend_filter_loads"
+  },
+  {
+   "op": "wallet.lock_outpoint",
+   "outpoint": {
+    "tx": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "u1"
+  },
+  {
+   "op": "wallet.locked_outpoint",
+   "outpoint": {
+    "tx": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 1
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "ref": "k2"
+   }
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "u1"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "fund"
+  },
+  {
+   "op": "wallet.backend_filter_loads"
+  },
+  {
+   "op": "rt.checkpoint",
+   "name": "u1"
+  },
+  {
+   "op": "wallet.lock_outpoint",
+   "outpoint": {
+    "tx": "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.lock_outpoint",
+   "outpoint": {
+    "tx": "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",
+    "index": 2
+   }
+  },
+  {
+   "op": "wallet.lock_outpoint",
+   "outpoint": {
+    "tx": "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",
+    "index": 3
+   }
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "ulock"
+  },
+  {
+   "op": "wallet.locked_outpoints"
+  },
+  {
+   "op": "wallet.lock_outpoint",
+   "outpoint": {
+    "tx": "fund",
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.lock_outpoint",
+   "outpoint": {
+    "tx": "fund",
+    "index": 1
+   }
+  },
+  {
+   "op": "wallet.lock_outpoint",
+   "outpoint": {
+    "tx": "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3",
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "sbad"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "stree"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "sspend"
+  },
+  {
+   "op": "wallet.locked_outpoints"
+  },
+  {
+   "op": "wallet.unlock",
+   "pass": "private"
+  },
+  {
+   "op": "wallet.sign_transaction",
+   "tx": "sspend",
+   "label": "sspend_signed"
+  },
+  {
+   "op": "wallet.sign_transaction",
+   "tx": "sms",
+   "label": "sms_signed"
+  },
+  {
+   "op": "wallet.sign_transaction",
+   "tx": "smsu",
+   "label": "smsu_signed"
+  },
+  {
+   "op": "wallet.lock"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "sspend_signed"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "sms_signed"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "smsu_signed"
+  },
+  {
+   "op": "wallet.locked_outpoints"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "sspend_signed"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "p2sh"
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "p2sh": "51210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179821022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe452ae"
+   }
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "p2sh": "512103d9a85828ed47c159d459e31911676b60db0fb970c278a0bb1765de78264cae6821022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe452ae"
+   }
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "p2sh": "5121022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4210346530dc4851dff135bbbeed1b6e032c9b79fd4e53ae4c0ce1774cdc25acd20c952ae"
+   }
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "p2sh": "512102e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd1321022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe452ae"
+   }
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 1
+  },
+  {
+   "op": "wallet.imported_addresses",
+   "account": "imported"
+  },
+  {
+   "op": "wallet.backend_filter_loads"
+  },
+  {
+   "op": "wallet.lock_outpoint",
+   "outpoint": {
+    "tx": "f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5",
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "dbl"
+  },
+  {
+   "op": "wallet.locked_outpoint",
+   "outpoint": {
+    "tx": "f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5",
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.lock_outpoint",
+   "outpoint": {
+    "tx": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6",
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "q802"
+  },
+  {
+   "op": "wallet.locked_outpoint",
+   "outpoint": {
+    "tx": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6",
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "p2sh": "512102c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee52102e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd1352ae"
+   }
+  },
+  {
+   "op": "wallet.backend_filter_loads"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "msidx"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "utk"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "utk2"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "utkms"
+  },
+  {
+   "op": "wallet.lock_outpoint",
+   "outpoint": {
+    "tx": "tick",
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.lock_outpoint",
+   "outpoint": {
+    "tx": "tick2",
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "orphan"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "vote"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "revoke"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "tspend"
+  },
+  {
+   "op": "wallet.locked_outpoints"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.backend_filter_loads"
+  },
+  {
+   "op": "rt.checkpoint",
+   "name": "stake"
+  },
+  {
+   "op": "wallet.close"
+  },
+  {
+   "op": "store.insert_mem_pool_tx",
+   "tx": "tspend"
+  },
+  {
+   "op": "wallet.open"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "u2"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "u2"
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "p2sh": "512102e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179852ae"
+   }
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 1
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "tspend"
+  },
+  {
+   "op": "wallet.close"
+  },
+  {
+   "op": "store.extend_main_chain",
+   "count": 1
+  },
+  {
+   "op": "wallet.open"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "vote"
+  },
+  {
+   "op": "wallet.close"
+  },
+  {
+   "op": "store.unmined_tx_hashes"
+  },
+  {
+   "op": "store.tx_details",
+   "tx": "u1"
+  },
+  {
+   "op": "store.tx_details",
+   "tx": "ulock"
+  },
+  {
+   "op": "store.tx_details",
+   "tx": "sspend_signed"
+  },
+  {
+   "op": "store.tx_details",
+   "tx": "sms_signed"
+  },
+  {
+   "op": "store.tx_details",
+   "tx": "smsu_signed"
+  },
+  {
+   "op": "store.tx_details",
+   "tx": "p2sh"
+  },
+  {
+   "op": "store.tx_details",
+   "tx": "utk"
+  },
+  {
+   "op": "store.tx_details",
+   "tx": "utkms"
+  },
+  {
+   "op": "store.tx_details",
+   "tx": "vote"
+  },
+  {
+   "op": "store.tx_details",
+   "tx": "revoke"
+  },
+  {
+   "op": "store.get_multisig_output",
+   "outpoint": {
+    "tx": "fund",
+    "index": 3
+   }
+  },
+  {
+   "op": "store.get_multisig_output",
+   "outpoint": {
+    "tx": "u1",
+    "index": 4
+   }
+  },
+  {
+   "op": "store.get_multisig_output",
+   "outpoint": {
+    "tx": "utkms",
+    "index": 0
+   }
+  },
+  {
+   "op": "store.get_multisig_output",
+   "outpoint": {
+    "tx": "utkms",
+    "index": 2
+   }
+  },
+  {
+   "op": "store.tx_details",
+   "tx": "msidx"
+  },
+  {
+   "op": "store.get_multisig_output",
+   "outpoint": {
+    "tx": "msidx",
+    "index": 0
+   }
+  },
+  {
+   "op": "store.get_multisig_output",
+   "outpoint": {
+    "tx": "msofund2",
+    "index": 0
+   }
+  },
+  {
+   "op": "store.account_balances",
+   "minconf": 0
+  }
+ ]
+}

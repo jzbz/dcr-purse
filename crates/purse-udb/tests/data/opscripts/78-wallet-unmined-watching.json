@@ -1,0 +1,305 @@
+{
+ "format": "purse-opscript 1",
+ "name": "wallet session on a watching-only wallet: unmined transactions recorded through AddTransaction",
+ "setup": {
+  "network": "simnet",
+  "xpub": {
+   "seed": "7878787878787878787878787878787878787878787878787878787878787878",
+   "path": [
+    "44'",
+    "115'",
+    "0'"
+   ]
+  },
+  "pubpass": "public",
+  "privpass": "",
+  "rand": "7878787878787878787878787878787878787878787878787878787878787878",
+  "clock": 1796200000
+ },
+ "ops": [
+  {
+   "op": "mgr.import_public_key",
+   "pubkey": "02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+   "label": "p3"
+  },
+  {
+   "op": "mgr.import_script",
+   "script": "512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f921022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe452ae",
+   "label": "ms35"
+  },
+  {
+   "op": "mgr.import_voting_account",
+   "name": "vote",
+   "pass": "votepass",
+   "xpriv": {
+    "seed": "7878787878787878787878787878787878787878787878787878787878787878",
+    "path": [
+     "44'",
+     "115'",
+     "3'"
+    ]
+   }
+  },
+  {
+   "op": "mgr.sync_account_to_addr_index",
+   "account": 0,
+   "index": 4,
+   "branch": 0
+  },
+  {
+   "op": "mgr.sync_account_to_addr_index",
+   "account": 0,
+   "index": 2,
+   "branch": 1
+  },
+  {
+   "op": "mgr.sync_account_to_addr_index",
+   "account": 2147483648,
+   "index": 1,
+   "branch": 0
+  },
+  {
+   "op": "store.extend_main_chain",
+   "label": "b1"
+  },
+  {
+   "op": "tx.build",
+   "label": "fund",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+      "index": 0
+     },
+     "value": 900000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 100000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 0
+     }
+    },
+    {
+     "value": 200000,
+     "pay": {
+      "ref": "p3"
+     }
+    }
+   ]
+  },
+  {
+   "op": "store.insert_mined_tx",
+   "tx": "fund",
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 0,
+   "account": 0,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 1,
+   "account": 2147483647,
+   "block": "b1"
+  },
+  {
+   "op": "store.extend_main_chain",
+   "count": 2
+  },
+  {
+   "op": "tx.build",
+   "label": "w1",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "index": 0
+     },
+     "value": 50000,
+     "script": "473030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030475121022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe421030e7d6d17d6ad6f0c84850a97ca060aa601face578ec51f170d7f0533c2bcca0252ae"
+    },
+    {
+     "prev": {
+      "tx": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "index": 1
+     },
+     "value": 50000,
+     "script": "47303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303047512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f92102e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd1352ae"
+    }
+   ],
+   "outputs": [
+    {
+     "value": 1000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 3
+     }
+    },
+    {
+     "value": 2000,
+     "pay": {
+      "acct": 0,
+      "branch": 1,
+      "index": 0
+     }
+    },
+    {
+     "value": 3000,
+     "pay": {
+      "ref": "p3"
+     }
+    },
+    {
+     "value": 4000,
+     "pay": {
+      "ref": "ms35"
+     }
+    },
+    {
+     "value": 5000,
+     "pay": {
+      "acct": 2147483648,
+      "branch": 0,
+      "index": 0
+     }
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "wspend0",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "fund",
+      "index": 0
+     },
+     "value": 100000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 99000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 4
+     }
+    }
+   ]
+  },
+  {
+   "op": "tx.build",
+   "label": "wspend1",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "fund",
+      "index": 1
+     },
+     "value": 200000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 199000,
+     "pay": {
+      "acct": 0,
+      "branch": 1,
+      "index": 1
+     }
+    }
+   ]
+  },
+  {
+   "op": "wallet.open",
+   "backend": "recording"
+  },
+  {
+   "op": "wallet.watching_only"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "w1"
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "p2sh": "5121022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe421030e7d6d17d6ad6f0c84850a97ca060aa601face578ec51f170d7f0533c2bcca0252ae"
+   }
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "p2sh": "512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f92102e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd1352ae"
+   }
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.lock_outpoint",
+   "outpoint": {
+    "tx": "fund",
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.lock_outpoint",
+   "outpoint": {
+    "tx": "fund",
+    "index": 1
+   }
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "wspend0"
+  },
+  {
+   "op": "wallet.sign_transaction",
+   "tx": "wspend0",
+   "label": "wspend0_signed"
+  },
+  {
+   "op": "wallet.sign_transaction",
+   "tx": "wspend1",
+   "label": "wspend1_signed",
+   "keys": [
+    {
+     "key": "0000000000000000000000000000000000000000000000000000000000000003",
+     "scheme": 0
+    }
+   ]
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "wspend1_signed"
+  },
+  {
+   "op": "wallet.locked_outpoints"
+  },
+  {
+   "op": "wallet.backend_filter_loads"
+  },
+  {
+   "op": "wallet.close"
+  },
+  {
+   "op": "store.unmined_tx_hashes"
+  },
+  {
+   "op": "store.account_balances",
+   "minconf": 0
+  }
+ ]
+}

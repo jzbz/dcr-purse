@@ -27,6 +27,7 @@ use purse_udb::txstore::TxStore;
 use crate::addresses::{Buffers, load_buffers};
 use crate::lock::{LockLog, LockState, Timeout};
 use crate::network::NetworkBackend;
+use crate::notify::NotificationSink;
 
 /// The options [`Wallet::open`] takes from dcrwallet's `Config`
 /// (`wallet/wallet.go:183-204`) at this stage of the port.
@@ -70,6 +71,39 @@ pub struct LockedOutpoint {
     pub tree: i8,
 }
 
+/// The outpoint lock set, held: Go's `lockedOutpointMu` locked, released
+/// when this is dropped. [`Wallet::hold_outpoints`] takes it.
+///
+/// Go's `findEligibleOutputs` and `findEligibleOutputsAmount` read
+/// `w.lockedOutpoints` without locking it, their callers holding the
+/// mutex from before their database transaction begins
+/// (`wallet/createtx.go:92-97`, `:1670-1729`);
+/// [`Wallet::find_eligible_outputs`] and
+/// [`Wallet::find_eligible_outputs_amount`] take this as Go's functions
+/// take that precondition.
+pub struct HeldOutpoints<'a> {
+    set: MutexGuard<'a, HashSet<(Hash, u32)>>,
+}
+
+impl HeldOutpoints<'_> {
+    /// Whether the outpoint `hash:index`, of either tree, is locked.
+    pub fn contains(&self, hash: &Hash, index: u32) -> bool {
+        self.set.contains(&(*hash, index))
+    }
+
+    pub(crate) fn set(&self) -> &HashSet<(Hash, u32)> {
+        &self.set
+    }
+}
+
+impl std::fmt::Debug for HeldOutpoints<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldOutpoints")
+            .field("len", &self.set.len())
+            .finish()
+    }
+}
+
 /// dcrwallet's `Wallet` (`wallet/wallet.go:99-178`): the address manager
 /// and the transaction store over the wallet's store, the chain
 /// parameters, the configuration, the passphrase lock state, the relay
@@ -96,6 +130,14 @@ pub struct Wallet {
     /// Go's `lockedOutpoints` under `lockedOutpointMu`: the key is the
     /// hash and index, the tree ignored (`wallet/wallet.go:94-97`).
     locked_outpoints: Mutex<HashSet<(Hash, u32)>>,
+    /// Go's `recentlyPublished` under `recentlyPublishedMu`: the hashes of
+    /// transactions the wallet published itself, which
+    /// [`Wallet::add_transaction`] skips. Nothing publishes yet (slice P6
+    /// fills it), so it stays empty.
+    recently_published: Mutex<HashSet<Hash>>,
+    /// The receiver of the notifications Go's `NotificationServer` sends
+    /// (OQ2 (a)); none until one is set.
+    notification_sink: Mutex<Option<Arc<dyn NotificationSink>>>,
     /// Go's `addressBuffers` under `addressBuffersMu`. Taken after the
     /// store's write transaction wherever both are held (QK-0255).
     pub(crate) address_buffers: Mutex<Buffers>,
@@ -291,6 +333,8 @@ impl Wallet {
             relay_fee: AtomicI64::new(cfg.relay_fee.0),
             network_backend: Mutex::new(None),
             locked_outpoints: Mutex::new(HashSet::new()),
+            recently_published: Mutex::new(HashSet::new()),
+            notification_sink: Mutex::new(None),
             address_buffers: Mutex::new(buffers),
         })
     }
@@ -376,6 +420,32 @@ impl Wallet {
     /// it, as the syncers pass nil when they stop.
     pub fn set_network_backend(&self, n: Option<Arc<dyn NetworkBackend>>) {
         *self.backend_slot() = n;
+    }
+
+    /// Sets the receiver of the notifications the wallet sends (Go's
+    /// `NotificationServer`, OQ2 (a)); `None` removes it. Without one,
+    /// nothing is sent, as Go's server sends nothing without subscribers.
+    /// See [`NotificationSink`] for when it is called.
+    pub fn set_notification_sink(&self, sink: Option<Arc<dyn NotificationSink>>) {
+        *self
+            .notification_sink
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = sink;
+    }
+
+    pub(crate) fn notification_sink(&self) -> Option<Arc<dyn NotificationSink>> {
+        self.notification_sink
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether `hash` is in Go's `recentlyPublished` set.
+    pub(crate) fn recently_published(&self, hash: &Hash) -> bool {
+        self.recently_published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(hash)
     }
 
     /// Sets the hook that receives the lock state's log messages
@@ -499,6 +569,30 @@ impl Wallet {
         self.locked_outpoints
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the outpoint lock set and holds it until the returned value
+    /// is dropped: Go's `lockedOutpointMu.Lock()`, for
+    /// [`find_eligible_outputs`](Self::find_eligible_outputs) and
+    /// [`find_eligible_outputs_amount`](Self::find_eligible_outputs_amount).
+    ///
+    /// Take it before beginning the store transaction those read through,
+    /// as Go's callers lock the mutex before `walletdb.View` or
+    /// `walletdb.Update`: [`add_transaction`](Self::add_transaction) holds
+    /// the set while it waits for the store's write lock, so taking the set
+    /// inside a write transaction (a [`Store::update`] closure) can
+    /// deadlock against it. While it is held, every method of this wallet
+    /// that takes the set waits: the outpoint locks and their readers,
+    /// [`add_transaction`](Self::add_transaction),
+    /// [`reserve_outputs`](Self::reserve_outputs),
+    /// [`reserve_outputs_for_amount`](Self::reserve_outputs_for_amount),
+    /// [`select_inputs`](Self::select_inputs) and
+    /// [`load_active_data_filters`](Self::load_active_data_filters); one
+    /// called from the holding thread deadlocks, as Go's mutex does.
+    pub fn hold_outpoints(&self) -> HeldOutpoints<'_> {
+        HeldOutpoints {
+            set: self.outpoints(),
+        }
     }
 
     /// Go's `LockedOutpoint` (`wallet/wallet.go:4250-4257`): whether the

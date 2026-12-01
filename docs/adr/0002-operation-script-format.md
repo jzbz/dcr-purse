@@ -279,6 +279,7 @@ arguments (`?` optional). Results are in section 4.
 | `wallet.locked_outpoints` | account? (an account name; default `""`) |
 | `wallet.select_inputs` | target, account, minconf, rand? (addendum "The wallet's input selection") |
 | `wallet.reserve_outputs_for_amount` | account, amount, minconf, rand? (same addendum) |
+| `wallet.add_transaction` | tx (a transaction label; addendum "The wallet's unmined record path") |
 | `wallet.close` | — (top level only) |
 | `rt.clock_set` / `rt.clock_advance` | unix / seconds |
 | `rt.checkpoint` | name (not `final`; top level only) |
@@ -1841,3 +1842,156 @@ whose selection scripts `65` to `68` come before these:
 with `20-wallet-sign` and `21-wallet-select` in the corpus,
 `go_corpus_scripts_match_go` runs 19 of the 21 scripts whole, 888
 records, with the 16 records before `12-policies`' refused operation.)*
+
+## Addendum, 2026-11-30 — The wallet's unmined record path
+
+Brief Phase 4's slice P4 (OQ2 (a) of
+[PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md): `purse-wallet`'s
+`unmined.rs` and `notify.rs`) adds one session operation to both runners
+(`tools/oracle/cmd/oprunner/ops_wallet_unmined.go`; the Rust runner's
+`crates/purse-udb/tests/support/runner/walletops.rs`):
+
+- **`wallet.add_transaction`** {tx}: `Wallet.AddTransaction`
+  (`wallet/chainntfns.go:318-436`) on the wallet copy with the labelled
+  transaction (`tx.build`, `tx.raw`, or a `wallet.sign_transaction`
+  label) and a nil block hash, so the header-less branch of
+  `processTransactionRecord` (`:438-676`) runs: `InsertMemPoolTx`, the
+  lock set removals, the multisig signature scripts' imports with their
+  filter loads, `SpendMultisigOut`, `AddCredit` and `AddTicketCommitment`
+  with `markUsedAddress`, `AddMultisigOut`, `RedeemTicketCommitments`, the
+  unmined transaction notification, and after the commit `watchHDAddrs`
+  (not a first watch) and the outpoints' filter load. The Rust runner
+  calls `Wallet::add_transaction_received` with the injected clock, the
+  time Go's copy reads through `seam.Now()`, so the record's received
+  time is the same on both sides and the exports compare unmasked.
+
+Its record is the list of `LoadTxFilter` calls the recording backend took
+during the call, in the order and shape of
+`wallet.load_active_data_filters`' record (the addendum on the account
+passphrase and the transaction filter), or the empty list when the
+session has no backend, where Go's `AddTransaction` makes no call. A
+failing call's record is its error. The calls it made before failing (an
+imported script's load, which outlives the rolled-back transaction,
+QK-0802) and the calls of every successful one are reported again by the
+next `wallet.backend_filter_loads`, as that operation reports
+`wallet.load_active_data_filters`' calls. A transaction label the runner
+does not hold is a script fault on both sides. A transaction whose input
+names a negative tree, which `AddTransaction` refuses when it serializes
+the record, cannot be labelled (`tx.build` and `tx.raw` make the same
+record and fail first), so that refusal is tested in `purse-wallet` only
+(`an_unserializable_transaction_is_refused`).
+
+`watchHDAddrs` returns at once while the store's rescan point is behind
+the main chain tip (`wallet/wallet.go:892-900`); a script that wants its
+loads compared marks the tip processed first
+(`store.update_processed_txs_block_marker`), as scripts `74` to `77` do
+and `78` does not.
+
+**Notifications.** Go's runner registers no client with the wallet's
+notification server, so `notifyUnminedTransaction` returns before it
+reads anything (`wallet/notifications.go:235-238`) and no record can
+carry what Go would send. The Rust runner installs a `RecordingSink` at
+`wallet.open` and, after each `wallet.add_transaction`, holds what it
+received to Go's control flow, read from what Go reads before the
+notification: at most one notification, of the call's transaction, sent
+exactly when `processTransactionRecord` reaches its end
+(`wallet/chainntfns.go:658-664`). A call that succeeds sends none for an
+unmined treasury spend (`:334-338`), an orphan vote, whose voted block is
+not the main chain tip (`:351-359`), and a transaction recorded mined
+(`InsertMemPoolTx`'s `Exist`, `:450-455`), whatever the store held
+before (an orphan vote or a treasury spend the store already holds
+unmined sends none), and one for anything else, a transaction already
+unmined included (QK-0219). A call that fails before the notification
+sends none, the update rolled back; one that fails after it (the commit,
+or `watchHDAddrs`, `:423-427`) has sent one, and the runner tells it by
+the update having committed a transaction newly held unmined. The
+runner's calls cannot fail after the commit (a background context, a
+recording backend whose loads succeed); `purse-wallet`'s
+`a_failure_after_the_commit_has_notified` reaches that case with a
+cancelled context. No runner operation publishes, so Go's recently
+published set (`:327-332`) is empty. A breach is a runner fault. The
+notifications are compared with Go's with the notification server, in
+Phase 5.
+
+**Draws.** The path draws where an imported script is sealed: each
+multisig signature script whose script the wallet does not hold and one
+of whose keys it does is imported by `Manager.ImportScript`, which seals
+the script's hash under the public crypto key
+(`wallet/udb/addressmanager.go:1367`), a 24-byte nonce, also when the
+transaction then rolls back. Nothing else on the path draws:
+`wallet.open` has cached every account whose load would draw a hasher
+key. `check_wallet_draws` compares every count, and dcr-purse's equal
+Go's in every script below.
+
+**Tests.** Hand-written scripts `74-wallet-unmined` to
+`77-wallet-unmined-mainnet` (the same 160 operations on simnet, regnet,
+testnet3 and mainnet, each network's seed and coin type; two BIP0044
+accounts, two imported keys and their 2-of-2 multisig script, a 1-of-2
+multisig script of two foreign keys, an imported xpub account and an
+imported voting account): one session at
+gap limit 5 with the recording backend and a first watch, one with no
+backend, and one past a new tip; an unmined transaction paying every account kind, a change
+address, the imported keys and script, a bare multisig of both imported
+keys (QK-0801), stake-tagged outputs, a zero-value and a null-data output,
+a foreign output, and a child recorded only through an earlier output's
+sync and one never recorded (QK-0803); the same transaction again
+(QK-0219) and a mined one (`Exist`, nothing done); locked and unlocked
+foreign inputs, among them one with a foreign multisig signature script;
+owned outputs spent unsigned and on the wrong tree (`ScriptFailure`, the
+lock kept) and then signed with `wallet.sign_transaction` (the lock
+removed), the multisig output that is a credit and the one an unmined
+transaction recorded spent (`SpendMultisigOut`), and a mined one with
+no credit spent by a transaction's second input, whose index the
+multisig output keeps (`wallet/chainntfns.go:528-530`); a payment to the
+P2SH address of the imported script of foreign keys (credited to the
+imported account, and no multisig output, `store.get_multisig_output`
+answering `NotExist`: Go adds one only for a script with a key the
+address manager knows, `:610-634`); multisig signature
+scripts importing their scripts (an imported key's, a BIP0044 key's that
+marks its address used), a foreign one left alone and the imported 2-of-2
+kept; a double spend of an unmined transaction's input (`DoubleSpend`,
+the lock kept); QK-0802's rolled-back transaction (a multisig output a
+mined transaction spent); tickets committing to the wallet's addresses,
+to an imported key and to an imported xpub account, and one paying the
+imported 2-of-2 in its stake-tagged outputs (`StakeSubScriptType` makes
+them P2SH again for `AddMultisigOut`, `wallet/chainntfns.go:549-552`;
+both read back as multisig outputs of the stake tree); a vote on the tip,
+an orphan vote, a revocation (their inputs kept locked) and an unmined
+treasury spend; the treasury spend again once `store.insert_mem_pool_tx`
+has recorded it unmined, and the vote again past a new tip, an orphan
+the store holds unmined (both dropped, nothing notified); with the lock set, the branch cursors, the known
+addresses, the backend's loads, two checkpoints, and the store's
+unmined hashes, details, multisig outputs and balances read around them.
+`78-wallet-unmined-watching` (32 operations) runs on a watching-only
+wallet with the rescan point behind the tip: an imported public key and
+script, credits, multisig signature scripts importing a BIP0044 key's
+and the imported key's scripts, an owned output spent unsigned (refused;
+`wallet.sign_transaction` cannot sign it) and one signed with a supplied
+key. They run against Go by `hand_written_scripts_match_go` and are
+frozen with the corpus (`addrmgr_opvectors.txt`: 77 scripts and 7394
+result lines, and their final and checkpoint exports under
+`opvectors/`). The Phase 0 corpus script `21-wallet-select` gains a
+transaction built before its session and, at the session's end, a locked
+input, the transaction recorded twice and the lock read (100 operations),
+so that `corpus_covers_the_vocabulary` holds; `go_corpus_scripts_match_go`
+then runs 19 of the 21 scripts whole, 893 records, with the 16 records
+before `12-policies`' refused operation. Generated scripts
+(`crates/purse-udb/tests/support/unminedgen.rs`,
+`generated_wallet_unmined_scripts_match_go`,
+`PURSE_UDB_WALLET_UNMINED_SCRIPTS`, default 8; the four networks in
+turn, every fifth a watching-only wallet) draw transactions over foreign,
+mined and earlier unmined outpoints and four mined multisig outputs the
+store tracks with no credit (spent through a multisig signature script
+of the imported 2-of-2 at whichever input position the draw gives it,
+and in every script once at an input past the first), with drawn locks,
+signatures, multisig signature scripts, outputs (stake-tagged P2SH and
+P2SH of an imported multisig script of foreign keys among them) and
+repeats, with and without the backend and the first watch, and read the
+tracked multisig outputs and every P2SH output's after the session; the
+test requires, across eight scripts or more, a multisig output read back
+spent by an input other than the first and an output of the imported
+foreign script credited with no multisig output. They have no frozen
+set. The Go runner's
+own `TestWalletAddTransaction` (`ops_wallet_unmined_test.go`) checks the
+record, the lock removal, the repeat, the mined transaction, the session
+without a backend and the script faults without the Rust side.

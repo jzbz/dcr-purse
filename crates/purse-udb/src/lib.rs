@@ -643,7 +643,9 @@
 //!   `purse-wallet`'s recorded divergence; `19-wallet-lock`, the wallet
 //!   session's lock operations, joined the corpus on 2026-11-29, and
 //!   `20-wallet-sign`, its signing operations, and `21-wallet-select`, its
-//!   input selection operations, on 2026-11-30). The Rust runner refuses
+//!   input selection operations, on 2026-11-30; `21-wallet-select` also
+//!   runs the unmined record path's `wallet.add_transaction` since slice
+//!   P4). The Rust runner refuses
 //!   the other two, each named with the operation it refuses and the
 //!   reason (`tests/support/gocorpus.rs`, `SKIPPED`): the VSP host writers
 //!   and `NeedsMigration`, which are not ported (`12-policies`), and group

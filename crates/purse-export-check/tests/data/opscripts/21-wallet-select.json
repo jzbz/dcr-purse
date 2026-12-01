@@ -776,6 +776,41 @@
    "op": "store.unspent_output_count"
   },
   {
+   "op": "tx.build",
+   "label": "ua",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "2525252525252525252525252525252525252525252525252525252525252525",
+      "index": 0
+     },
+     "value": 9000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 4000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 8
+     }
+    },
+    {
+     "value": 3000,
+     "pay": {
+      "acct": 1,
+      "branch": 0,
+      "index": 3
+     }
+    },
+    {
+     "value": 1500,
+     "script": "512102f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f951ae"
+    }
+   ]
+  },
+  {
    "op": "wallet.open"
   },
   {
@@ -965,6 +1000,28 @@
   {
    "op": "wallet.locked_outpoints",
    "account": "*"
+  },
+  {
+   "op": "wallet.lock_outpoint",
+   "outpoint": {
+    "tx": "2525252525252525252525252525252525252525252525252525252525252525",
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "ua"
+  },
+  {
+   "op": "wallet.add_transaction",
+   "tx": "ua"
+  },
+  {
+   "op": "wallet.locked_outpoint",
+   "outpoint": {
+    "tx": "2525252525252525252525252525252525252525252525252525252525252525",
+    "index": 0
+   }
   },
   {
    "op": "wallet.close"

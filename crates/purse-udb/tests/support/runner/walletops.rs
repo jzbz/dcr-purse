@@ -64,6 +64,28 @@
 //! address forms that need no transaction; a derived key's reference is a
 //! script fault, as in Go's runner, whose session has no manager to derive
 //! it with.
+//!
+//! `wallet.add_transaction` (ADR-0002, addendum "The wallet's unmined
+//! record path"; Go's `ops_wallet_unmined.go`) records the labelled
+//! transaction through [`Wallet::add_transaction_received`] with the
+//! injected clock as its received time, as Go's copy reads `seam.Now()`,
+//! and returns the `LoadTxFilter` calls the recording backend took during
+//! the call in `wallet.load_active_data_filters`' order and shape (the
+//! empty list with no backend). The session's [`RecordingSink`] receives
+//! the unmined transaction notifications, which Go's runner, with no
+//! client on its notification server, does not build, so no record shows
+//! them (Phase 5 compares them); the runner holds them to Go's control
+//! flow instead, read from what Go reads before the notification: at most
+//! one notification, of the call's transaction, sent exactly when
+//! `processTransactionRecord` reaches its end. A call that succeeds sends
+//! none for an unmined treasury spend, an orphan vote (one the store
+//! already holds unmined too) and a transaction recorded mined, and one
+//! for anything else, a repeated unmined transaction included (QK-0219).
+//! A call that fails before the notification sends none; one that fails
+//! after it (the commit, `watchHDAddrs`) has sent one, which the runner
+//! tells by the update having committed a transaction newly held
+//! unmined. Not what the store holds afterwards: an orphan vote or a
+//! treasury spend recorded unmined earlier is held and sends nothing.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -75,8 +97,8 @@ use purse_testutil::hex;
 use purse_testutil::serde_json::{Value, json};
 use purse_udb::Manager;
 use purse_wallet::{
-    AccountKind, Config, Ctx, FilterLoad, GapPolicy, KnownAddress, LockEvent, ScriptedBackend,
-    Wallet, XpubAddress,
+    AccountKind, Config, Ctx, FilterLoad, GapPolicy, KnownAddress, LockEvent, Notification,
+    RecordingSink, ScriptedBackend, Wallet, XpubAddress,
 };
 
 use super::txops::{Stream, hs, outpoint_value};
@@ -117,6 +139,7 @@ pub const WALLET_OPS: &[&str] = &[
     "wallet.imported_addresses",
     "wallet.new_change_address",
     "wallet.sync_last_returned_address",
+    "wallet.add_transaction",
 ];
 
 /// Whether `name` is one of this module's operations.
@@ -140,6 +163,9 @@ pub struct Session {
     backend: Option<Arc<ScriptedBackend>>,
     /// The backend's calls `wallet.backend_filter_loads` has reported.
     reported: Vec<FilterLoad>,
+    /// The wallet's notification sink, which `wallet.add_transaction`
+    /// empties after each call to check what it was sent.
+    sink: Arc<RecordingSink>,
 }
 
 /// The calls of `after` that `before` does not hold, as multisets (the
@@ -334,12 +360,15 @@ impl Runner {
             if let Some(b) = &backend {
                 wallet.set_network_backend(Some(Arc::clone(b) as _));
             }
+            let sink = Arc::new(RecordingSink::new());
+            wallet.set_notification_sink(Some(Arc::clone(&sink) as _));
             drop(self.mgr.take());
             self.session = Some(Session {
                 wallet,
                 log,
                 backend,
                 reported: Vec::new(),
+                sink,
             });
             Value::Null
         }))
@@ -511,6 +540,109 @@ impl Runner {
         Ok(Ok(filter_loads_value(taken)))
     }
 
+    /// `wallet.add_transaction`, Go's `walletAddTransaction`: the label's
+    /// transaction through [`Wallet::add_transaction_received`] with the
+    /// injected clock; the record is the recording backend's calls during
+    /// the call, in Go's runner's order, or the empty list with no
+    /// backend. The notifications the sink took are then held to Go's
+    /// rule (the module documentation); a breach is a runner fault.
+    fn wallet_add_transaction(&mut self, a: &Args<'_>) -> Result<OpResult, String> {
+        a.check(&["tx"])?;
+        let label = a.str("tx")?;
+        let rec = self
+            .txs
+            .get(label)
+            .cloned()
+            .ok_or_else(|| fault(format!("{}: unknown transaction label {label:?}", a.op)))?;
+        let session = self.session.as_ref().expect("a wallet session");
+        let backend = match session.wallet.network_backend() {
+            Err(_) => None,
+            Ok(n) => match &session.backend {
+                Some(b) if std::ptr::addr_eq(Arc::as_ptr(&n), Arc::as_ptr(b)) => Some(b),
+                _ => {
+                    return Err(fault(
+                        "wallet.add_transaction: a backend wallet.open did not install",
+                    ));
+                }
+            },
+        };
+        let hash = rec.hash();
+        let exists = |what: &str| -> Result<(bool, bool), String> {
+            self.store()
+                .view(|tx| {
+                    let mut t = tx;
+                    self.txstore.exists_tx_mined_or_unmined(&mut t, hash)
+                })
+                .map_err(|e| {
+                    fault(format!(
+                        "wallet.add_transaction: ExistsTxMinedOrUnmined {what} the call: {}",
+                        e.render(purse_errors::DAEMON_SEPARATOR)
+                    ))
+                })
+        };
+        // Whether Go's control flow reaches the notification when the call
+        // succeeds, from what Go reads before reaching it: not for an
+        // unmined treasury spend (`wallet/chainntfns.go:334-338`), an
+        // orphan vote, whose voted block is not the main chain tip
+        // (`:351-359`, even one the store already holds unmined), or a
+        // transaction recorded mined (`InsertMemPoolTx`'s `Exist`,
+        // `:450-455`); for everything else, a repeated unmined
+        // transaction included (QK-0219). No runner operation publishes,
+        // so `recentlyPublished` (`:327-332`) is empty.
+        let msg = rec.msg_tx();
+        let (mined_before, unmined_before) = exists("before")?;
+        let orphan_vote = dcroxide_stake::is_ssgen(msg) && {
+            let (voted, _) = dcroxide_stake::ssgen_block_voted_on(msg);
+            let tip = self
+                .store()
+                .view(|tx| {
+                    let mut t = tx;
+                    self.txstore.main_chain_tip(&mut t)
+                })
+                .map(|(h, _)| h.0)
+                .unwrap_or_default();
+            voted.0 != tip
+        };
+        let notifies_on_success = !dcroxide_stake::is_tspend(msg) && !orphan_vote && !mined_before;
+        let before = backend.map(|b| b.filter_loads()).unwrap_or_default();
+        let r =
+            session
+                .wallet
+                .add_transaction_received(&Ctx::background(), rec.msg_tx(), self.clock);
+        let sent = session.sink.take();
+        let expected = match &r {
+            Ok(()) => notifies_on_success,
+            // The notification is the last step of the update
+            // (`:658-664`): a failure before it rolls the update back and
+            // has notified nothing; one after it (the commit,
+            // `watchHDAddrs`, `:423-427`) has notified, and the update
+            // committed, which a transaction newly held unmined shows.
+            // The runner's calls cannot fail after the commit (a
+            // background context, a recording backend whose loads all
+            // succeed), so a repeated transaction failing there, which
+            // this cannot tell from a rollback, is out of reach.
+            Err(_) => !unmined_before && exists("after")?.1,
+        };
+        let of_this = sent.iter().all(|n| match n {
+            Notification::UnminedTransaction(d) => d.record.hash() == hash,
+            _ => false,
+        });
+        if sent.len() != usize::from(expected) || !of_this {
+            return Err(fault(format!(
+                "wallet.add_transaction: {} notification(s) sent for {}, {} expected by Go's \
+                 control flow (succeeded: {}, of this transaction: {of_this})",
+                sent.len(),
+                hs(hash),
+                usize::from(expected),
+                r.is_ok(),
+            )));
+        }
+        Ok(r.map(|()| match backend {
+            None => json!([]),
+            Some(b) => filter_loads_value(loads_taken(&before, b.filter_loads())),
+        }))
+    }
+
     /// Runs one operation of the wallet session.
     pub(super) fn wallet_op(&mut self, a: &Args<'_>) -> Result<OpResult, String> {
         let ok_null = |r: Result<(), AnyError>| r.map(|()| Value::Null);
@@ -520,6 +652,7 @@ impl Runner {
                 return self.wallet_select(a);
             }
             "wallet.close" => return self.wallet_close(a),
+            "wallet.add_transaction" => return self.wallet_add_transaction(a),
             "wallet.relay_fee" => {
                 a.check(&[])?;
                 Ok(json!(self.wallet().relay_fee().0))

@@ -22,6 +22,7 @@ pub mod ptrgen;
 pub mod runner;
 pub mod sweep;
 pub mod txgen;
+pub mod unminedgen;
 pub mod walletgen;
 
 use std::path::PathBuf;

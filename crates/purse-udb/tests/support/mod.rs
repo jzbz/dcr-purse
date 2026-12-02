@@ -18,6 +18,7 @@ pub mod auxgen;
 pub mod compare;
 pub mod generator;
 pub mod gocorpus;
+pub mod msgen;
 pub mod ptrgen;
 pub mod runner;
 pub mod sendgen;

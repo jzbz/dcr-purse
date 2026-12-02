@@ -228,6 +228,7 @@ pub const RANDOM_OPS: &[&str] = &[
     "wallet.send_outputs",
     "wallet.send_outputs_to_treasury",
     "wallet.new_unsigned_transaction",
+    "wallet.create_multisig_tx",
 ];
 
 /// The lines of `section` under `profile`, keeping only `types` when

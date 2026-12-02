@@ -21,7 +21,12 @@
 //! and sends ([`Wallet::new_unsigned_transaction`],
 //! [`Wallet::send_outputs`], [`Wallet::send_outputs_to_treasury`],
 //! [`Wallet::publish_transaction`], [`Wallet::abandon_transaction`],
-//! [`Wallet::set_published`]; module `createtx`).
+//! [`Wallet::set_published`]; module `createtx`); and the legacy
+//! multisig and consolidation paths with the multisig helpers
+//! ([`Wallet::create_multisig_tx`], [`Wallet::consolidate`],
+//! [`Wallet::fetch_p2sh_multisig_output`],
+//! [`Wallet::prepare_redeem_multisig_out_tx_output`]; modules `multisig`
+//! and `consolidate`).
 //!
 //! | Go (`wallet`) | Rust | Status |
 //! |---|---|---|
@@ -79,6 +84,9 @@
 //! | `authorTx`, `recordAuthoredTx`, `publishAndWatch` | crate-internal | ported (one stream for the selection, then the change position; the inputs held in the lock set from authoring through recording, QK-0259's design row; QK-0796 reproduced; Go's log lines not written) |
 //! | `SendOutputs`, `SendOutputsToTreasury` | [`Wallet::send_outputs`], [`Wallet::send_outputs_with`], [`Wallet::send_outputs_to_treasury`], [`Wallet::send_outputs_to_treasury_with`] | ported (QK-0204 reproduced; the stream and the received time given to the `_with` forms) |
 //! | `AbandonTransaction`, `PublishTransaction`, `SetPublished`, `isRelevantTx` | [`Wallet::abandon_transaction`], [`Wallet::publish_transaction`], [`Wallet::publish_transaction_received`], [`Wallet::set_published`] | ported (QK-0203 and QK-0214 reproduced; `isRelevantTx` crate-internal) |
+//! | `CreateMultisigTx`, `txToMultisig`, `insertMultisigOutIntoTxMgr`, `CreatedTx` | [`Wallet::create_multisig_tx`], [`Wallet::create_multisig_tx_with`], [`CreatedTx`], [`multisig_fee_allowance`] | ported, with OQ5 (b): the transaction and its credits recorded before the publish (QK-0264, QK-0797), and OQ7 (c): no step after the publish rolls back (QK-0793); QK-0806 and QK-0808 reproduced; module `multisig` |
+//! | `Consolidate`, `compressWallet`, `insertIntoTxMgr`, `insertCreditsIntoTxMgr` | [`Wallet::consolidate`], [`Wallet::consolidate_with`] | ported (QK-0265 reproduced; QK-0795's negative count `InsufficientBalance`, ADR-0012 Rule 2(a), and a count past Go's allocation limit consolidated, pending owner; OQ7 (c)); module `consolidate` |
+//! | `FetchP2SHMultiSigOutput`, `PrepareRedeemMultiSigOutTxOutput`, `P2SHMultiSigOutput`, `BlockIdentity`, `OutputRedeemer` | [`Wallet::fetch_p2sh_multisig_output`], [`Wallet::prepare_redeem_multisig_out_tx_output`], [`P2shMultiSigOutput`], [`BlockIdentity`], [`OutputRedeemer`] | ported (spec 10 quirk 44 reproduced) |
 //! | `NotificationServer.notifyRemovedTransaction` (the sending side) | [`NotificationSink::removed_transaction`] | the hash passed after the abandon commits; recorded by [`RecordingSink`] |
 //! | `NotificationServer.notifyUnminedTransaction` (the sending side) | [`NotificationSink`], [`TxView`], [`RecordingSink`], [`Notification`], [`Wallet::set_notification_sink`] | both of Go's arguments passed (a read-only view of the open write transaction, and the details), the details recorded; the server and the comparison with Go are Phase 5's |
 //!
@@ -150,6 +158,20 @@
 //! - A send holds its inputs in the outpoint lock set from authoring
 //!   through recording (QK-0259, a design row: only a concurrent caller,
 //!   waiting longer, can tell).
+//! - [`Wallet::create_multisig_tx`] records its transaction and credits
+//!   before the publish, in the same write transaction (OQ5 (b), QK-0264
+//!   quirk 28, QK-0797), where Go records the multisig output's row only;
+//!   the bytes do not change.
+//! - A failure after the publish in [`Wallet::create_multisig_tx`] or
+//!   [`Wallet::consolidate`] commits the write transaction and returns
+//!   Go's error (OQ7 (c), QK-0793), where Go's rollback can remove the
+//!   change address's row while the network has the transaction.
+//! - [`Wallet::consolidate`] with a negative count returns Go's result
+//!   for 0, `InsufficientBalance`, where Go panics, and bounds its
+//!   preallocation by the eligible outputs, so that a count Go cannot
+//!   allocate (above 2^45 on a 64-bit host, where Go panics) consolidates
+//!   every eligible output and publishes (QK-0795, ADR-0012 Rule 2; that
+//!   outcome pending owner).
 //!
 //! - [`Wallet::lock`] inherits `purse-udb`'s QK-0160 divergence: the
 //!   address manager drops every account key on every lock, also when
@@ -324,6 +346,49 @@
 //! branches and the treasury change source's error gap policy, and they
 //! confirm QK-0214, QK-0796, QK-0804 and QK-0805.
 //!
+//! The multisig and consolidation paths (modules `multisig` and
+//! `consolidate`) are checked by `tests/multisig.rs` against the pinned
+//! source: models of Go's `txToMultisigInternal` (over a twin of the
+//! stream: inputs, outputs, their order and the bytes drawn) and
+//! `compressWalletInternal` in property tests over random UTXO sets,
+//! amounts, keys, fees, counts and change addresses on simnet wallets
+//! given each network magic (`PURSE_WALLET_MULTISIG_SCRIPTS` cases, 12 by
+//! default); targeted tests of each step and failure (the allowance by
+//! magic, no backend, a locked and a watching-only wallet, the script's
+//! errors, change with no dust test, the mainnet size cap, counts of 0,
+//! below 0 and past the eligible outputs, the dust refusal, a script
+//! `AddMultisigOut` refuses and an amount of 0 (QK-0807, QK-0797), the redeem
+//! path through `FetchP2SHMultiSigOutput`, `PrepareRedeemMultiSigOutTxOutput`
+//! and [`Wallet::sign_transaction`], no notification, and the lock order
+//! against sends on other threads) with the store and memory after each;
+//! and the unit tests of the two modules, which inject a record failure
+//! before and after the publish. In the operation-script differential
+//! (ADR-0002, addendum "The wallet's multisig and consolidation paths"):
+//! `CreateMultisigTx`, `Consolidate`, `FetchP2SHMultiSigOutput` and
+//! `PrepareRedeemMultiSigOutTxOutput`, over the recording backend with
+//! scripted publish and filter-load failures, in the hand-written scripts
+//! `84` to `88` of `purse-udb` (the four networks, the mainnet size cap and
+//! a watching-only wallet) and in generated scripts
+//! (`generated_wallet_multisig_scripts_match_go`), every transaction,
+//! published transaction, filter load and bytes-drawn count compared
+//! exactly, and every export, with OQ5 (b) stated in the scripts (each
+//! successful multisig send followed by the transaction coming back,
+//! `wallet.add_transaction`; the scripts send no amount of 0, at which the
+//! statement does not reach Go's state);
+//! `multisig_sends_record_where_go_does_not`,
+//! `a_failure_after_the_multisig_publish_commits_where_go_rolls_back`,
+//! `an_unrecordable_multisig_script_commits_where_go_rolls_back` and
+//! `a_zero_value_multisig_output_is_credited_where_go_never_credits_it`
+//! in `purse-udb`'s `tests/oracle.rs` show Go's state beside dcr-purse's
+//! for OQ5 (b) and OQ7 (c), and
+//! `a_consolidation_count_past_gos_allocation_limit_publishes_where_go_panics`
+//! for QK-0795's counts past Go's allocation limit. They confirm QK-0264,
+//! QK-0265, QK-0793, QK-0795, QK-0796, QK-0797, QK-0806, QK-0807 and
+//! QK-0808, and the gap policies of both change sources (a session with a
+//! gap limit of 2 in the scripts `84` to `87`). Consolidate's half of OQ7 (c)
+//! needs a store failure after the publish, which no script reaches; the
+//! unit tests above cover it.
+//!
 //! The address buffers and issuance: upstream's `TestAddresses` (the
 //! wallet-level part) and `TestAccountIndexes` (`wallet/addresses_test.go`)
 //! are ported (`tests/upstream_addresses.rs`); `tests/addresses.rs` covers
@@ -352,11 +417,13 @@
 //! Go call of the oracle runner reaches.
 
 mod addresses;
+mod consolidate;
 mod createtx;
 mod ctx;
 mod lock;
 pub mod maturity;
 mod message;
+mod multisig;
 mod network;
 mod notify;
 mod scripted;
@@ -374,12 +441,17 @@ pub use addresses::{
     derive_child_addresses, hd_to_address,
 };
 
+pub use consolidate::{CONSOLIDATION_MIN_CONF, MAINNET_CONSOLIDATION_MAX_TX_SIZE};
 pub use createtx::OutputSelectionAlgorithm;
 pub use ctx::{CANCELED, Cancel, Ctx};
 pub use lock::{LockEvent, LockLog, Timeout};
 pub use message::{
     SIGNED_MESSAGE_MAGIC, ZERO_KEY_TEXT, message_hash, normalize_hash, recover_compact_error_text,
     verify_message,
+};
+pub use multisig::{
+    BlockIdentity, CreatedTx, MultisigTx, OutputRedeemer, P2shMultiSigOutput, TESTNET2_MAGIC,
+    multisig_fee_allowance,
 };
 pub use network::{
     AgendaInfo, DeploymentsQuerier, ERR_OFFLINE_NETWORK_BACKEND, FilterProof, MixMessage,

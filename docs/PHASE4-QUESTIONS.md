@@ -582,6 +582,49 @@ the twelve questions:
   ADR-0002's dated note under "What remains open", item 1, the note on
   its decision item 1 ("replaced by the wallet copy") and its addendum
   "The wallet session runs the wallet copy".)*
+- **A multisig script `AddMultisigOut` refuses (QK-0807; 2026-12-01,
+  slice P7 review).** `sendtomultisig` with a threshold of 0 (a client's
+  `nrequired` of 0, or of any other multiple of 256 truncated to `int8`)
+  or more than 16 keys publishes its transaction and then fails at the
+  multisig row; under OQ7 (c) dcr-purse commits the transaction, its
+  credits, the change row and the script and returns Go's error.
+  Pending owner, not asked yet: whether dcr-purse should refuse such a
+  script before it publishes (a departure that changes what a client
+  sees), and whether the JSON-RPC layer (Phase 7) should reject an
+  `nrequired` outside 1 to 16 rather than truncate it.
+- **OQ5 (b) and a zero-value output (QK-0797's dated note of
+  2026-12-01).** The record before the publish credits a 0-atom P2SH
+  output, which Go's `processTransactionRecord` never credits. Pending
+  owner, not asked yet: whether the record should skip zero-value outputs
+  that are not ticket commitments, as `processTransactionRecord` does
+  (OQ5 (b) names `insertCreditsIntoTxMgr`, which credits them). Until a
+  ruling the credit is kept and recorded in PARITY.md.
+- **A negative multisig amount under OQ5 (b) (QK-0806).** With a backend
+  that does not wait for a reject, dcr-purse holds the refused
+  transaction's record, a negative credit and change above the inputs
+  until the transaction is abandoned, where Go holds only the multisig
+  row. Pending owner, not asked yet, with the JSON-RPC sign check
+  (QK-0505) for Phase 7: whether `CreateMultisigTx` should refuse a
+  negative amount (a departure from Go) or keep Go's behaviour.
+  *(2026-12-01, slice P7 second review: the same question covers an
+  amount near the `int64` maximum (QK-0808), whose sums with the fee
+  wrap, so that `CreateMultisigTx` publishes an output of the amount
+  and a negative change; `sendtomultisig` reaches it with an amount of
+  92233720368.54774 DCR on every network. Pending owner, not asked
+  yet: whether the JSON-RPC layer bounds the amount (to the network's
+  maximum atoms, as dcrd's sanity check does) and whether
+  `CreateMultisigTx` refuses such an amount before it selects.)*
+- **A consolidation count Go cannot allocate (QK-0795's dated note of
+  2026-12-01, second review).** Go's preallocation panics for any count
+  above 2^45 on a 64-bit host, and ends the process for a smaller count
+  the host's memory cannot meet; dcr-purse bounds the preallocation by
+  the eligible outputs and publishes a consolidation of every eligible
+  output (up to the count). ADR-0012 Rule 2(a) asks for an error where
+  Go's function returns one, while Go's own result for every count it
+  can allocate is that success. Pending owner, not asked yet (Rule 11):
+  keep the success (the code as it stands; proposed), or return an
+  error, with `InsufficientBalance`'s kind or the invalid-parameter
+  kind, for a count above a fixed bound such as 2^45.
 
 ## Work slices referred to above
 

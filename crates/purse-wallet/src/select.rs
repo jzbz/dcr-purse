@@ -470,6 +470,64 @@ impl Wallet {
         )
     }
 
+    /// [`find_eligible_outputs`](Self::find_eligible_outputs) over the lock
+    /// set `locked`, which the caller holds from before `r`'s transaction
+    /// began and may change afterwards (`txToMultisig` and
+    /// `compressWallet` add what they chose to it).
+    pub(crate) fn find_eligible_outputs_locked<R: TxRead + StoreRead + ?Sized>(
+        &self,
+        r: &mut R,
+        locked: &Locked,
+        account: u32,
+        min_conf: i32,
+        current_height: i32,
+    ) -> Result<Vec<Input>, AnyError> {
+        self.eligible_outputs(
+            r,
+            locked,
+            Filter {
+                account,
+                min_conf,
+                current_height,
+                min_amount: 0,
+            },
+        )
+    }
+
+    /// [`find_eligible_outputs_amount`](Self::find_eligible_outputs_amount)
+    /// over the lock set `locked`, held by the caller as for
+    /// [`find_eligible_outputs_locked`](Self::find_eligible_outputs_locked).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Go's seven parameters (the reader for its dbtx), the lock set and the stream"
+    )]
+    pub(crate) fn find_eligible_outputs_amount_locked<R: TxRead + StoreRead + ?Sized>(
+        &self,
+        r: &mut R,
+        locked: &Locked,
+        account: u32,
+        min_conf: i32,
+        amount: Amount,
+        current_height: i32,
+        min_amount: Amount,
+        max_results: i64,
+        rng: &mut (impl RandomSource + ?Sized),
+    ) -> Result<Vec<Input>, AnyError> {
+        self.eligible_outputs_amount(
+            r,
+            locked,
+            Filter {
+                account,
+                min_conf,
+                current_height,
+                min_amount: min_amount.0,
+            },
+            amount,
+            max_results,
+            rng,
+        )
+    }
+
     /// Go's `reserveOutputs` (`wallet/createtx.go:1703-1729`): with the
     /// outpoint lock set held, in one read transaction, every output
     /// [`find_eligible_outputs`](Self::find_eligible_outputs) gives for

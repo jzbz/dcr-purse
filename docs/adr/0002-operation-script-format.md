@@ -2229,3 +2229,279 @@ frozen set. The Go runner's own `TestWalletSendOps`
 (`ops_wallet_send_test.go`) checks the record shapes, the queued failure
 and its report, the key's determinism, the script change source, the
 abandon and the script faults without the Rust side.
+
+## Addendum, 2026-12-01 — The wallet's multisig and consolidation paths
+
+Brief Phase 4's slice P7 (`purse-wallet`'s `multisig.rs` and
+`consolidate.rs`; spec 10 §4.11 and §4.19) adds four session operations
+to both runners, each one call on the wallet copy, and one that scripts
+the recording backend (`tools/oracle/cmd/oprunner/ops_wallet_multisig.go`;
+the Rust runner's `crates/purse-udb/tests/support/runner/msops.rs`). Each
+of the four takes the optional `rand` key.
+
+- **`wallet.create_multisig_tx`** {account, amount, pubkeys, nrequired,
+  minconf, rand?, label?}: `Wallet.CreateMultisigTx`
+  (`wallet/wallet.go:1543-1547`; `txToMultisig` and
+  `txToMultisigInternal`, `wallet/createtx.go:544-724`), `nrequired` an
+  `int8`, `amount` any `int64`. Each `pubkeys` entry is the hex of a
+  serialized public key or a derived reference {acct, branch, index}, the
+  child's compressed key read through `Wallet.AccountXpub` (its error the
+  operation's result), every entry read before a derived one resolves.
+  The record is `{tx, hash, address, script, changeaddr, changeindex,
+  fee, published, loads}`: the `CreatedTx`'s transaction and its change
+  fields as Go sets them (null, −1 and 0 whatever the transaction holds),
+  the P2SH address, the multisig script, and the backend's records during
+  the call, as the sends' records carry them. A failing call's record is
+  its error; the publish and the filter load it made before failing are
+  reported by the next `wallet.backend_published` and
+  `wallet.backend_filter_loads`. With `label`, the transaction is recorded
+  under it; a call that fails after handing its transaction to
+  `PublishTransactions` (the publish refused, or a step after it) records
+  the transaction it handed there under the label all the same, so that a
+  script can give it to `wallet.add_transaction`.
+- **`wallet.consolidate`** {inputs, account, address?, rand?, label?}:
+  `Wallet.Consolidate` (`wallet/wallet.go:1539-1541`; `compressWallet`
+  and `compressWalletInternal`, `wallet/createtx.go:769-920`), `inputs`
+  Go's `int` (any `int64`), `address` resolved in the session (absent:
+  nil, a change address of the account). The record is `{hash,
+  published, loads}`, as the sends'. With `label`, the published
+  transaction is recorded under it.
+- **`wallet.fetch_p2sh_multisig_output`** {outpoint, rand?}:
+  `Wallet.FetchP2SHMultiSigOutput` (`wallet/multisig.go:19-74`). The
+  record is `{outpoint, amount, block {hash, height}, address,
+  redeemscript, m, n, redeemer}`, `redeemer` null unless the output is
+  spent, then `{hash, index}`.
+- **`wallet.prepare_redeem_multisig_out_tx_output`** {tx, amount, pay |
+  script, rand?, label?}: `Wallet.PrepareRedeemMultiSigOutTxOutput`
+  (`wallet/multisig.go:76-101`) on a copy of the labelled transaction,
+  with a `P2SHMultiSigOutput` whose `OutputAmount` is `amount` (the one
+  field the function reads) and the payment script of the address `pay`
+  (resolved in the session) or the hex `script`. The record is `{tx}`,
+  the copy after the call; with `label` the copy is recorded under it,
+  for `wallet.sign_transaction`.
+- **`wallet.backend_fail_filter_load`** {kind?, text}: calls nothing in
+  the wallet; queues `errors.E(kind, text)` as the result of a later
+  `LoadTxFilter` call, which records the call and returns the error,
+  failures answered in the order queued (`purse-wallet`'s
+  `ScriptedBackend::script_load_tx_filter`). `txToMultisig`'s filter load
+  of the P2SH address is one of the two steps after its publish a script
+  can make fail, and this operation fails it. The other, the multisig
+  output's row, fails with no fault injected for a script `AddMultisigOut`
+  refuses (a threshold of 0 or more than 16 keys, QK-0807) and otherwise
+  only on a store fault. The
+  recording backend of the addendum on the wallet's configuration gains
+  the queue; with nothing queued it answers as before, and
+  `wallet.backend_fail_publish` shares the kind parsing (`queuedFailure`).
+
+With no backend the two paths answer `NoPeers` (`NetworkBackend` is their
+first step), as does `wallet.backend_fail_filter_load`. A threshold
+outside the `int8` range, a key entry that is neither hex nor a derived
+reference, a `prepare_redeem` with both or neither of `pay` and `script`,
+an unknown kind, a label already used and a transaction label the runner
+does not hold are script faults on both sides.
+
+**Draws.** `wallet.create_multisig_tx` draws in the store's selection
+(`findEligibleOutputsAmount`: `RandomUTXO` and `ShuffleSlice`) and then,
+when the multisig script is new, in `Manager.ImportScript`, which seals
+the script hash under the public crypto key with a 24-byte nonce
+(`wallet/udb/addressmanager.go:1367`), also when the transaction then
+rolls back. Both come from one stream: the `rand` key restarts Go's
+injected stream right before the call, and the Rust runner restarts its
+shared stream there and hands the call a source that draws from it, so the
+address manager's draw follows the selection's in Go's order. The
+operation is in `RANDOM_OPS`: its record and `drawn` are compared
+exactly. `compressWallet` reads the unspent outputs in key order and
+draws nothing; signing, the change sources, the record, the publish and
+the two helpers draw nothing. The record paths read the injected clock
+(`insertIntoTxMgr` and `insertMultisigOutIntoTxMgr`, `seam.Now()` in the
+copy).
+
+**Notifications.** The Rust runner holds every call of the four
+operations to no notification on its sink (QK-0794); Go's runner has no
+notification client.
+
+**The divergences in the scripts.** The wallet copy runs Go's code at the
+pin; `purse-wallet` departs from it twice (PARITY.md, "`purse-wallet`,
+multisig and consolidation", items (1) and (2)). OQ5 (b): a successful
+multisig send records its transaction and credits in dcr-purse, while Go
+records only the multisig output's row. The hand-written and generated
+scripts state it in their input: each multisig send that succeeds is
+followed by a `wallet.add_transaction` of its labelled transaction, the
+transaction coming back from the network. Go's `processTransactionRecord`
+then records what dcr-purse's send recorded (`InsertMemPoolTx` of an
+unmined record already held returns at once, and an unmined credit
+already held is not added again, so dcr-purse's call changes nothing in
+the store), and on both sides `AddTransaction`'s `watchHDAddrs` refreshes
+the branch cursors from the used marks; every record and export is then
+equal. Without the statement the exports differ in the transaction
+record, the unmined credits and input, the used marks and the rows they
+write. A statement in Go's input alone does not do: Go's `watchHDAddrs`
+would refresh Go's cursors and not dcr-purse's, and a later change address
+under the error gap policy shows it (a generated script found this). The
+generated scripts read which sends succeed from dcr-purse's runner one
+send at a time (`state_oq5b_in_script` in `support/msgen.rs`), since each
+statement can change what follows it. OQ7 (c): after a failure past the
+publish dcr-purse commits what the write transaction holds and Go rolls
+it back. The hand-written scripts run only the case in which Go's
+rollback removes nothing that lasts (the script recorded by an earlier
+send or imported before the session, the change child's row written by
+an earlier used mark), followed by the transaction coming back, both
+through a refused filter load and through scripts `AddMultisigOut`
+refuses (QK-0807); the case in which it does remove rows is
+`a_failure_after_the_multisig_publish_commits_where_go_rolls_back` and
+`an_unrecordable_multisig_script_commits_where_go_rolls_back`. One case
+of OQ5 (b) is not brought to Go's state by the statement: a multisig send
+of 0 atoms, whose 0-atom P2SH output dcr-purse's record credits and Go's
+`processTransactionRecord` skips (QK-0797's dated note of 2026-12-01). No
+hand-written or generated script sends 0 atoms;
+`a_zero_value_multisig_output_is_credited_where_go_never_credits_it` shows
+it.
+
+**Memory after a rolled-back call (decision 2).** A failure before or at
+either publish rolls back a transaction that wrote address manager rows
+(the imported script, the change child's row) and, in dcr-purse,
+transaction store records (OQ5 (b)). What memory holds then, on both
+sides: the lock set holds none of the call's inputs; the account's
+internal cursor stays advanced when the change address was taken
+(QK-0796); in dcr-purse the address manager caches nothing read in the
+rolled-back transaction (it caches only from committed snapshots); the
+recording backend keeps the publish it was handed. The scripts read the
+cursor after every refusal, and the next transaction's bytes show it.
+
+**Divergence tests.** In `crates/purse-udb/tests/oracle.rs`, on a simnet
+wallet of three mined outputs: `multisig_sends_record_where_go_does_not`
+runs a multisig send and then a selection on both sides and prints Go's
+export without the statement beside dcr-purse's (every record equal but
+the selection, which in Go takes the send's input again, QK-0797), then
+runs Go with the statement inserted in its input alone right after the
+send and holds every record, the bytes drawn, the checkpoint and the
+final export, masked and unmasked, to dcr-purse's; nothing runs between
+the send and the statement there, so the refreshed cursors show nowhere.
+`a_failure_after_the_multisig_publish_commits_where_go_rolls_back` refuses
+the filter load after the publish on a wallet with no internal row, with
+a script of two foreign keys: every record is equal but the two
+`wallet.known_address` probes (the P2SH address and internal child 0),
+which Go answers `NotExist` and dcr-purse with the rows; Go's export
+after the call equals its export before it; and once Go's store is given,
+after the session, through `mgr.import_script`,
+`store.insert_mem_pool_tx`, `store.add_credit`,
+`mgr.sync_account_to_addr_index` and `mgr.mark_used`, what dcr-purse
+committed, its export equals dcr-purse's, masked (the script's seal is
+drawn at another place in Go's stream).
+`an_unrecordable_multisig_script_commits_where_go_rolls_back` runs the
+same checks with no failure queued for a 0-of-2 script of two foreign
+keys and a 1-of-17 script (QK-0807): both sides publish and load the
+filter, and the multisig row then fails (`invalid m-of-n multisig
+script`). `a_zero_value_multisig_output_is_credited_where_go_never_credits_it`
+sends 0 atoms with the statement in the script on both sides: every
+record and the bytes drawn are equal, the exports differ in the 0-atom
+unmined credit alone (with the imported account's two balance lines, each
+0), and Go's export is dcr-purse's once given that credit.
+
+**Tests.** Hand-written scripts `84-wallet-multisig` to
+`87-wallet-multisig-mainnet` (`crates/purse-udb/tests/data/opscripts`:
+the same 251 operations on simnet, regnet, testnet3 and mainnet, each
+network's seed and coin type; `87` adds 622 operations after the fourth
+session): four BIP0044 accounts and a fifth that holds nothing, an
+imported key, a mined block paying them, an unmined credit eligible at no
+confirmations only, and three sessions with the recording backend, one
+without, and three more with the recording backend. In the first:
+a multisig send refused at signing while locked (the cursor read around
+it, QK-0796); 1-of-1, 2-of-3 (two of the wallet's keys and a foreign
+one) and 3-of-3 (keys of two accounts and the imported key) sends from
+two accounts, and one of two foreign keys, each stated; the four
+multisig outputs fetched, an unknown outpoint and two outpoints that are
+not multisig outputs refused; `minconf` 1 against 0 for an amount only
+the unmined credits reach; a threshold above the keys' number and a
+negative one, an uncompressed key, no key, a key off the curve (which
+`MultiSigScriptV0` takes: sent and stated), a derived key of an account
+that does not exist; an amount above the balance, the network's fee
+allowance negated from an account with outputs (QK-0806: a transaction
+with a negative output, published and stated) and from an account with
+none (`not enough funds to send to multisig address`, spec 10 quirk 29),
+one atom either side of it, an account that does not exist, an account
+holding only dust; the high-fee guard at a relay fee of 1 DCR per kB
+(kind `Policy` where the allowance is 30,000 atoms; `InsufficientBalance`
+on testnet3 and mainnet, where the 50,000,000-atom allowance takes the
+selection short first); a publish refused (everything rolled back on both
+sides, the record preceding the publish in dcr-purse); the filter load
+refused after the publish, in the case where Go's rollback removes
+nothing that lasts, then stated. In the second, over a block of new
+outputs: a consolidation refused at signing while locked, the dust result
+refused, one eligible output (`too few outputs to consolidate`), counts
+of 0, −1 and `math.MinInt64` (Go panics with `makeslice: cap out of
+range`, matched by dcr-purse's `InsufficientBalance`, QK-0795), a publish
+refused, two inputs of the lowest keys under a stream key, the rest to a
+child of the account, an account's outputs to a foreign P2SH address, the
+imported account's outputs, an account that does not exist. In the third:
+three redeems prepared (to a child of the account, to a foreign script,
+one of the foreign-key output), the fee check refused, a derived address
+of an account that does not exist; signed with `wallet.sign_transaction`
+(the 2-of-3 and the 3-of-3 completely, the foreign one not at all),
+the two signed ones published, and the three outputs fetched again, the
+two redeemed ones with their redeemers. In the
+fourth, without a backend: `NoPeers` from both paths and the backend
+operation, and the helpers answering. `87` then pays account 2 610
+outputs of 100,000 atoms and consolidates twice with a count of 1,000:
+602 inputs (the 100,000-byte mainnet cap), then the 10 left. The fifth
+session (19 operations: 167 to 185, 789 to 807 in `87`) follows
+`mgr.import_script` of a 0-of-2 script of two foreign keys and a 1-of-17
+script of foreign keys: a multisig send to each, published, its filter
+loaded and then refused at the multisig row (`invalid m-of-n multisig
+script`, QK-0807), where Go's rollback removes nothing that lasts (the
+script imported before, the change child's row written by earlier used
+marks), each stated and its multisig output's fetch refused on both
+sides. *(2026-12-01, second review: two more sessions, 65 operations:
+186 to 250, 808 to 872 in `87`.)* A sixth account is created and paid
+twelve mined outputs. The sixth session opens the wallet with a gap
+limit of 2: two multisig sends whose publish fails bring account 5's
+internal cursor to the limit (the cursor read after each), and the next
+send fails with kind `Policy`, `generating next address violates the
+unused address gap limit policy` (the multisig change source's error
+policy, `wallet/addresses.go:574-576`); four consolidations of two
+inputs then pass the limit under the ignore policy, loading the next two
+internal addresses at cursors 2 and 4 and none at 3 and 5, with the load
+at 4 refused once (the call fails before the child is taken, and the
+next one loads again); the filter loads and published transactions are
+listed, and a last send fails with `Policy` again. The seventh session,
+with a gap limit of 20, sends `math.MaxInt64` and `math.MaxInt64` −
+1,000 at no confirmations, each published with a negative change and
+stated (QK-0808), the first's multisig output fetched, then
+`math.MaxInt64` − 5,000, `math.MaxInt64` less the network's allowance
+and one atom more, each `InsufficientBalance`.
+`88-wallet-multisig-watching` (27 operations) runs on a watching-only
+wallet: both paths refused at signing after taking a change address, the
+cursor read around each, a fetch refused, a redeem prepared that
+`wallet.sign_transaction` cannot sign, a filter-load failure queued.
+They run against Go in `hand_written_scripts_match_go`, every record,
+checkpoint and final export equal, and are frozen with the corpus
+(`addrmgr_opvectors.txt`: 87 scripts and 10374 result lines, and their
+final and checkpoint exports under `opvectors/`). The Phase 0 corpus
+script `21-wallet-select` gains five operations at its session's end
+(both paths and the backend operation answering `NoPeers`, a fetch
+refused, a redeem prepared; 118 operations), so that
+`corpus_covers_the_vocabulary` holds; `go_corpus_scripts_match_go` then
+runs 19 of the 21 scripts whole, 911 records, with the 16 records before
+`12-policies`' refused operation. Generated scripts
+(`crates/purse-udb/tests/support/msgen.rs`,
+`generated_wallet_multisig_scripts_match_go`,
+`PURSE_UDB_WALLET_MULTISIG_SCRIPTS`, default 8; the four networks in
+turn) draw multisig sends of one to three keys with drawn thresholds,
+amounts, source accounts and `minconf` under drawn stream keys,
+consolidations of drawn counts from drawn accounts to drawn addresses,
+fetches that are refused, the redeem helper on a transaction built before
+the session, queued publish failures and relay fee changes, over one or
+two sessions, OQ5 (b) stated as above; across eight scripts at least one
+multisig send and one consolidation must succeed, one of them must fail at
+its publish, and every drawn operation must run. They draw no filter-load
+failure (OQ7 (c) is not something a later operation of Go's restores),
+no threshold of 0, no more than three keys (so no script `AddMultisigOut`
+refuses, QK-0807, whose rollback the generator could not arrange to
+remove nothing that lasts) and no amount of 0 (QK-0797's zero-value
+case), and have no frozen set. The Go runner's own `TestWalletMultisigOps`
+(`ops_wallet_multisig_test.go`) checks the record shapes, the draws, the
+fetch, the redeem helper and its fee check, the queued filter-load
+failure with Go's rolled-back change row, consolidation, the session
+without a backend and the script faults without the Rust side, and
+`TestWalletMultisigUnrecordableScript` checks QK-0807's publish and
+rollback for a 0-of-2 script the same way.

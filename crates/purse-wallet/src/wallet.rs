@@ -596,7 +596,11 @@ impl Wallet {
     /// [`send_outputs_with`](Self::send_outputs_with),
     /// [`send_outputs_to_treasury`](Self::send_outputs_to_treasury) and
     /// [`send_outputs_to_treasury_with`](Self::send_outputs_to_treasury_with),
-    /// and [`publish_transaction`](Self::publish_transaction) and
+    /// [`create_multisig_tx`](Self::create_multisig_tx) and
+    /// [`create_multisig_tx_with`](Self::create_multisig_tx_with),
+    /// [`consolidate`](Self::consolidate) and
+    /// [`consolidate_with`](Self::consolidate_with), each for the whole
+    /// call, and [`publish_transaction`](Self::publish_transaction) and
     /// [`publish_transaction_received`](Self::publish_transaction_received)
     /// for a transaction the wallet finds relevant; one called from the
     /// holding thread deadlocks, as Go's mutex does.

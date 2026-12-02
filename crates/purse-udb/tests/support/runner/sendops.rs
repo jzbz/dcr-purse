@@ -91,14 +91,14 @@ impl ChangeSource for ScriptChange {
 }
 
 /// Where the recording backend's records stood before a call.
-struct Mark {
+pub(super) struct Mark {
     backend: Option<Arc<ScriptedBackend>>,
     published: usize,
     loads: Vec<FilterLoad>,
 }
 
 impl Mark {
-    fn new(backend: Option<Arc<ScriptedBackend>>) -> Mark {
+    pub(super) fn new(backend: Option<Arc<ScriptedBackend>>) -> Mark {
         let (published, loads) = backend
             .as_ref()
             .map(|b| (b.published().len(), b.filter_loads()))
@@ -111,7 +111,7 @@ impl Mark {
     }
 
     /// The `PublishTransactions` calls since the mark.
-    fn calls(&self) -> Vec<Vec<MsgTx>> {
+    pub(super) fn calls(&self) -> Vec<Vec<MsgTx>> {
         self.backend.as_ref().map_or_else(Vec::new, |b| {
             b.published().into_iter().skip(self.published).collect()
         })
@@ -119,7 +119,7 @@ impl Mark {
 
     /// Go's `callRecord`: `published` and `loads` since the mark, both
     /// empty with no backend.
-    fn record(&self) -> (Value, Value) {
+    pub(super) fn record(&self) -> (Value, Value) {
         match &self.backend {
             None => (json!([]), json!([])),
             Some(b) => (
@@ -141,14 +141,14 @@ fn published_value(calls: &[Vec<MsgTx>]) -> Value {
 }
 
 /// The display form of a hash.
-fn hash_str(h: &Hash) -> String {
+pub(super) fn hash_str(h: &Hash) -> String {
     hs(&Hash32(h.0))
 }
 
 impl Runner {
     /// Go's `sessionBackend`: the recording backend `wallet.open`
     /// installed, `None` with no backend; any other is a runner fault.
-    fn session_backend(&self, op: &str) -> Result<Option<Arc<ScriptedBackend>>, String> {
+    pub(super) fn session_backend(&self, op: &str) -> Result<Option<Arc<ScriptedBackend>>, String> {
         let session = self.session.as_ref().expect("a wallet session");
         let Ok(n) = session.wallet.network_backend() else {
             return Ok(None);
@@ -233,7 +233,7 @@ impl Runner {
     }
 
     /// Go's `optLabel`.
-    fn opt_label(&self, a: &Args<'_>) -> Result<String, String> {
+    pub(super) fn opt_label(&self, a: &Args<'_>) -> Result<String, String> {
         let label = if a.has("label") {
             a.str("label")?.to_owned()
         } else {
@@ -246,7 +246,7 @@ impl Runner {
     }
 
     /// Go's `labelTx`: `tx` recorded under `label` with the injected clock.
-    fn label_tx(&mut self, label: String, tx: MsgTx) -> Result<(), AnyError> {
+    pub(super) fn label_tx(&mut self, label: String, tx: MsgTx) -> Result<(), AnyError> {
         if label.is_empty() {
             return Ok(());
         }
@@ -257,13 +257,18 @@ impl Runner {
 
     /// Empties the session's sink and holds what it received to `want`,
     /// when given: the notifications Go's control flow sends.
-    fn check_notifications(&self, op: &str, want: Option<Notified>) -> Result<(), String> {
+    pub(super) fn check_notifications(
+        &self,
+        op: &str,
+        want: Option<Notified>,
+    ) -> Result<(), String> {
         let session = self.session.as_ref().expect("a wallet session");
         let sent = session.sink.take();
         let Some(want) = want else {
             return Ok(());
         };
         let ok = match want {
+            Notified::Nothing => sent.is_empty(),
             Notified::Unmined(h) => {
                 sent.len() == 1
                     && matches!(&sent[0], Notification::UnminedTransaction(d) if d.record.hash().0 == h.0)
@@ -542,25 +547,14 @@ impl Runner {
 
     /// `wallet.backend_fail_publish`, Go's `walletBackendFailPublish`.
     fn backend_fail_publish_op(&mut self, a: &Args<'_>) -> Result<OpResult, String> {
-        a.check(&["kind", "text"])?;
-        let kind_name = if a.has("kind") {
-            a.str("kind")?
-        } else {
-            "Other"
-        };
-        let text = a.str("text")?.to_owned();
-        let kind = KIND_NAMES
-            .iter()
-            .position(|k| *k == kind_name)
-            .and_then(|i| Kind::from_code(i64::try_from(i).ok()?))
-            .ok_or_else(|| fault(format!("{}: unknown kind {kind_name:?}", a.op)))?;
+        let fail = queued_failure(a)?;
         if let Err(err) = self.wallet().network_backend() {
             return Ok(Err(err));
         }
         let b = self
             .session_backend(a.op)?
             .expect("a backend NetworkBackend answers with");
-        b.script_publish(Err(ScriptedError::new(kind, text)));
+        b.script_publish(Err(fail));
         Ok(Ok(Value::Null))
     }
 
@@ -598,9 +592,30 @@ impl Runner {
     }
 }
 
+/// Go's `queuedFailure`: `{kind?, text}`, a kind named as Go names it
+/// (`Other` by default).
+pub(super) fn queued_failure(a: &Args<'_>) -> Result<ScriptedError, String> {
+    a.check(&["kind", "text"])?;
+    let kind_name = if a.has("kind") {
+        a.str("kind")?
+    } else {
+        "Other"
+    };
+    let text = a.str("text")?.to_owned();
+    let kind = KIND_NAMES
+        .iter()
+        .position(|k| *k == kind_name)
+        .and_then(|i| Kind::from_code(i64::try_from(i).ok()?))
+        .ok_or_else(|| fault(format!("{}: unknown kind {kind_name:?}", a.op)))?;
+    Ok(ScriptedError::new(kind, text))
+}
+
 /// The notification Go's control flow sends for a successful operation.
 #[derive(Clone, Copy, Debug)]
-enum Notified {
+pub(super) enum Notified {
+    /// None at all (`runner/msops.rs`: neither the multisig send nor the
+    /// consolidation notifies, QK-0794).
+    Nothing,
     /// One unmined transaction notification, of this hash.
     Unmined(Hash),
     /// One removed transaction notification, of this hash.

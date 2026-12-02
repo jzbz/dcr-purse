@@ -48,7 +48,6 @@ import (
 	"fmt"
 	"time"
 
-	"decred.org/dcrwallet/v5/errors"
 	"github.com/decred/dcrd/chaincfg/chainhash"
 	"github.com/decred/dcrd/dcrutil/v4"
 	"github.com/decred/dcrd/wire"
@@ -516,22 +515,9 @@ func walletBackendPublished(r *runner, c *opCtx, a *opArgs) (any, error) {
 // of the recording backend, failures answered in the order queued. With no
 // backend the record is NetworkBackend's error (kind NoPeers).
 func walletBackendFailPublish(r *runner, c *opCtx, a *opArgs) (any, error) {
-	kindName, err := a.optStr("kind", "Other")
+	fail, err := queuedFailure(a)
 	if err != nil {
 		return nil, err
-	}
-	text, err := a.str("text")
-	if err != nil {
-		return nil, err
-	}
-	kind := -1
-	for i, k := range kindNames {
-		if k == kindName {
-			kind = i
-		}
-	}
-	if kind < 0 {
-		return nil, scriptErrorf("%s: unknown kind %q", a.op, kindName)
 	}
 	if _, err := r.session.NetworkBackend(); err != nil {
 		return nil, err
@@ -539,12 +525,6 @@ func walletBackendFailPublish(r *runner, c *opCtx, a *opArgs) (any, error) {
 	b, err := r.sessionBackend(a.op)
 	if err != nil {
 		return nil, err
-	}
-	var fail error
-	if kind == 0 {
-		fail = errors.E(text)
-	} else {
-		fail = errors.E(errors.Kind(kind), text)
 	}
 	b.mu.Lock()
 	b.publishFailures = append(b.publishFailures, fail)

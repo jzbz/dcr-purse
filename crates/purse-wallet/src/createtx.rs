@@ -91,6 +91,14 @@ use crate::wallet::Wallet;
 /// The lock set's contents: the hash and index of each locked outpoint.
 type Locked = HashSet<(Hash, u32)>;
 
+#[cfg(test)]
+thread_local! {
+    /// Makes the next [`Wallet::insert_into_tx_mgr`] on this thread fail
+    /// before it writes, as only a store failure can outside the tests
+    /// (the unit tests of `multisig` and `consolidate` set it).
+    pub(crate) static FAIL_INSERT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Go's `OutputSelectionAlgorithm` (`wallet/createtx.go:59-71`): how
 /// [`Wallet::new_unsigned_transaction`] asks the wallet's input source for
 /// inputs.
@@ -944,6 +952,73 @@ impl Wallet {
             let _ = n.load_tx_filter(ctx, false, &[], &watch);
         }
         Ok(hash)
+    }
+
+    /// Go's `insertIntoTxMgr` (`wallet/createtx.go:249-265`): records `tx`
+    /// as unmined in `dbtx` (`InsertMemPoolTx`) with `received` (Unix
+    /// seconds) as its received time, where Go reads its clock, and
+    /// returns the record. Nothing leaves the lock set and no
+    /// notification is sent (QK-0794), as in Go.
+    ///
+    /// # Errors
+    ///
+    /// `InsertMemPoolTx`'s (the transaction recorded mined: `Exist`; an
+    /// input another unmined transaction spends: `DoubleSpend`), each
+    /// before anything is written, and the store's; unwrapped, as in Go.
+    pub(crate) fn insert_into_tx_mgr(
+        &self,
+        dbtx: &mut WriteTx<'_>,
+        tx: &MsgTx,
+        received: i64,
+    ) -> Result<TxRecord, AnyError> {
+        let rec = TxRecord::from_msg_tx(tx.clone(), received)?;
+        #[cfg(test)]
+        if FAIL_INSERT.with(|f| f.replace(false)) {
+            return Err(e!(Kind::Io, "injected record failure").into());
+        }
+        self.tx_store().insert_mem_pool_tx(dbtx, &rec)?;
+        Ok(rec)
+    }
+
+    /// Go's `insertCreditsIntoTxMgr` (`wallet/createtx.go:267-303`): for
+    /// each output of `tx` in turn, for each address its script yields at
+    /// its own version, an address the address manager records gets an
+    /// unmined credit of its account (`AddCredit`, `change` from its
+    /// branch) and is marked used ([`mark_used_address`](Self::mark_used_address));
+    /// an address it does not record is skipped. A multisig output's
+    /// owned keys each get a credit, as in Go.
+    ///
+    /// # Errors
+    ///
+    /// The address manager's lookup other than `NotExist`, and
+    /// `AddCredit`'s, wrapped in `op`; [`mark_used_address`](Self::mark_used_address)'s,
+    /// already under `op`. Credits written before the failing output stay
+    /// in `dbtx`, as in Go.
+    pub(crate) fn insert_credits_into_tx_mgr(
+        &self,
+        op: &Op,
+        dbtx: &mut WriteTx<'_>,
+        tx: &MsgTx,
+        rec: &TxRecord,
+    ) -> Result<(), AnyError> {
+        for (i, output) in tx.tx_out.iter().enumerate() {
+            let (_, addrs) =
+                stdscript::extract_addrs(output.version, &output.pk_script, self.chain_params());
+            // A transaction cannot carry 2^32 outputs.
+            let index = u32::try_from(i).unwrap_or(u32::MAX);
+            for addr in &addrs {
+                let ma = match self.manager().address(dbtx, addr) {
+                    Ok(ma) => ma,
+                    Err(err) if err.is_kind(Kind::NotExist) => continue,
+                    Err(err) => return Err(e!(op, err).into()),
+                };
+                self.tx_store()
+                    .add_credit(dbtx, rec, None, index, ma.internal(), ma.account())
+                    .map_err(|err| AnyError::from(e!(op, err)))?;
+                self.mark_used_address(op, dbtx, &ma)?;
+            }
+        }
+        Ok(())
     }
 
     /// Go's `SetPublished` (`wallet/wallet.go:5635-5649`): in one write

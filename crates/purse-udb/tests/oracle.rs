@@ -212,6 +212,24 @@
 //! transactions, the published transactions, the filter loads and the
 //! bytes drawn compared exactly, and every checkpoint and final export
 //! equal.
+//!
+//! The wallet's multisig and consolidation paths (ADR-0002, addendum "The
+//! wallet's multisig and consolidation paths"; `purse-wallet`'s
+//! `multisig` and `consolidate` modules) run as the hand-written scripts
+//! `84` to `88` (the four networks, the mainnet size cap in `87`, and a
+//! watching-only wallet) and as generated scripts (`support::msgen`,
+//! `generated_wallet_multisig_scripts_match_go`,
+//! `PURSE_UDB_WALLET_MULTISIG_SCRIPTS`), OQ5 (b) stated in the scripts
+//! (each successful multisig send followed by `wallet.add_transaction` of
+//! its transaction), every record equal with the transactions, the
+//! published transactions, the filter loads and the bytes drawn compared
+//! exactly, and every checkpoint and final export equal;
+//! `multisig_sends_record_where_go_does_not`,
+//! `a_failure_after_the_multisig_publish_commits_where_go_rolls_back`,
+//! `an_unrecordable_multisig_script_commits_where_go_rolls_back` and
+//! `a_zero_value_multisig_output_is_credited_where_go_never_credits_it`
+//! show Go's state beside dcr-purse's for OQ5 (b) (QK-0264, QK-0797) and
+//! OQ7 (c) (QK-0793, QK-0807).
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -238,6 +256,9 @@ use support::generator::{
 use support::gocorpus::{
     GO15, SKIPPED, WALLET_ADDRESSES, WALLET_ADDRESSES_DIVERGENT, check_refusal, go_corpus, prefix,
     skipped,
+};
+use support::msgen::{
+    MS_GEN_OPS, generate_wallet_multisig, multisig_outcomes, state_oq5b_in_script,
 };
 use support::runner::auxops::AUX_OPS;
 use support::runner::{self, SUPPORTED};
@@ -356,7 +377,7 @@ fn go_corpus_scripts_match_go() {
     );
     assert_eq!(whole + SKIPPED.len(), corpus.len());
     // The counts PARITY.md and ADR-0002 record.
-    assert_eq!((whole, ops, before), (19, 906, 16), "Go corpus counts");
+    assert_eq!((whole, ops, before), (19, 911, 16), "Go corpus counts");
 }
 
 /// The Go corpus script `18-wallet-addresses` on both sides, whole: its
@@ -2369,6 +2390,727 @@ fn generated_wallet_send_scripts_match_go() {
             assert!(seen.contains_key(*op), "{op} never ran");
         }
     }
+}
+
+/// The multisig and consolidation paths' generated scripts
+/// (`support::msgen`, `PURSE_UDB_WALLET_MULTISIG_SCRIPTS`, default 8) on
+/// the four networks in turn through the live differential, OQ5 (b)
+/// stated in each script as the hand-written scripts state it
+/// (`state_oq5b_in_script`: a `wallet.add_transaction` of each multisig
+/// send that succeeds, right after it, on both sides): every record (the
+/// multisig transactions, the published transactions, the filter loads
+/// and the bytes drawn compared exactly), every checkpoint and the final
+/// export, masked and unmasked. Across the scripts at least one multisig
+/// send and one consolidation must succeed, one of them must fail at its
+/// publish, every operation of [`MS_GEN_OPS`] must run and every network
+/// must run.
+#[test]
+fn generated_wallet_multisig_scripts_match_go() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let count: usize = std::env::var("PURSE_UDB_WALLET_MULTISIG_SCRIPTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let mut rng = SplitMix64::from_env("purse-udb-wallet-multisig-generated");
+    let (mut ops, mut sent, mut consolidated, mut failed_publish, mut stated) = (0, 0, 0, 0, 0);
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut errors: BTreeMap<String, usize> = BTreeMap::new();
+    let mut networks: BTreeMap<String, usize> = BTreeMap::new();
+    for id in 0..count {
+        let plain = generate_wallet_multisig(&mut rng, id);
+        let (script, inserted) = state_oq5b_in_script(&plain, |s| {
+            let dir = scratch("wallet-multisig-state");
+            let run = runner::run(s, &dir)
+                .unwrap_or_else(|e| panic!("generated wallet multisig {id}: Rust runner: {e}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            run.results
+        });
+        let what = format!("generated wallet multisig {id}: {script}");
+        let results = differential(&mut o, &what, &script);
+        ops += results.len();
+        stated += inserted;
+        let (s, c, f) = multisig_outcomes(&results);
+        sent += s;
+        consolidated += c;
+        failed_publish += f;
+        *networks
+            .entry(
+                script["setup"]["network"]
+                    .as_str()
+                    .expect("network")
+                    .to_owned(),
+            )
+            .or_default() += 1;
+        for r in &results {
+            let op = r["op"].as_str().expect("op").to_owned();
+            if let Some(e) = r.get("err") {
+                *errors
+                    .entry(format!("{op} {}", e["kind"].as_str().unwrap_or_default()))
+                    .or_default() += 1;
+            }
+            *seen.entry(op).or_default() += 1;
+        }
+    }
+    eprintln!(
+        "{count} generated wallet multisig scripts, {ops} operations equal; {sent} multisig \
+         sends and {consolidated} consolidations succeeded ({stated} sends stated), \
+         {failed_publish} failed at the publish; networks {networks:?}; by operation {seen:?}; \
+         errors {errors:?}"
+    );
+    if count >= 8 {
+        assert_eq!(networks.len(), 4, "all four networks");
+        assert!(sent > 0, "no multisig send succeeded");
+        assert!(consolidated > 0, "no consolidation succeeded");
+        assert!(failed_publish > 0, "nothing failed at its publish");
+        for op in MS_GEN_OPS {
+            assert!(seen.contains_key(*op), "{op} never ran");
+        }
+    }
+}
+
+/// The setup and funding of the multisig divergence tests: a simnet wallet
+/// whose account 0 holds three mined outputs (3, 2 and 1 DCR) at external
+/// children 0 to 2, its internal branch without a row, then a session with
+/// the recording backend at a relay fee of 10,000 atoms per kB, unlocked;
+/// `rest` follows, and the session is closed.
+fn multisig_divergence_script(name: &str, rest: &[Value]) -> Value {
+    let mut ops = vec![
+        json!({"op": "mgr.sync_account_to_addr_index", "account": 0, "index": 4, "branch": 0}),
+        json!({"op": "store.extend_main_chain", "label": "b1"}),
+        json!({"op": "tx.build", "label": "fund",
+               "inputs": [{"prev": {"tx": "c6".repeat(32), "index": 0}, "value": 700_000_000}],
+               "outputs": [{"value": 300_000_000, "pay": {"acct": 0, "branch": 0, "index": 0}},
+                           {"value": 200_000_000, "pay": {"acct": 0, "branch": 0, "index": 1}},
+                           {"value": 100_000_000, "pay": {"acct": 0, "branch": 0, "index": 2}}]}),
+        json!({"op": "store.insert_mined_tx", "tx": "fund", "block": "b1"}),
+        json!({"op": "store.add_credit", "tx": "fund", "index": 0, "account": 0, "block": "b1"}),
+        json!({"op": "store.add_credit", "tx": "fund", "index": 1, "account": 0, "block": "b1"}),
+        json!({"op": "store.add_credit", "tx": "fund", "index": 2, "account": 0, "block": "b1"}),
+        json!({"op": "store.extend_main_chain", "label": "bt"}),
+        json!({"op": "store.update_processed_txs_block_marker", "block": "bt"}),
+        json!({"op": "wallet.open", "gap_limit": 6, "backend": "recording", "relay_fee": 10000}),
+        json!({"op": "wallet.unlock", "pass": "private"}),
+    ];
+    ops.extend(rest.iter().cloned());
+    ops.push(json!({"op": "wallet.close"}));
+    json!({"format": "purse-opscript 1", "name": name,
+           "setup": {"network": "simnet", "seed": "89".repeat(32), "pubpass": "public",
+                     "privpass": "private", "rand": "89".repeat(32), "clock": 1_796_400_000},
+           "ops": ops})
+}
+
+/// The index of the first operation of `script` named `op`.
+fn op_index(script: &Value, op: &str) -> usize {
+    script["ops"]
+        .as_array()
+        .expect("ops")
+        .iter()
+        .position(|o| o["op"] == op)
+        .unwrap_or_else(|| panic!("no {op} in the script"))
+}
+
+/// Go's records without those at `skip` (operations inserted into Go's
+/// input only), the others renumbered as the script without them numbers
+/// them.
+fn without_records(go: &[Value], skip: &[usize]) -> Vec<Value> {
+    go.iter()
+        .enumerate()
+        .filter(|(k, _)| !skip.contains(k))
+        .enumerate()
+        .map(|(i, (_, r))| {
+            let mut r = r.clone();
+            r["i"] = json!(i);
+            r
+        })
+        .collect()
+}
+
+/// The covered sections in which two exports differ, each with the lines
+/// only Go's export holds and the lines only dcr-purse's holds (masked
+/// observable profile), for a test to print and check.
+fn export_differences(go_pe: &str, rust_pe: &str) -> Vec<(String, Vec<String>, Vec<String>)> {
+    use purse_export_check::Profile;
+    use support::compare::covered_lines;
+    let g = covered_lines(go_pe, Profile::MASKED.observable());
+    let r = covered_lines(rust_pe, Profile::MASKED.observable());
+    g.into_iter()
+        .zip(r)
+        .filter(|((_, gl), (_, rl))| gl != rl)
+        .map(|((name, gl), (_, rl))| {
+            let only_go = gl.iter().filter(|l| !rl.contains(l)).cloned().collect();
+            let only_rust = rl.iter().filter(|l| !gl.contains(l)).cloned().collect();
+            (name, only_go, only_rust)
+        })
+        .collect()
+}
+
+/// Prints [`export_differences`] side by side.
+fn print_differences(what: &str, diffs: &[(String, Vec<String>, Vec<String>)]) {
+    for (name, g, r) in diffs {
+        eprintln!("{what}: [{name}]");
+        for l in g {
+            eprintln!("  Go only:        {l}");
+        }
+        for l in r {
+            eprintln!("  dcr-purse only: {l}");
+        }
+    }
+}
+
+/// OQ5 (b) (decided 2026-11-29; QK-0264 quirk 28, QK-0797; PARITY.md,
+/// `purse-wallet`, multisig and consolidation, item (1)): a multisig send
+/// records its transaction and credits before the publish, where Go
+/// records only the multisig output's row.
+///
+/// Go's run of the script as written is shown beside dcr-purse's: every
+/// record but the selection after the send is equal (the multisig send's
+/// transaction, the P2SH address and script, the publish and the filter
+/// load, the bytes drawn); in Go the send's inputs are still unspent, so
+/// the selection after it takes them again (QK-0797), and Go's export
+/// holds no transaction record, no unmined credit or input and no used
+/// mark where dcr-purse's does, each difference printed. Then Go runs the
+/// script with a `wallet.add_transaction` of the sent transaction right
+/// after the send (the transaction coming back from the network, Go's
+/// `processTransactionRecord`): every record, the bytes drawn, the
+/// checkpoint and the final export, masked and unmasked, are then
+/// dcr-purse's, so what dcr-purse records at the send is what Go records
+/// once the network returns the transaction.
+#[test]
+fn multisig_sends_record_where_go_does_not() {
+    use support::compare::{
+        check_record, check_wallet_draws, compare_checkpoints, compare_exports,
+        compare_exports_exact, go_checkpoints,
+    };
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let g2 = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+    let script = multisig_divergence_script(
+        "OQ5 (b): a multisig send recorded",
+        &[
+            json!({"op": "wallet.create_multisig_tx", "account": 0, "amount": 100_000_000,
+                   "pubkeys": [{"acct": 0, "branch": 0, "index": 3}, g2], "nrequired": 1,
+                   "minconf": 1, "rand": "8a".repeat(32), "label": "ms1"}),
+            json!({"op": "wallet.select_inputs", "target": 600_000_000, "account": 0,
+                   "minconf": 1, "rand": "8b".repeat(32)}),
+            json!({"op": "wallet.branch_next_indexes", "account": 0}),
+            json!({"op": "rt.checkpoint", "name": "sent"}),
+        ],
+    );
+    let what = "OQ5 (b)";
+    let send = op_index(&script, "wallet.create_multisig_tx");
+    let select = op_index(&script, "wallet.select_inputs");
+    let dir = scratch("oq5b");
+    let rust = runner::run(&script, &dir.join("rust"))
+        .unwrap_or_else(|e| panic!("{what}: Rust runner: {e}"));
+    let hash = rust.results[send]["ok"]["hash"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{what}: the send failed: {}", rust.results[send]))
+        .to_owned();
+
+    // Go as written: its unrecorded state beside dcr-purse's.
+    let (plain, plain_pe) = go_run(&mut o, &script, &dir.join("go-plain"));
+    assert_eq!(plain.len(), rust.results.len(), "{what}: record count");
+    for (k, (g, r)) in plain.iter().zip(&rust.results).enumerate() {
+        if k != select {
+            check_record(what, g, r);
+        }
+    }
+    for (k, (g, r)) in plain.iter().zip(&rust.results).enumerate() {
+        if k != select {
+            assert_eq!(g["drawn"], r["drawn"], "{what}: op {k}: bytes drawn");
+        }
+    }
+    let (gsel, rsel) = (
+        &plain[select]["ok"]["selection~r"],
+        &rust.results[select]["ok"]["selection~r"],
+    );
+    eprintln!("{what}: the selection after the send, Go: {gsel}");
+    eprintln!("{what}: the selection after the send, dcr-purse: {rsel}");
+    let inputs = |v: &Value| v["inputs"].as_array().map_or(0, Vec::len);
+    assert!(
+        inputs(gsel) > inputs(rsel),
+        "{what}: Go selects the send's inputs again (QK-0797)"
+    );
+    let diffs = export_differences(&plain_pe, &rust.export);
+    print_differences(
+        &format!("{what}: Go's export as written beside dcr-purse's"),
+        &diffs,
+    );
+    let names: BTreeSet<&str> = diffs.iter().map(|(n, _, _)| n.as_str()).collect();
+    for n in ["txs", "ucredits", "uinputs"] {
+        assert!(names.contains(n), "{what}: [{n}] differs: {names:?}");
+    }
+    for n in &names {
+        assert!(
+            [
+                "txs",
+                "ucredits",
+                "uinputs",
+                "addresses",
+                "accounts",
+                "derived"
+            ]
+            .contains(n),
+            "{what}: [{n}] differs beyond what the record writes"
+        );
+    }
+    let txs = diffs.iter().find(|(n, _, _)| n == "txs").expect("[txs]");
+    assert!(
+        txs.1.iter().all(|l| !l.contains(&hash)) && txs.2.iter().any(|l| l.contains(&hash)),
+        "{what}: the send's record is dcr-purse's alone"
+    );
+
+    // Go with the transaction coming back right after the send.
+    let mut stated = script.clone();
+    stated["ops"].as_array_mut().expect("ops").insert(
+        send + 1,
+        json!({"op": "wallet.add_transaction", "tx": "ms1"}),
+    );
+    let (go_all, go_pe) = go_run(&mut o, &stated, &dir.join("go"));
+    assert!(
+        go_all[send + 1].get("ok").is_some(),
+        "{what}: Go's add_transaction: {}",
+        go_all[send + 1]
+    );
+    let go = without_records(&go_all, &[send + 1]);
+    assert_eq!(go.len(), rust.results.len(), "{what}: stated record count");
+    for (g, r) in go.iter().zip(&rust.results) {
+        check_record(&format!("{what}, stated"), g, r);
+    }
+    check_wallet_draws(what, &script, &go, &rust.results);
+    let go_cps = go_checkpoints(&go_all, &dir.join("go"));
+    compare_checkpoints(what, &go_cps, &rust.checkpoints);
+    compare_exports(what, &go_pe, &rust.export);
+    for ((name, g), (_, r)) in go_cps.iter().zip(&rust.checkpoints) {
+        compare_exports_exact(&format!("{what}: checkpoint {name}"), g, r);
+    }
+    compare_exports_exact(what, &go_pe, &rust.export);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// OQ7 (c) (decided 2026-11-29; QK-0793; PARITY.md, `purse-wallet`,
+/// multisig and consolidation, item (2)), confirmed against Go: a multisig
+/// send whose filter load fails after the publish, on an internal branch
+/// with no row and with a multisig script the wallet does not hold.
+///
+/// Go rolls the write transaction back: its export after the call is its
+/// export before it (the checkpoint `before`), so the change child's row
+/// and the imported script are gone while the network has the
+/// transaction; dcr-purse commits them, with the transaction and its
+/// credits, and returns the same error. Every record is equal but the two
+/// probes after the call (`wallet.known_address` of the P2SH address and
+/// of the change child), which Go answers `NotExist` and dcr-purse
+/// answers with the rows; both are printed with the export differences.
+/// Then Go's store is given, after the session, through Go's own store and
+/// address manager calls, what dcr-purse's call committed (the script, the
+/// transaction and its two credits, the change rows the used mark adds and
+/// the two used marks): Go's export is then dcr-purse's, compared masked
+/// (the script's seal is drawn at another place in Go's stream there).
+#[test]
+fn a_failure_after_the_multisig_publish_commits_where_go_rolls_back() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let g2 = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+    let g3 = "02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
+    // Go's MultiSigScriptV0(1, g2, g3): OP_1 <g2> <g3> OP_2 OP_CHECKMULTISIG.
+    let ms_script = format!("5121{g2}21{g3}52ae");
+    rolled_back_after_the_publish(
+        &mut o,
+        "OQ7 (c)",
+        "OQ7 (c): a failure after the multisig publish",
+        Some(
+            json!({"op": "wallet.backend_fail_filter_load", "kind": "Protocol",
+                    "text": "refused"}),
+        ),
+        json!({"op": "wallet.create_multisig_tx", "account": 0, "amount": 100_000_000,
+               "pubkeys": [g2, g3], "nrequired": 1, "minconf": 1,
+               "rand": "8c".repeat(32), "label": "msf"}),
+        &ms_script,
+        "wallet.CreateMultisigTx: protocol violation: refused",
+    );
+}
+
+/// QK-0795 (PARITY.md, `purse-wallet`, multisig and consolidation, item
+/// (3); ADR-0012 Rule 2, the outcome pending owner): a consolidation count
+/// past Go's allocation limit. Go preallocates the count twice
+/// (`wallet/createtx.go:850`, `:852`, `make([]int, 0, maxNumIns)` first),
+/// after the change address is taken; on a 64-bit host the runtime refuses
+/// a capacity whose size exceeds 2^48 bytes, so every count above 2^45
+/// panics (`makeslice: cap out of range`) and the write transaction rolls
+/// back. dcr-purse bounds the preallocation by the eligible outputs,
+/// spends every one and publishes. Each count runs on the wallet of
+/// [`multisig_divergence_script`] (three eligible outputs) on both sides:
+/// Go's panic is printed beside dcr-purse's result; every other record is
+/// equal but the published list after the call (none in Go, dcr-purse's
+/// three-input consolidation); the change cursor reads the same on both
+/// sides (Go's taken child stays consumed in memory, QK-0796); Go's export
+/// is its export without the call, and the sections in which dcr-purse's
+/// differs are printed. Counts from the host's free memory up to 2^45,
+/// which end Go's process with a fatal out-of-memory error or succeed as
+/// dcr-purse does depending on the host, are not run. The script
+/// differential cannot hold these counts (`check_record` requires an error
+/// where Go panics) and no script sends one.
+#[test]
+fn a_consolidation_count_past_gos_allocation_limit_publishes_where_go_panics() {
+    use support::compare::check_record;
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    for count in [i64::MAX, (1i64 << 45) + 1] {
+        let what = format!("QK-0795, count {count}");
+        let tail = [
+            json!({"op": "wallet.branch_next_indexes", "account": 0}),
+            json!({"op": "wallet.backend_published"}),
+        ];
+        let mut rest = vec![json!({"op": "wallet.consolidate", "inputs": count, "account": 0})];
+        rest.extend(tail.iter().cloned());
+        let script = multisig_divergence_script(&what, &rest);
+        let call = op_index(&script, "wallet.consolidate");
+        let dir = scratch("qk0795-count");
+        let rust = runner::run(&script, &dir.join("rust"))
+            .unwrap_or_else(|e| panic!("{what}: Rust runner: {e}"));
+        let (go, go_pe) = go_run(&mut o, &script, &dir.join("go"));
+        assert_eq!(go.len(), rust.results.len(), "{what}: record count");
+        eprintln!("{what}: Go:        {}", go[call]);
+        eprintln!("{what}: dcr-purse: {}", rust.results[call]);
+        assert_eq!(go[call]["err"]["kind"], "Panic", "{what}: {}", go[call]);
+        assert!(
+            go[call]["err"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("makeslice: cap out of range")),
+            "{what}: {}",
+            go[call]
+        );
+        let ok = &rust.results[call]["ok"];
+        let published = ok["published"][0][0]
+            .as_str()
+            .unwrap_or_else(|| panic!("{what}: dcr-purse published nothing: {ok}"));
+        // Version 1, then the input count: all three eligible outputs.
+        assert_eq!(&published[..10], "0100000003", "{what}: {published}");
+        let published_list = op_index(&script, "wallet.backend_published");
+        for (k, (g, r)) in go.iter().zip(&rust.results).enumerate() {
+            if k == call {
+                continue;
+            }
+            if k == published_list {
+                eprintln!("{what}: published, Go: {}", g["ok"]);
+                assert_eq!(g["ok"], json!([]), "{what}: Go published nothing");
+                assert_eq!(r["ok"][0][0].as_str(), Some(published), "{what}");
+                continue;
+            }
+            check_record(&what, g, r);
+        }
+        let diffs = export_differences(&go_pe, &rust.export);
+        print_differences(&format!("{what}: Go's export beside dcr-purse's"), &diffs);
+        assert!(
+            !diffs.is_empty(),
+            "{what}: dcr-purse's consolidation recorded"
+        );
+        let mut without = script.clone();
+        without["ops"].as_array_mut().expect("ops").remove(call);
+        let (_, go_without_pe) = go_run(&mut o, &without, &dir.join("go-without"));
+        let rolled_back = export_differences(&go_without_pe, &go_pe);
+        assert!(
+            rolled_back.is_empty(),
+            "{what}: Go's call left {rolled_back:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// QK-0807 with OQ7 (c) (PARITY.md, `purse-wallet`, multisig and
+/// consolidation, item (2)), confirmed against Go with no failure
+/// injected: a multisig send to a script `AddMultisigOut` refuses, a
+/// threshold of 0 (`OP_0 <g2> <g3> OP_2 OP_CHECKMULTISIG`, which
+/// `MultiSigScriptV0` builds) and a 1-of-17 script (17 keys, a count no
+/// small integer pushes), each on the wallet of
+/// [`multisig_divergence_script`] (an internal branch with no row, a script
+/// the wallet does not hold). Both sides build, sign and publish the
+/// transaction and load the P2SH address's filter; `insertMultisigOutIntoTxMgr`
+/// then fails, `invalid m-of-n multisig script` (`wallet/udb/txmined.go:
+/// 1805-1808`). Go rolls back (its export after the call is its export
+/// before it, the change child's row and the imported script gone) while
+/// the network holds a P2SH output; dcr-purse returns the same error and
+/// keeps the change row, the script, the transaction and its credits,
+/// with no multisig output row on either side. Then Go's store is given
+/// what dcr-purse committed and its export is dcr-purse's (masked), as in
+/// [`a_failure_after_the_multisig_publish_commits_where_go_rolls_back`].
+#[test]
+fn an_unrecordable_multisig_script_commits_where_go_rolls_back() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let g2 = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+    let g3 = "02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
+    let err = "wallet.CreateMultisigTx: I/O error: invalid m-of-n multisig script";
+    // Go's MultiSigScriptV0(0, g2, g3).
+    let zero = format!("0021{g2}21{g3}52ae");
+    rolled_back_after_the_publish(
+        &mut o,
+        "QK-0807, threshold 0",
+        "QK-0807: a multisig send needing no signature",
+        None,
+        json!({"op": "wallet.create_multisig_tx", "account": 0, "amount": 100_000_000,
+               "pubkeys": [g2, g3], "nrequired": 0, "minconf": 1,
+               "rand": "8e".repeat(32), "label": "msf"}),
+        &zero,
+        err,
+    );
+    // Go's MultiSigScriptV0(1, k·G for k = 1 to 17): the count 17 is the
+    // one-byte push 0x11, not a small integer.
+    let keys: Vec<String> = (1..=17u32).map(nth_generator_multiple).collect();
+    let seventeen = format!(
+        "51{}0111ae",
+        keys.iter().map(|k| format!("21{k}")).collect::<String>()
+    );
+    rolled_back_after_the_publish(
+        &mut o,
+        "QK-0807, 17 keys",
+        "QK-0807: a multisig send to 17 keys",
+        None,
+        json!({"op": "wallet.create_multisig_tx", "account": 0, "amount": 100_000_000,
+               "pubkeys": keys, "nrequired": 1, "minconf": 1,
+               "rand": "8f".repeat(32), "label": "msf"}),
+        &seventeen,
+        err,
+    );
+}
+
+/// The compressed public key of `k`·G on secp256k1, for 1 <= k <= 17
+/// (the keys of the 17-key script above; hex, as Go's runner takes them).
+fn nth_generator_multiple(k: u32) -> String {
+    const KEYS: [&str; 17] = [
+        "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+        "02e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13",
+        "022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4",
+        "03fff97bd5755eeea420453a14355235d382f6472f8568a18b2f057a1460297556",
+        "025cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc",
+        "022f01e5e15cca351daff3843fb70f3c2f0a1bdd05e5af888a67784ef3e10a2a01",
+        "03acd484e2f0c7f65309ad178a9f559abde09796974c57e714c35f110dfc27ccbe",
+        "03a0434d9e47f3c86235477c7b1ae6ae5d3442d49b1943c2b752a68e2a47e247c7",
+        "03774ae7f858a9411e5ef4246b70c65aac5649980be5c17891bbec17895da008cb",
+        "03d01115d548e7561b15c38f004d734633687cf4419620095bc5b0f47070afe85a",
+        "03f28773c2d975288bc7d1d205c3748651b075fbc6610e58cddeeddf8f19405aa8",
+        "03499fdf9e895e719cfd64e67f07d38e3226aa7b63678949e6e49b241a60e823e4",
+        "02d7924d4f7d43ea965a465ae3095ff41131e5946f3c85f79e44adbcf8e27e080e",
+        "03e60fce93b59e9ec53011aabc21c23e97b2a31369b87a5ae9c44ee89e2a6dec0a",
+        "03defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34",
+    ];
+    KEYS[usize::try_from(k - 1).expect("index")].to_owned()
+}
+
+/// The body of the two tests above: on the wallet of
+/// [`multisig_divergence_script`], `fail` (a scripted failure, or none)
+/// and then the multisig send `send` (labelled `msf`, paying `ms_script`'s
+/// P2SH address with change), which publishes and then fails with `err`
+/// on both sides. Checks Go's rollback (its export before and after the
+/// call equal, the P2SH and change rows `NotExist`), dcr-purse's commit
+/// (both rows held), every other record and the bytes drawn equal, prints
+/// the export differences, then gives Go's store what dcr-purse committed
+/// and compares the exports masked.
+fn rolled_back_after_the_publish(
+    o: &mut purse_testutil::Oracle,
+    what: &str,
+    name: &str,
+    fail: Option<Value>,
+    send: Value,
+    ms_script: &str,
+    err: &str,
+) {
+    use support::compare::{check_record, check_wallet_draws, compare_exports, go_checkpoints};
+    let mut rest = vec![
+        json!({"op": "rt.checkpoint", "name": "before"}),
+        json!({"op": "wallet.branch_next_indexes", "account": 0}),
+    ];
+    rest.extend(fail);
+    rest.extend([
+        send,
+        json!({"op": "wallet.branch_next_indexes", "account": 0}),
+        json!({"op": "wallet.known_address", "addr": {"p2sh": ms_script}}),
+        json!({"op": "wallet.known_address", "addr": {"acct": 0, "branch": 1, "index": 0}}),
+        json!({"op": "wallet.backend_published"}),
+        json!({"op": "wallet.backend_filter_loads"}),
+    ]);
+    let script = multisig_divergence_script(name, &rest);
+    let send = op_index(&script, "wallet.create_multisig_tx");
+    let probes = [send + 2, send + 3];
+    let dir = scratch("oq7c");
+    let rust = runner::run(&script, &dir.join("rust"))
+        .unwrap_or_else(|e| panic!("{what}: Rust runner: {e}"));
+    let (go, go_pe) = go_run(o, &script, &dir.join("go"));
+    assert_eq!(go.len(), rust.results.len(), "{what}: record count");
+    assert_eq!(
+        rust.results[send]["err"]["text"], err,
+        "{what}: dcr-purse returns Go's error"
+    );
+    for (k, (g, r)) in go.iter().zip(&rust.results).enumerate() {
+        if probes.contains(&k) {
+            eprintln!("{what}: op {k}, Go: {g}");
+            eprintln!("{what}: op {k}, dcr-purse: {r}");
+            assert_eq!(
+                g["err"]["kind"], "NotExist",
+                "{what}: op {k}: Go rolled the row back"
+            );
+            assert!(
+                r.get("ok").is_some(),
+                "{what}: op {k}: dcr-purse committed the row"
+            );
+        } else {
+            check_record(what, g, r);
+        }
+    }
+    // The publish happened on both sides: its output 0 pays the script's
+    // P2SH address.
+    let published = &go[send + 4]["ok"];
+    eprintln!("{what}: published (Go's record): {published}");
+    assert_eq!(
+        published.as_array().map(Vec::len),
+        Some(1),
+        "{what}: one publish"
+    );
+    check_wallet_draws(what, &script, &go, &rust.results);
+    let go_cps = go_checkpoints(&go, &dir.join("go"));
+    let before = &go_cps
+        .iter()
+        .find(|(n, _)| n == "before")
+        .expect("before")
+        .1;
+    // Go's rollback leaves the store as it was before the call.
+    let rolled_back = export_differences(before, &go_pe);
+    print_differences(&format!("{what}: Go before and after"), &rolled_back);
+    assert!(rolled_back.is_empty(), "{what}: Go's store changed");
+    let diffs = export_differences(&go_pe, &rust.export);
+    print_differences(&format!("{what}: Go's export beside dcr-purse's"), &diffs);
+    assert!(!diffs.is_empty(), "{what}: dcr-purse committed nothing");
+
+    // What dcr-purse committed, given to Go's store after the session.
+    let mut stated = script.clone();
+    let ops = stated["ops"].as_array_mut().expect("ops");
+    let appended = [
+        json!({"op": "mgr.import_script", "script": ms_script}),
+        json!({"op": "store.insert_mem_pool_tx", "tx": "msf"}),
+        json!({"op": "store.add_credit", "tx": "msf", "index": 0, "account": 2_147_483_647}),
+        json!({"op": "store.add_credit", "tx": "msf", "index": 1, "account": 0, "change": true}),
+        json!({"op": "mgr.sync_account_to_addr_index", "account": 0, "index": 6, "branch": 1}),
+        json!({"op": "mgr.mark_used", "addr": {"p2sh": ms_script}}),
+        json!({"op": "mgr.mark_used", "addr": {"acct": 0, "branch": 1, "index": 0}}),
+    ];
+    ops.extend(appended.iter().cloned());
+    let (go_all, go_stated_pe) = go_run(o, &stated, &dir.join("go-stated"));
+    for r in &go_all[go.len()..] {
+        assert!(r.get("err").is_none(), "{what}: Go's statement: {r}");
+    }
+    print_differences(
+        &format!("{what}: Go's stated export beside dcr-purse's"),
+        &export_differences(&go_stated_pe, &rust.export),
+    );
+    compare_exports(&format!("{what}, stated"), &go_stated_pe, &rust.export);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// OQ5 (b) with an amount of 0 (QK-0797's dated note of 2026-12-01;
+/// PARITY.md, `purse-wallet`, multisig and consolidation, item (1)): the
+/// record before the publish credits every output whose address the
+/// wallet knows (`insertCreditsIntoTxMgr`, `wallet/createtx.go:276-301`,
+/// which has no zero-value test), so the 0-atom P2SH output is credited to
+/// the imported account (the used mark it then asks for does nothing for
+/// an imported script, `MarkUsed`, `wallet/udb/addressmanager.go:
+/// 1872-1893`); Go's `processTransactionRecord`, when the transaction
+/// comes back, skips a zero-value output that is not a ticket commitment
+/// (`wallet/chainntfns.go:568-571`). Both sides run the script with the
+/// transaction coming back right after the send (the scripts' statement of
+/// OQ5 (b)): every record and the bytes drawn are equal, and the exports
+/// differ in the 0-atom unmined credit alone, with the imported account's
+/// two balance lines it brings into the derived section (each 0), all
+/// printed. Given that credit through Go's own `AddCredit`, Go's export is
+/// dcr-purse's.
+#[test]
+fn a_zero_value_multisig_output_is_credited_where_go_never_credits_it() {
+    use support::compare::{check_record, check_wallet_draws, compare_exports};
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let g2 = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+    let g3 = "02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
+    let script = multisig_divergence_script(
+        "OQ5 (b): a zero-value multisig output",
+        &[
+            json!({"op": "wallet.create_multisig_tx", "account": 0, "amount": 0,
+                   "pubkeys": [g2, g3], "nrequired": 1, "minconf": 1,
+                   "rand": "8d".repeat(32), "label": "mz"}),
+            json!({"op": "wallet.add_transaction", "tx": "mz"}),
+            json!({"op": "wallet.fetch_p2sh_multisig_output", "outpoint": {"tx": "mz", "index": 0}}),
+            json!({"op": "wallet.branch_next_indexes", "account": 0}),
+            json!({"op": "wallet.backend_published"}),
+        ],
+    );
+    let what = "OQ5 (b), amount 0";
+    let send = op_index(&script, "wallet.create_multisig_tx");
+    let dir = scratch("oq5b-zero");
+    let rust = runner::run(&script, &dir.join("rust"))
+        .unwrap_or_else(|e| panic!("{what}: Rust runner: {e}"));
+    let hash = rust.results[send]["ok"]["hash"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{what}: the send failed: {}", rust.results[send]))
+        .to_owned();
+    let (go, go_pe) = go_run(&mut o, &script, &dir.join("go"));
+    assert_eq!(go.len(), rust.results.len(), "{what}: record count");
+    for (g, r) in go.iter().zip(&rust.results) {
+        check_record(what, g, r);
+    }
+    check_wallet_draws(what, &script, &go, &rust.results);
+    let diffs = export_differences(&go_pe, &rust.export);
+    print_differences(&format!("{what}: Go's export beside dcr-purse's"), &diffs);
+    let ucredits = diffs
+        .iter()
+        .find(|(n, _, _)| n == "ucredits")
+        .unwrap_or_else(|| panic!("{what}: [ucredits] equal: {diffs:?}"));
+    assert!(ucredits.1.is_empty(), "{what}: a credit only Go holds");
+    assert_eq!(
+        ucredits.2.len(),
+        1,
+        "{what}: one credit only dcr-purse holds"
+    );
+    let only = &ucredits.2[0];
+    for want in [hash.as_str(), "index=0 ", "amount=0 ", "account=2147483647"] {
+        assert!(only.contains(want), "{what}: {want} in {only}");
+    }
+    for (name, g, r) in &diffs {
+        match name.as_str() {
+            "ucredits" => {}
+            // The imported account's balances, which only an account with
+            // a credit has: all 0.
+            "derived" => {
+                assert!(g.is_empty(), "{what}: derived lines only Go holds");
+                for l in r {
+                    assert!(
+                        l.starts_with("balance num=2147483647 ")
+                            && l.contains(" spendable=0 total=0 "),
+                        "{what}: {l}"
+                    );
+                }
+            }
+            _ => panic!("{what}: [{name}] differs beyond the credit"),
+        }
+    }
+    // The credit, given to Go's store after the session.
+    let mut stated = script.clone();
+    stated["ops"]
+        .as_array_mut()
+        .expect("ops")
+        .push(json!({"op": "store.add_credit", "tx": "mz", "index": 0, "account": 2_147_483_647}));
+    let (go_all, go_stated_pe) = go_run(&mut o, &stated, &dir.join("go-stated"));
+    for r in &go_all[go.len()..] {
+        assert!(r.get("err").is_none(), "{what}: Go's statement: {r}");
+    }
+    compare_exports(&format!("{what}, stated"), &go_stated_pe, &rust.export);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Runs `script` on both sides with OQ4 (b) stated in Go's input

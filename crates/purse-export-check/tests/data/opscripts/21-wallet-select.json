@@ -1099,6 +1099,39 @@
    "published": false
   },
   {
+   "op": "wallet.create_multisig_tx",
+   "account": 0,
+   "amount": 1000,
+   "pubkeys": [
+    "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+   ],
+   "nrequired": 1,
+   "minconf": 1,
+   "rand": "8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e"
+  },
+  {
+   "op": "wallet.consolidate",
+   "inputs": 2,
+   "account": 0
+  },
+  {
+   "op": "wallet.fetch_p2sh_multisig_output",
+   "outpoint": {
+    "tx": "u1",
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.prepare_redeem_multisig_out_tx_output",
+   "tx": "n21",
+   "amount": 100000,
+   "script": "76a914abababababababababababababababababababab88ac"
+  },
+  {
+   "op": "wallet.backend_fail_filter_load",
+   "text": "refused"
+  },
+  {
    "op": "wallet.lock"
   },
   {

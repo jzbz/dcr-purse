@@ -89,15 +89,17 @@ func installBackend(w *wallet.Wallet, backend string) {
 // recordingBackend is the session's network backend when wallet.open asks
 // for one: it records PublishTransactions in call order (answering each
 // with the next failure wallet.backend_fail_publish queued, nil when none
-// is left) and LoadTxFilter calls, answers StakeDifficulty with 0 and Synced with (false, 0) as
-// network_test.go's mockNetwork does, and answers "not scripted" for
-// Blocks, CFiltersV2, Rescan and PublishMixMessages. Every method but
-// Synced and WrapContext returns the context's error, recording nothing,
-// when called with a cancelled context. It is purse-wallet's
-// ScriptedBackend (crates/purse-wallet/src/scripted.rs) with at most
-// publish failures scripted; wallet.network_backend reports that it is installed, and the
-// operations that read its records come with the wallet calls that reach
-// it (brief Phase 4, P3 on).
+// is left) and LoadTxFilter calls (answering each with the next failure
+// wallet.backend_fail_filter_load queued, nil when none is left), answers
+// StakeDifficulty with 0 and Synced with (false, 0) as network_test.go's
+// mockNetwork does, and answers "not scripted" for Blocks, CFiltersV2,
+// Rescan and PublishMixMessages. Every method but Synced and WrapContext
+// returns the context's error, recording nothing, when called with a
+// cancelled context. It is purse-wallet's ScriptedBackend
+// (crates/purse-wallet/src/scripted.rs) with at most publish and filter
+// load failures scripted; wallet.network_backend reports that it is
+// installed, and the operations that read its records come with the
+// wallet calls that reach it (brief Phase 4, P3 on).
 type recordingBackend struct {
 	mu        sync.Mutex
 	published [][]*wire.MsgTx
@@ -111,6 +113,9 @@ type recordingBackend struct {
 	// calls (ops_wallet_send.go).
 	reportedPublished int
 	publishFailures   []error
+	// loadFailures are the results wallet.backend_fail_filter_load
+	// queued for later LoadTxFilter calls (ops_wallet_multisig.go).
+	loadFailures []error
 }
 
 // filterLoad is one LoadTxFilter call: reload, the addresses encoded, the
@@ -174,6 +179,11 @@ func (b *recordingBackend) LoadTxFilter(ctx context.Context, reload bool, addrs 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.loads = append(b.loads, l)
+	if len(b.loadFailures) > 0 {
+		err := b.loadFailures[0]
+		b.loadFailures = b.loadFailures[1:]
+		return err
+	}
 	return nil
 }
 

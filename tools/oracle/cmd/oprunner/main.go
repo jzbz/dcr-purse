@@ -289,6 +289,12 @@
 //	  NewChangeAddress,                      wallet.new_change_address,
 //	  SyncLastReturnedAddress                wallet.sync_last_returned_address
 //	                                         (ops_wallet_addr.go)
+//	Wallet.individualSplit (private;       wallet.individual_split
+//	  the copy's helper IndividualSplit)     (ops_wallet_split.go; rand?)
+//
+// The unmined record path, the sends, and the multisig and consolidation
+// paths are listed in ops_wallet_unmined.go, ops_wallet_send.go and
+// ops_wallet_multisig.go.
 //
 // Not covered, and why:
 //
@@ -296,7 +302,7 @@
 //	                    exists, and dcr-purse reads no dcrwallet database
 //	                    (ADR-0013)
 //	UseLogger           logging only
-//	the rest of the     transaction creation, ticket purchase, discovery: not yet
+//	the rest of the     ticket purchase, mixing, discovery: not yet
 //	  wallet package    operations; their draws (wallet/createtx.go, txauthor) reach
 //	                    the seeded stream through the copies, and the chain-backend
 //	                    paths need a backend the runner does not give; spec 23's

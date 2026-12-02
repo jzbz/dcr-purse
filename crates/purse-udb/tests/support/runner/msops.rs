@@ -84,11 +84,11 @@ enum PubKeyArg {
 }
 
 impl Runner {
-    /// Go's `streamKey` for this module: with `rand`, the runner's shared
-    /// stream restarts under it (Go's `rand.Reseed`, right before the
-    /// call), so whatever the call draws, the address manager included,
-    /// comes from it.
-    fn restart_stream(&mut self, a: &Args<'_>) -> Result<(), String> {
+    /// Go's `streamKey` for this module and `runner/splitops.rs`: with
+    /// `rand`, the runner's shared stream restarts under it (Go's
+    /// `rand.Reseed`, right before the call), so whatever the call draws,
+    /// the address manager included, comes from it.
+    pub(super) fn restart_stream(&mut self, a: &Args<'_>) -> Result<(), String> {
         if a.has("rand") {
             let k: [u8; 32] = a
                 .hex("rand")?

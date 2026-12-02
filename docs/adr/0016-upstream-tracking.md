@@ -326,7 +326,10 @@ citations, so it can only report.
       upstream file with its package clause changed. Repeat the hand audit
       of the unmodified dependencies listed in `copies_test.go`'s header,
       and run `go test ./...` in `tools/oracle`, which the cargo workspace
-      does not run.
+      does not run. *(2026-12-02: the `wallet` copy's directory also holds
+      the runner's own test helpers, `purse_helpers.go`, which the
+      regeneration leaves alone; re-read it against the new code, its
+      cited lines included.)*
    5. Run the workspace with `PURSE_REQUIRE_ORACLE=1`. Every live
       differential now runs against the new Go. A failure is an upstream
       change in a crate already ported: it is ported in this change, or

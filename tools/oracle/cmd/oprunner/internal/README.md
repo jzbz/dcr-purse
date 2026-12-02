@@ -20,6 +20,18 @@ instead:
 | `rand` | `github.com/decred/dcrd/crypto/rand` v1.0.1: `default.go`, `doc.go`, `uniform.go` | nothing; `prng.go` here is not a copy but the seeded stream that replaces upstream's `prng.go` and `prng_arc4random.go` |
 | `seam` | — | the injected clock and processor count |
 
+The `wallet` directory also holds one file that is not a copy,
+`purse_helpers.go` (2026-12-02): test helpers that export the copied
+package's private functions to the runner by calling them, or repeat, token
+for token, statements that are inline in a function no helper can call.
+`IndividualSplit` calls `individualSplit`, and `NeededPerTicket` repeats
+`purchaseTickets`' per-ticket amount, for `wallet.individual_split`
+(`../ops_wallet_split.go`). The file is listed by name in the `own` field
+of the copy's entry in `../copies_test.go`, as `rand/prng.go` is in its
+own; it changes no copied file, the seam scan below reads it with the
+copies, and a test (`../ops_wallet_split_test.go`) holds the repeated
+statements to the copy's.
+
 The `udb` copy imports the `txauthor` copy so that the `InputDetail`
 values its input sources return are of the type the `wallet` copy hands
 to `txauthor`.
@@ -44,7 +56,8 @@ Each copied file keeps its upstream copyright and license header.
 `../copies_test.go` fails unless every copy equals the upstream file of the
 module version `go.mod` pins, as found in the module cache, after exactly
 the listed rewrites (each with its expected count) and a gofmt pass, and
-unless each directory holds nothing else. The counts cover only the files
+unless each directory holds nothing else but the files it lists as its
+own (`rand/prng.go` and `wallet/purse_helpers.go`). The counts cover only the files
 a rewrite names, so a second test parses every copied file and fails on
 any reference to `time.Now`, `time.Since`, `time.Until` or
 `runtime.NumCPU`, and on any import of `crypto/rand`, `math/rand`,

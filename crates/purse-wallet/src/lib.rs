@@ -26,7 +26,9 @@
 //! ([`Wallet::create_multisig_tx`], [`Wallet::consolidate`],
 //! [`Wallet::fetch_p2sh_multisig_output`],
 //! [`Wallet::prepare_redeem_multisig_out_tx_output`]; modules `multisig`
-//! and `consolidate`).
+//! and `consolidate`); and the individual split transaction a ticket
+//! purchase funds its tickets from ([`Wallet::individual_split`]; module
+//! `split`).
 //!
 //! | Go (`wallet`) | Rust | Status |
 //! |---|---|---|
@@ -87,6 +89,7 @@
 //! | `CreateMultisigTx`, `txToMultisig`, `insertMultisigOutIntoTxMgr`, `CreatedTx` | [`Wallet::create_multisig_tx`], [`Wallet::create_multisig_tx_with`], [`CreatedTx`], [`multisig_fee_allowance`] | ported, with OQ5 (b): the transaction and its credits recorded before the publish (QK-0264, QK-0797), and OQ7 (c): no step after the publish rolls back (QK-0793); QK-0806 and QK-0808 reproduced; module `multisig` |
 //! | `Consolidate`, `compressWallet`, `insertIntoTxMgr`, `insertCreditsIntoTxMgr` | [`Wallet::consolidate`], [`Wallet::consolidate_with`] | ported (QK-0265 reproduced; QK-0795's negative count `InsufficientBalance`, ADR-0012 Rule 2(a), and a count past Go's allocation limit consolidated, decided 2026-12-02; OQ7 (c)); module `consolidate` |
 //! | `FetchP2SHMultiSigOutput`, `PrepareRedeemMultiSigOutTxOutput`, `P2SHMultiSigOutput`, `BlockIdentity`, `OutputRedeemer` | [`Wallet::fetch_p2sh_multisig_output`], [`Wallet::prepare_redeem_multisig_out_tx_output`], [`P2shMultiSigOutput`], [`BlockIdentity`], [`OutputRedeemer`] | ported (spec 10 quirk 44 reproduced) |
+//! | `individualSplit` (`wallet/createtx.go:1095-1150`), the fields of `PurchaseTicketsRequest` it reads, the per-ticket amount of `purchaseTickets` (`:1219-1242`) | [`Wallet::individual_split`], [`Wallet::individual_split_with`], [`PurchaseTicketsRequest`], [`needed_per_ticket`] | ported (QK-0272 reproduced; the request type the subset Phase 9 extends; `makeTicket`, `mixedSplit`, `purchaseTickets` and the vote builder not ported, OQ9 (a); module `split`) |
 //! | `NotificationServer.notifyRemovedTransaction` (the sending side) | [`NotificationSink::removed_transaction`] | the hash passed after the abandon commits; recorded by [`RecordingSink`] |
 //! | `NotificationServer.notifyUnminedTransaction` (the sending side) | [`NotificationSink`], [`TxView`], [`RecordingSink`], [`Notification`], [`Wallet::set_notification_sink`] | both of Go's arguments passed (a read-only view of the open write transaction, and the details), the details recorded; the server and the comparison with Go are Phase 5's |
 //!
@@ -136,6 +139,10 @@
 //! [`Wallet::new_unsigned_transaction`] holds the set across its read
 //! transaction and its change row's write transaction, as Go does;
 //! [`Wallet::publish_transaction`] takes it around its record only.
+//! [`Wallet::individual_split`] issues its split address first, in a
+//! write transaction of its own with no lock set held, then authors and
+//! records as a send does; with `dont_sign_tx` the set is released when
+//! authoring ends.
 //!
 //! # Divergences
 //!
@@ -401,6 +408,34 @@
 //! needs a store failure after the publish, which no script reaches; the
 //! unit tests above cover it.
 //!
+//! The individual split (module `split`) is checked by `tests/split.rs`
+//! against the pinned source: a model of Go's `individualSplit` (the split
+//! and change addresses from the address buffers under the wrap gap
+//! policy, the store's input source on a twin of the stream,
+//! `purse_txauthor`'s loop, no change position) holds the transaction's
+//! outputs, their order and its inputs, and the bytes drawn, in splits
+//! over random UTXO sets, counts, ticket prices, fees, confirmation
+//! counts, accounts, caller locks, `dont_sign_tx` and refused publishes
+//! (`PURSE_WALLET_SPLIT_SCRIPTS` cases, 12 by default); targeted tests
+//! cover splits without change, a count of 0 with and without a relay fee,
+//! output totals at the ends of `int64` (QK-0744, QK-0753), many outputs,
+//! the size limit, both wrap gap policies at a gap limit of 2, a locked
+//! and a watching-only wallet, the high-fee guard, minimum confirmations,
+//! locked outputs, a refused publish (QK-0804), no backend (QK-0204),
+//! refused filter loads, the imported account and splits on several
+//! threads; the unit tests in `src/split.rs` pin QK-0272 and Go's
+//! per-ticket amount. No upstream test exercises `individualSplit` at the
+//! pin. It runs against Go in the operation-script differential
+//! (`wallet.individual_split`, whose Go side is a test helper of the
+//! runner's copy of the wallet package; ADR-0002, addendum "The wallet's
+//! individual split transactions"): the hand-written scripts `89` to `94`
+//! of `crates/purse-udb/tests/data/opscripts` (the four networks, a
+//! watching-only wallet, failing filter loads) and generated scripts, the
+//! transactions, the published transactions, the filter loads, the bytes
+//! drawn and the exports equal, with OQ4 (b) stated in the scripts for the
+//! split addresses of splits that fail, stay unsigned, or succeed without
+//! an output to credit.
+//!
 //! The address buffers and issuance: upstream's `TestAddresses` (the
 //! wallet-level part) and `TestAccountIndexes` (`wallet/addresses_test.go`)
 //! are ported (`tests/upstream_addresses.rs`); `tests/addresses.rs` covers
@@ -442,6 +477,7 @@ mod scripted;
 mod secrets;
 mod select;
 mod sign;
+mod split;
 mod unmined;
 mod wallet;
 mod watch;
@@ -477,4 +513,5 @@ pub use sign::{
     PREV_OUTPUT_OUT_OF_RANGE, PrevScripts, REDACTED, SANITY_VERIFY_FLAGS, SCRIPT_VERSION_ASSUMED,
     SignatureError, outpoint_key, validate_msg_tx, validate_tx_input,
 };
+pub use split::{PurchaseTicketsRequest, needed_per_ticket};
 pub use wallet::{Config, HeldOutpoints, LockedOutpoint, Wallet, create, create_watch_only};

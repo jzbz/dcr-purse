@@ -1,0 +1,184 @@
+purse-export 2
+# Go's export at checkpoint watching of crates/purse-udb/tests/data/opscripts/93-wallet-split-watching.json,
+# run by tools/oracle/cmd/oprunner; see crates/purse-udb/tests/data/addrmgr_opvectors.txt.
+@network=simnet
+@chain=full
+@decrypt=public
+@derived=1
+@privcheck=0
+@origin=dcrwallet-udb/26
+@exporter=tools/oracle/cmd/oprunner
+=section wallet 1
+=type wallet 0 watchonly:b? lastaccount:u? lastimported:u? mgrcreated:u?~^ txcreated:i?~^ minedbal:i?^
+wallet watchonly=1 lastaccount=0 lastimported=2147483648 mgrcreated=1796500000 txcreated=1796500000 minedbal=680000000
+=end wallet records=1 sha256=6ec5414c85450ef952d326cbdc3c7267964c3cde4eceb89f1ba050739a00191d msha256=43095f861dc389d6159d8603afe41de7610aa8bf0013f3db33f43b839310694d
+=section masterkeys 1
+=type masterkey 1 which:e salt:x~ digest:x~ n:u r:u p:u
+masterkey which=priv salt=22c04159359e7c2b7461439e488fbcede9ca56b2f852581819c3eeb9f076e6cd digest=089bce422ceb3a017834b7b0ba958f17c20d7b6e15164ceece01da6e09b8eb8d n=2 r=1 p=1
+masterkey which=pub salt=dc82c0d6c6ce9e3973c401154b3e0e9855019ea6fa9b416851077663fdce7a0b digest=6fbfb156a93fd4d2dd1ff259e53908ef76141a30e2fb4a27463ecd683ac53045 n=2 r=1 p=1
+=end masterkeys records=2 sha256=02049265963e4e094efabb6402fe90b5c86f545308f01eab17dc1bf6798d1e09 msha256=e954200a921b2d9c3e5f80b0f77b7c040600f889d47043e683824d26af056bf0
+=section cryptokeys 1
+=type cryptokey 1 which:e sealed:x~
+cryptokey which=priv sealed=6b5c60f50d02f92e49bb1dd2443f9327a8f21deda77ec1c91abbef05c9c31c23b7c11b738aeabeb11f3a36c396e70c5d42e37e47fd1998d962e329154ad8d9a778a519886e56c494
+cryptokey which=pub sealed=ebaf9a0d3feb0e2ed82543d86b83d7cb2b449e01dc51e47447bf14269dac59248c2450bad9ef08f8c58119f62655728f8d47d7eb3746a375e96f5316ef75b539d22fc07630d1336b
+=end cryptokeys records=2 sha256=1eebf50d841b93b5625753e7e32aedef59bab48f5f101a129fbfbc5d73062755 msha256=06650dc5542a4ae804313292341cfa73cad39ab66c476104c8dbcbda904a3dd4
+=section cointypes 1
+=type cointype 1 which:e encpub:x?~ encpriv:x?~ xpub:s?
+=type slip0044acct0 0 encpub:x~ encpriv:x~ nextext:u nextint:u name:s xpub:s?
+=end cointypes records=0 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 msha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+=section accounts 1
+=type account 1 num:u type:u name:s? idname:s? encpub:x~ encpriv:x~ kdfsalt:x?~ kdftime:u? kdfmem:u? kdfthreads:u?~ extused:u? intused:u? extret:u? intret:u? xpub:s?
+account num=0 type=1 name="default" idname="default" encpub=c0f02c2254fb939e7d2d15070a98605762ec15b2b85dc2c6c37fdadbc7e166d43ea141786fbd0849770e3938853dc7b404d71d000292c354dce34be9f5f186010c720c6c9e76385df41ceb680300db497dce9170c798c50cbcc05efda74a1663455fc8c8d3843570486b32c19318b82610026ad6bc62aff67f24764323243680cc83c3012b7dc8c6935577a630ce763b660612a2321ae6 encpriv=312e12c9dc865bd611f068bf1ad374190b1e2d98c964a839e17658fefc583526d7904df7dbea504457dee3bc2c9dc1dc7d839ba0414c4413ea2c0f12c3a77e7c5f8aa5f7920f0abb5991108bd3b7ec6f7ecab622d3eb97c7c31d05173da4cc4d02e18f98302aa63d4daeff2e260e8aad6e16fe586f2d5b4e3da434492011eed3933f3171d43645c804f5d057ef1d522ea2d9f0bbc7a101 kdfsalt=- kdftime=- kdfmem=- kdfthreads=- extused=4294967295 intused=4294967295 extret=4294967295 intret=5 xpub="spubVUuM4HdQHji8boSkdAGt223h9W8XTSHpqJot5nS1G6hguY8viZXzHYXNbzmqgLgWTQoxy9jhuVtGGTuwrXcBMDVXG2fMcRpyMWY9WF1cMaA"
+account num=2147483647 type=1 name="imported" idname="imported" encpub=_ encpriv=_ kdfsalt=- kdftime=- kdfmem=- kdfthreads=- extused=0 intused=0 extret=0 intret=0 xpub=-
+account num=2147483648 type=1 name="watched" idname="watched" encpub=033aa0a5108f184561fb1d4d5f28b5ced9d91df2c1e67a5fbc11672508cd0fe636740c69089d9a6d28b7bd1a3b3e75e27a5c9f768071b34c9bfd30d1b6b568aae0239876df0bac4f149cb21d288a53cb120fff3c477289e042ecd4f671fc69b2c56eb2f7174999630490d768cb982952c1c67cecac8daba92dd2e928de936b515d54bdf8dd38a517fb0f5c0b83d0dd592534e387aa7d28 encpriv=_ kdfsalt=- kdftime=- kdfmem=- kdfthreads=- extused=4294967295 intused=4294967295 extret=4294967295 intret=2 xpub="spubVUuM4HdQHji911g53JxHemz9X8u4Y1ffsUr3MiEiCEcyeMJAAXhy3fd3Xagp9JahvLX55WbwfGm3zF1Qcak9qrp7rWesnSZwFNigxgMK2a9"
+=end accounts records=3 sha256=e2be7503954f121b591a7590788480405e28a433b674e923867eb065af31e410 msha256=069385ac0129ec3f0864a5ff3551442bee397765b45112355992613976c15b8a
+=section accountnames 1
+=type nameindex 1 name:s num:u?
+nameindex name="default" num=0
+nameindex name="imported" num=2147483647
+nameindex name="watched" num=2147483648
+=end accountnames records=3 sha256=b367fdf07075d1a5dcefe55e1ceb3de0fd1726e0fdb86620e525b2bf6480ddf1 msha256=b367fdf07075d1a5dcefe55e1ceb3de0fd1726e0fdb86620e525b2bf6480ddf1
+=section addresses 1
+=type address 1 key:x id:x? addr:s? type:e account:u idxacct:u? inset:b branch:u? index:u? encpub:x?~ encpriv:x?~ enchash:x?~ script:x? pubkey:x? added:u~^
+address key=13457216f8a3489716a74c0096bb054862c3e21b4a1ffba89c3f5a21c41f75b0 id=09c38ed8668dab1cebe5623f2d9d27789c3c983c addr="SsVEu3FsDPuA9VcBtTbiJNj37vm61EPc6Fe" type=chain account=0 idxacct=0 inset=1 branch=1 index=3 encpub=- encpriv=- enchash=- script=- pubkey=- added=1796500000
+address key=1cf995c4628ccf0b6b2342303d5ddc26ca5804eaf444969775051725f225df52 id=2032cb64ced557149794a978a7a06500f9e42ec7 addr="SsXHXAKsKaUAcCj77uvbiwsazz8Y6n9qHrL" type=chain account=2147483648 idxacct=2147483648 inset=1 branch=1 index=0 encpub=- encpriv=- enchash=- script=- pubkey=- added=1796500000
+address key=1ed6d49cd4a01f312514b51c76d400380f084aa8a67ae92f9b6bf519cc29a6dc id=e9d8161cd64ab8a1d4ef8d8b53e67f48fdcada75 addr="SsqfizZhNND8rdbn1zynwNgKyAQ96V49S21" type=chain account=0 idxacct=0 inset=1 branch=0 index=1 encpub=- encpriv=- enchash=- script=- pubkey=- added=1796500000
+address key=23b0c1afc8e0039ed2b85032120964bc59eae8e18e8b254ba246d0a076eae1f1 id=66e4995830e6299c7c29e39e050ea534563caa17 addr="SsdjKTpvm112ZMKu1Z8Jr5hCbbRffBSBAHx" type=chain account=0 idxacct=0 inset=1 branch=1 index=5 encpub=- encpriv=- enchash=- script=- pubkey=- added=1796500000
+address key=328f6391721c1b727f15b56c5f923b5b3d6595db7b8bd6468034a4ce4b1a1d56 id=896bfad1c5ebf0227cd08302e57ac5b9fd33eba7 addr="Ssgstcmb9Moshfk1rfwLmii5qsuifbaEEFN" type=chain account=2147483648 idxacct=2147483648 inset=1 branch=0 index=0 encpub=- encpriv=- enchash=- script=- pubkey=- added=1796500000
+address key=6bda46ad538a4a77626dbd2431a4af08caa3b4c7f40bbd0629e3be65144c6106 id=f721c1479858c9787427bc0785f5264df2bfd344 addr="Ssrsz2eJEeuVRm8nABYYeyLZg4RwZoj398L" type=chain account=0 idxacct=0 inset=1 branch=1 index=1 encpub=- encpriv=- enchash=- script=- pubkey=- added=1796500000
+address key=6ea942bdab0935a1f8a775685d6e0f61651b7f679497cbcc234331d04a51512c id=eb1c2fce144fd0b0aff826408240453d92d05b0a addr="SsqnRFTC6772E1N4V8qPwy2YsnGgTPrNBFD" type=chain account=0 idxacct=0 inset=1 branch=1 index=2 encpub=- encpriv=- enchash=- script=- pubkey=- added=1796500000
+address key=8c30957c23fdcb449f1b44c8c31d21ab621a9b32ae4276b9e10e4ee010cdffa3 id=86b10ed32cdc07ffb88858b74701d2015b6a5e45 addr="SsgdTLpy9FwsGwh4iFV4PtBbrnuxDUZtVf9" type=chain account=0 idxacct=0 inset=1 branch=0 index=4 encpub=- encpriv=- enchash=- script=- pubkey=- added=1796500000
+address key=96e238d01c22a9db3d51cccb42de5ccddecbac891a3460c066306976b15594b6 id=53ef35ceb380c6979a5e47c6ac3c02f9b08fa488 addr="Ssc15LTej1KqE4eCtbPMExeYgRxrcZzEGEM" type=chain account=0 idxacct=0 inset=1 branch=1 index=4 encpub=- encpriv=- enchash=- script=- pubkey=- added=1796500000
+address key=c3091a839ef8cf99ff3a2ab66e3583204ada589436ac0e240ae152c503fccca4 id=689c8798536ba413db919154cb954b75961de31f addr="SsdtQUkCnKW21PhjvH7p7uWBf3bZUh4Fmu7" type=chain account=0 idxacct=0 inset=1 branch=0 index=2 encpub=- encpriv=- enchash=- script=- pubkey=- added=1796500000
+address key=c80998441748c63d4ecaec35d52d9204106c12ec41f303686fcfe678b92ff783 id=e6692f80b1937d4b37d6705ebbb07dd2056592b6 addr="SsqMa7TvTpCd1Q12FLVJ2L2gXZjZkUXAiTB" type=chain account=2147483648 idxacct=2147483648 inset=1 branch=1 index=2 encpub=- encpriv=- enchash=- script=- pubkey=- added=1796500000
+address key=e45ad9f96df61fcab3e875dedc9a16eeab36e7764b88608f455c7b053756bbea id=4f69926fd54324bf66149924f4c1e8c7f30fc376 addr="SsbbAYMH23fHJmPLq2x2oBe9BNiuHduYKc3" type=chain account=0 idxacct=0 inset=1 branch=0 index=3 encpub=- encpriv=- enchash=- script=- pubkey=- added=1796500000
+address key=e7cdafad112bf1573b95cc51cbdb26e94faba31d76d1bc3054edae0aad273c38 id=2c8f202268349d8082d1b2ef8ff9fe48357d1beb addr="SsYQssu8oJjsyHfqc7CoqK24omAbvNLAKis" type=chain account=0 idxacct=0 inset=1 branch=1 index=0 encpub=- encpriv=- enchash=- script=- pubkey=- added=1796500000
+address key=fa3acd02d83e301f00b3c3621fd004360313ed49b5590fdcc857d3da767f404b id=a863c6d48348a4241938aeb65b440c6b138d30ae addr="SsjhdjkoqJMJ5Ht6ca1A3FmaDTmxFoaXH55" type=chain account=2147483648 idxacct=2147483648 inset=1 branch=1 index=1 encpub=- encpriv=- enchash=- script=- pubkey=- added=1796500000
+address key=fa4ebaa35bcade81a9f26d594ceb1dd14ffc9a55750e094744eb980f88a54984 id=b2181a869501b244340847b2046fb0d3a5d2e2bc addr="SskawqpPATZ8a5fDrrihqC1enfqWUaX2iHM" type=chain account=0 idxacct=0 inset=1 branch=0 index=0 encpub=- encpriv=- enchash=- script=- pubkey=- added=1796500000
+address key=ff88eaaccb69b27042a620d486ee6b312c0dc87423c53f6749926c9a850e30f8 id=94cc17e5cfa788ff5201ce95a345e8755cb4ec82 addr="Sshv3By9NQphd7HZ4Lq8X6vw75Ee54z8UXG" type=chain account=2147483648 idxacct=2147483648 inset=1 branch=0 index=1 encpub=- encpriv=- enchash=- script=- pubkey=- added=1796500000
+=end addresses records=16 sha256=4d3a7144fcf1f0c92332d4a2d6a3d1a8f9aa90a28ae10438cb0a82c5352c52ab msha256=96ed35a4e7b4b1cd12501801c4ea91bd9ca81e944ed35b0066eaa47b76205809
+=section chain 2
+=type tip 0 hash:h
+=type processed 0 hash:h
+=type havecfilters 0 raw:x?
+=type birth 0 set:b fromheight:b? fromtime:b? hash:h? height:u? time:i?@
+tip hash=d6fd710af623d52517943990e696fd2875eaa2b336e0cbe2a09230cb788a3417
+processed hash=d6fd710af623d52517943990e696fd2875eaa2b336e0cbe2a09230cb788a3417
+havecfilters raw=01
+birth set=1 fromheight=0 fromtime=0 hash=6bef82c645999585f7255cb02672921ac2f5492820090cd635fe3a59d16b4f87 height=0 time=-62135596800
+=end chain records=4 sha256=8d22fa3eb04ef279dec3ba502be4f47f49a5896c4b9b70b4562c9a7676fa88c6 msha256=8d22fa3eb04ef279dec3ba502be4f47f49a5896c4b9b70b4562c9a7676fa88c6
+=section blocks 2
+=type blockseg 1 seg:u n:u sha256:x
+=type block 1 height:u hash:h time:u votebits:u inv:b txs:L
+block height=0 hash=6bef82c645999585f7255cb02672921ac2f5492820090cd635fe3a59d16b4f87 time=1401292357 votebits=0 inv=0 txs=_
+block height=1 hash=47cf837e1d40b1f41609a4ddcc6bbd8cd22414a3a18ebd9b6661b7d8ba6f0bd3 time=1796500300 votebits=1 inv=0 txs=73fa07855c96af145ea31d4bd305ad18c9efc1e2d0cd7538f74d04ae42c15cdf
+block height=2 hash=d6fd710af623d52517943990e696fd2875eaa2b336e0cbe2a09230cb788a3417 time=1796500600 votebits=1 inv=0 txs=_
+=end blocks records=3 sha256=3cebdbf052bc9e8f95e826e0c4f94cded3abc833e77f2373cbfabfc57a9a50c0 msha256=3cebdbf052bc9e8f95e826e0c4f94cded3abc833e77f2373cbfabfc57a9a50c0
+=section headers 1
+=type hdrseg 1 seg:u n:u sha256:x
+=type header 1 height:u hash:h raw:x
+=type hdrmissing 1 height:u hash:h
+=type sideheader 1 hash:h raw:x
+header height=0 hash=6bef82c645999585f7255cb02672921ac2f5492820090cd635fe3a59d16b4f87 raw=010000000000000000000000000000000000000000000000000000000000000000000000925629c5582bbfc3609d71a2f4a887443c80d54a1fe31e95e95d42f3e288945c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffff7f20000000000000000000000000000000004506865300000000000000000000000000000000000000000000000000000000000000000000000000000000
+header height=1 hash=47cf837e1d40b1f41609a4ddcc6bbd8cd22414a3a18ebd9b6661b7d8ba6f0bd3 raw=07000000874f6bd1593afe35d60c09202849f5c21a927226b05c25f785959945c682ef6b1a559333bbdaf76c878952b35521658037b5f8baad3de0111bd2cea8d2a337a084abace8c1612aa2d9ba1eb99c236170d972ad47d60b92474b4c5686e17708b401000000000000000000000000000000ffff7f20000000000000000001000000000000004c6b146b01000000000000000000000000000000000000000000000000000000000000000000000000000000
+header height=2 hash=d6fd710af623d52517943990e696fd2875eaa2b336e0cbe2a09230cb788a3417 raw=07000000d30b6fbad8b761669bbd8ea1a31424d28cbd6bccdda40916f4b1401d7e83cf47bda7cc45a51f0b18b3cece8a6b5a9f0f129273952b91e10d049239ee7d23b57ffcc0c1e745cf9f26700e98afddf04bcbdd8187e9bac1a5376dc435c88cab68ac01000000000000000000000000000000ffff7f2000000000000000000200000000000000786c146b02000000000000000000000000000000000000000000000000000000000000000000000000000000
+=end headers records=3 sha256=30a37a1bc732ba450574102ee071fb1e81c22136170804dce529bba39bbfcae2 msha256=30a37a1bc732ba450574102ee071fb1e81c22136170804dce529bba39bbfcae2
+=section cfilters 1
+=type cfseg 1 seg:u n:u sha256:x
+=type cfilter 1 height:u hash:h key:x filter:x
+=type cfmissing 1 height:u hash:h
+=type sidecfilter 1 hash:h key:x filter:x
+cfilter height=0 hash=6bef82c645999585f7255cb02672921ac2f5492820090cd635fe3a59d16b4f87 key=925629c5582bbfc3609d71a2f4a88744 filter=01927598
+cfilter height=1 hash=47cf837e1d40b1f41609a4ddcc6bbd8cd22414a3a18ebd9b6661b7d8ba6f0bd3 key=1a559333bbdaf76c878952b355216580 filter=_
+cfilter height=2 hash=d6fd710af623d52517943990e696fd2875eaa2b336e0cbe2a09230cb788a3417 key=bda7cc45a51f0b18b3cece8a6b5a9f0f filter=_
+=end cfilters records=3 sha256=2ba388b8d6ec8df92a34cfef4c232420a7b6ad44ab9b2f4ca80417a21f994b75 msha256=2ba388b8d6ec8df92a34cfef4c232420a7b6ad44ab9b2f4ca80417a21f994b75
+=section txs 2
+=type tx 3 hash:h height:u block:h received:i@ raw:x
+=type utx 1 hash:h received:i@ raw:x
+tx hash=73fa07855c96af145ea31d4bd305ad18c9efc1e2d0cd7538f74d04ae42c15cdf height=1 block=47cf837e1d40b1f41609a4ddcc6bbd8cd22414a3a18ebd9b6661b7d8ba6f0bd3 received=1796500000 raw=0100000001d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d40000000000ffffffff0400a3e1110000000000001976a914b2181a869501b244340847b2046fb0d3a5d2e2bc88ac00c2eb0b0000000000001976a914e9d8161cd64ab8a1d4ef8d8b53e67f48fdcada7588ac00e1f5050000000000001976a914689c8798536ba413db919154cb954b75961de31f88ac00b4c4040000000000001976a914896bfad1c5ebf0227cd08302e57ac5b9fd33eba788ac000000000000000001102188280000000000000000ffffffff00
+=end txs records=1 sha256=6af787cd631a57cd49c1b6cf5b435722c1f4bc0cb2c32c9a8b2808f765ff3089 msha256=6af787cd631a57cd49c1b6cf5b435722c1f4bc0cb2c32c9a8b2808f765ff3089
+=section unpublished 1
+=type unpublished 1 hash:h
+=end unpublished records=0 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 msha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+=section credits 1
+=type credit 5 tx:h height:u block:h index:u inv:b amount:i change:b optag:u coinbase:b expiry:b spent:b sptx:h? spheight:u? spblock:h? spindex:u? stype:u?^ scriptoff:u? scriptlen:u? account:u? utxo:b
+credit tx=73fa07855c96af145ea31d4bd305ad18c9efc1e2d0cd7538f74d04ae42c15cdf height=1 block=47cf837e1d40b1f41609a4ddcc6bbd8cd22414a3a18ebd9b6661b7d8ba6f0bd3 index=0 inv=0 amount=300000000 change=0 optag=0 coinbase=0 expiry=0 spent=0 sptx=- spheight=- spblock=- spindex=- stype=2 scriptoff=58 scriptlen=25 account=0 utxo=1
+credit tx=73fa07855c96af145ea31d4bd305ad18c9efc1e2d0cd7538f74d04ae42c15cdf height=1 block=47cf837e1d40b1f41609a4ddcc6bbd8cd22414a3a18ebd9b6661b7d8ba6f0bd3 index=1 inv=0 amount=200000000 change=0 optag=0 coinbase=0 expiry=0 spent=0 sptx=- spheight=- spblock=- spindex=- stype=2 scriptoff=94 scriptlen=25 account=0 utxo=1
+credit tx=73fa07855c96af145ea31d4bd305ad18c9efc1e2d0cd7538f74d04ae42c15cdf height=1 block=47cf837e1d40b1f41609a4ddcc6bbd8cd22414a3a18ebd9b6661b7d8ba6f0bd3 index=2 inv=0 amount=100000000 change=0 optag=0 coinbase=0 expiry=0 spent=0 sptx=- spheight=- spblock=- spindex=- stype=2 scriptoff=130 scriptlen=25 account=0 utxo=1
+credit tx=73fa07855c96af145ea31d4bd305ad18c9efc1e2d0cd7538f74d04ae42c15cdf height=1 block=47cf837e1d40b1f41609a4ddcc6bbd8cd22414a3a18ebd9b6661b7d8ba6f0bd3 index=3 inv=0 amount=80000000 change=0 optag=0 coinbase=0 expiry=0 spent=0 sptx=- spheight=- spblock=- spindex=- stype=2 scriptoff=166 scriptlen=25 account=2147483648 utxo=1
+=end credits records=4 sha256=618651a9e21c4a43fbf816a62b5c1517ac7c6cdacc987a888f9a125a83029192 msha256=618651a9e21c4a43fbf816a62b5c1517ac7c6cdacc987a888f9a125a83029192
+=section debits 1
+=type debit 5 tx:h height:u block:h input:u inv:b amount:i crtx:h crheight:u crblock:h crindex:u
+=end debits records=0 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 msha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+=section ucredits 1
+=type ucredit 2 tx:h index:u amount:i change:b optag:u coinbase:b expiry:b spentbit:b stype:u? scriptoff:u? scriptlen:u? account:u?
+=end ucredits records=0 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 msha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+=section uinputs 1
+=type uinput 2 tx:h index:u spender:h
+=end uinputs records=0 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 msha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+=section tickets 1
+=type ticket 1 hash:h picked:i?^
+=end tickets records=0 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 msha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+=section commitments 1
+=type commitment 2 tx:h index:u amount:i account:u? unspent:b unminedspent:b?
+=end commitments records=0 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 msha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+=section multisig 1
+=type multisig 2 tx:h index:u scripthash:x m:u n:u spent:b stake:b block:h height:u amount:i sptx:h? spindex:u? txhash:h utxo:b
+=end multisig records=0 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 msha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+=section agendas 1
+=type agenda 2 version:u agenda:s choice:s
+=type ticketagenda 3 ticket:h version:u agenda:s choice:s
+=end agendas records=0 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 msha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+=section treasury 1
+=type tspendpolicy 1 tspend:h vote:u
+=type vsptspendpolicy 2 ticket:h tspend:h vote:u
+=type treasurypolicy 1 key:x vote:u
+=type vsptreasurypolicy 2 ticket:h key:x vote:u
+=end treasury records=0 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 msha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+=section vsp 2
+=type vspfuture 1 offset:u host:s?
+=type vsphost 1 host:s pubkey:x idhost:s? future:u?
+=type vspticket 1 ticket:h feetx:h status:u host:s pubkey:x? future:u?
+=end vsp records=0 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 msha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+=section orphans 2
+=type orphan 3 index:e ref:s val:s
+=end orphans records=0 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 msha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+=section bad 2
+=type bad 3 path:s key:x reason:e value:x?
+=end bad records=0 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 msha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+=section unknown 1
+=type unknown 2 path:s key:x value:x?
+=end unknown records=0 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 msha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+=section derived 1
+=type coin 0 type:u?
+=type tipheight 0 height:i
+=type missingcf 0 v:b
+=type utxocount 0 n:u
+=type acctprops 1 num:u name:s type:u extused:u intused:u extret:u intret:u importedkeys:u encrypted:b
+=type balance 2 num:u minconf:i immcoinbase:i immstakegen:i lockedtickets:i spendable:i total:i votingauth:i unconfirmed:i
+=type unspentticket 1 hash:h
+=type failed 1 item:e
+coin type=-
+tipheight height=2
+missingcf v=0
+utxocount n=4
+acctprops num=0 name="default" type=1 extused=4294967295 intused=4294967295 extret=4294967295 intret=5 importedkeys=0 encrypted=0
+acctprops num=2147483647 name="imported" type=0 extused=0 intused=0 extret=0 intret=0 importedkeys=0 encrypted=0
+acctprops num=2147483648 name="watched" type=1 extused=4294967295 intused=4294967295 extret=4294967295 intret=2 importedkeys=0 encrypted=0
+balance num=0 minconf=0 immcoinbase=0 immstakegen=0 lockedtickets=0 spendable=600000000 total=600000000 votingauth=0 unconfirmed=0
+balance num=0 minconf=1 immcoinbase=0 immstakegen=0 lockedtickets=0 spendable=600000000 total=600000000 votingauth=0 unconfirmed=0
+balance num=2147483648 minconf=0 immcoinbase=0 immstakegen=0 lockedtickets=0 spendable=80000000 total=80000000 votingauth=0 unconfirmed=0
+balance num=2147483648 minconf=1 immcoinbase=0 immstakegen=0 lockedtickets=0 spendable=80000000 total=80000000 votingauth=0 unconfirmed=0
+=end derived records=11 sha256=8f489ba89f09ff8402ab08275a9dd775202eaf8140ec38adb7a17032b12b1191 msha256=8f489ba89f09ff8402ab08275a9dd775202eaf8140ec38adb7a17032b12b1191
+=section privcheck 2
+=type mkeyok 0 ok:e
+=type ctok 1 which:e ok:e
+=type slip0044acct0ok 0 ok:e
+=type acctok 1 num:u ok:e via:e
+=type addrok 1 key:x ok:e
+=end privcheck records=0 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 msha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+=section residue 1
+=type residue 1 path:s entries:u sha256:x
+residue path="waddrmgr/main/mgrver" entries=1 sha256=58f90b6b49762fe8f18b5b93a724a79efc738738379bf0fb9069939103247d83
+=end residue records=1 sha256=5e4d617cbab7d0699f4eae78d1c316245105904c1fbb2339cbb57fb878801b89 msha256=5e4d617cbab7d0699f4eae78d1c316245105904c1fbb2339cbb57fb878801b89
+=eof sections=29 sha256=b1d26768a5bb5c8bf1c5efe83973c5cf892d35675bb8edab6dd6d615c590fd49 msha256=1432525cdbe0f7da4c0ef8d2035a6902a58de085baabb00fafcfe9def6550405

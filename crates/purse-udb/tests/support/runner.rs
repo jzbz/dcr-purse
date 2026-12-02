@@ -92,6 +92,7 @@ pub mod groups;
 pub mod msops;
 pub mod sendops;
 pub mod signops;
+pub mod splitops;
 mod txops;
 pub mod walletops;
 
@@ -292,6 +293,7 @@ pub const SUPPORTED: &[&str] = &[
     "wallet.fetch_p2sh_multisig_output",
     "wallet.prepare_redeem_multisig_out_tx_output",
     "wallet.backend_fail_filter_load",
+    "wallet.individual_split",
 ];
 
 /// The `@exporter` meta of this runner's exports.
@@ -1259,6 +1261,7 @@ impl Runner {
             other if signops::handles(other) => self.sign_op(&a)?,
             other if sendops::handles(other) => self.send_ops(&a)?,
             other if msops::handles(other) => self.multisig_op(&a)?,
+            other if splitops::handles(other) => self.split_op(&a)?,
             other if walletops::handles(other) => self.wallet_op(&a)?,
             other => {
                 return Err(fault(format!(
@@ -1423,7 +1426,31 @@ pub fn consistent(tx: &purse_store::ReadTx) -> purse_store::Result<()> {
 /// A script fault, an operation not yet ported, a setup error (as Go, a
 /// setup error fails the run) or a store failure.
 pub fn run(script: &Value, dir: &Path) -> Result<Run, String> {
-    run_with(script, dir, None)
+    Ok(run_with(script, dir, None, &mut |_, _, _| Vec::new())?.0)
+}
+
+/// What [`run_inserting`] asks for the operations to run next: given the
+/// operations run so far, their records, and the operation that runs next
+/// if it returns none (`None` at the end of the script).
+pub type Insert<'a> = dyn FnMut(&[Value], &[Value], Option<&Value>) -> Vec<Value> + 'a;
+
+/// [`run`], asking `insert` after each operation for operations to run
+/// next, before the script's ([`Insert`]); those already waiting from an
+/// earlier answer run first. Returns the run and the script as it ran, so
+/// that Go can run the same one (`support::splitgen`).
+///
+/// # Errors
+///
+/// As [`run`].
+pub fn run_inserting(
+    script: &Value,
+    dir: &Path,
+    insert: &mut Insert<'_>,
+) -> Result<(Run, Value), String> {
+    let (run, ops) = run_with(script, dir, None, insert)?;
+    let mut ran = script.clone();
+    ran["ops"] = Value::Array(ops);
+    Ok((run, ran))
 }
 
 /// [`run`], with the store edited as `corrupt` says: a test of the
@@ -1433,10 +1460,17 @@ pub fn run(script: &Value, dir: &Path) -> Result<Run, String> {
 ///
 /// As [`run`]; a check that refuses the edited store is a failure.
 pub fn run_corrupted(script: &Value, dir: &Path, corrupt: Corruption) -> Result<Run, String> {
-    run_with(script, dir, Some(corrupt))
+    Ok(run_with(script, dir, Some(corrupt), &mut |_, _, _| Vec::new())?.0)
 }
 
-fn run_with(script: &Value, dir: &Path, corrupt: Option<Corruption>) -> Result<Run, String> {
+/// The run of [`run`], [`run_corrupted`] and [`run_inserting`], with the
+/// operations it ran.
+fn run_with(
+    script: &Value,
+    dir: &Path,
+    corrupt: Option<Corruption>,
+    insert: &mut Insert<'_>,
+) -> Result<(Run, Vec<Value>), String> {
     purse_errors::set_separator(purse_errors::DAEMON_SEPARATOR);
     let s = script
         .as_object()
@@ -1629,11 +1663,15 @@ fn run_with(script: &Value, dir: &Path, corrupt: Option<Corruption>) -> Result<R
         .and_then(Value::as_array)
         .ok_or_else(|| fault("missing ops"))?;
     let mut results = Vec::with_capacity(ops.len());
-    for (i, raw) in ops.iter().enumerate() {
+    let mut ran = Vec::with_capacity(ops.len());
+    let mut inserted = std::collections::VecDeque::new();
+    let mut ops = ops.iter();
+    while let Some(raw) = inserted.pop_front().or_else(|| ops.next().cloned()) {
+        let i = ran.len();
         runner.op_index = i;
         let before = runner.drawn.load(Ordering::Relaxed);
         let (name, r) = runner
-            .op(&mut Cx::Top, raw)
+            .op(&mut Cx::Top, &raw)
             .map_err(|e| format!("op {i}: {e}"))?;
         let drawn = runner.drawn.load(Ordering::Relaxed).saturating_sub(before);
         let mut rec = Map::new();
@@ -1665,6 +1703,10 @@ fn run_with(script: &Value, dir: &Path, corrupt: Option<Corruption>) -> Result<R
             })?;
             tx.close().map_err(|e| fault(format!("close: {e}")))?;
         }
+        ran.push(raw);
+        let next = inserted.front().or_else(|| ops.as_slice().first());
+        let more = insert(&ran, &results, next);
+        inserted.extend(more);
     }
 
     if runner.session.is_some() {
@@ -1677,12 +1719,13 @@ fn run_with(script: &Value, dir: &Path, corrupt: Option<Corruption>) -> Result<R
     if let Some(s) = runner.store.take() {
         close_store(s)?;
     }
-    Ok(Run {
+    let run = Run {
         results,
         export: text,
         checkpoints: runner.checkpoints,
         setup_drawn,
-    })
+    };
+    Ok((run, ran))
 }
 
 /// Closes the runner's store, which no wallet session holds any more.

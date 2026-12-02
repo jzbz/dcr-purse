@@ -231,6 +231,30 @@
 //! `a_negative_multisig_output_is_credited_as_go_credits_it` show Go's
 //! state beside dcr-purse's for OQ5 (b) (QK-0264, QK-0797, QK-0806) and
 //! OQ7 (c) (QK-0793, QK-0807).
+//!
+//! The wallet's individual split transactions (ADR-0002, addendum "The
+//! wallet's individual split transactions"; `purse-wallet`'s `split`
+//! module) run as the hand-written scripts `89` to `94` (the four
+//! networks, a watching-only wallet, and one of a single account whose
+//! filter loads fail) and as generated scripts (`support::splitgen`,
+//! `generated_wallet_split_scripts_match_go`,
+//! `PURSE_UDB_WALLET_SPLIT_SCRIPTS`), OQ4 (b) stated in the scripts (a
+//! `wallet.sync_last_returned_address` after a split whose record does not
+//! mark its split address used, and, where the split's own filter load
+//! would show the difference, before it: a signed split that succeeds
+//! without an output to credit), every record equal with the
+//! transactions, the published transactions, the filter loads and the
+//! bytes drawn compared exactly, and every checkpoint and final export
+//! equal; `a_refused_split_keeps_its_address_returned_where_go_forgets_it`,
+//! `a_signed_split_that_marks_nothing_watches_one_address_more` and
+//! `with_watch_last_a_split_that_marks_nothing_starts_its_load_later` show
+//! Go's state and filter loads beside dcr-purse's for OQ4 (b), and
+//! `an_unsigned_split_s_change_to_an_unused_branch_is_not_credited`,
+//! `an_unsigned_split_s_change_to_its_source_needs_a_used_split_address`
+//! and `an_unsigned_split_s_change_is_credited_when_its_child_has_a_row`
+//! show what QK-0272 does, alike on both sides;
+//! `split_totals_that_never_end_in_go_are_refused` shows which output
+//! totals Go's authoring loop never ends for (QK-0744, QK-0753).
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -265,6 +289,9 @@ use support::runner::auxops::AUX_OPS;
 use support::runner::{self, SUPPORTED};
 use support::scratch;
 use support::sendgen::{SEND_GEN_OPS, generate_wallet_send, send_outcomes};
+use support::splitgen::{
+    Oq4b, SPLIT_GEN_OPS, SplitOutcomes, generate_wallet_split, split_outcomes,
+};
 use support::sweep::{
     Entities, IMPORTED, Kind, SHAPES, check_entities, check_run, entities, mined_double_spends,
     missing_definition, multisig_rollbacks, sweep, ticket_states,
@@ -378,7 +405,7 @@ fn go_corpus_scripts_match_go() {
     );
     assert_eq!(whole + SKIPPED.len(), corpus.len());
     // The counts PARITY.md and ADR-0002 record.
-    assert_eq!((whole, ops, before), (19, 911, 16), "Go corpus counts");
+    assert_eq!((whole, ops, before), (19, 914, 16), "Go corpus counts");
 }
 
 /// The Go corpus script `18-wallet-addresses` on both sides, whole: its
@@ -2533,11 +2560,1048 @@ fn the_undrawn_multisig_session_covers_at_every_seed() {
     }
 }
 
-/// The setup and funding of the multisig divergence tests: a simnet wallet
-/// whose account 0 holds three mined outputs (3, 2 and 1 DCR) at external
-/// children 0 to 2, its internal branch without a row, then a session with
-/// the recording backend at a relay fee of 10,000 atoms per kB, unlocked;
-/// `rest` follows, and the session is closed.
+/// The individual splits' generated scripts (`support::splitgen`,
+/// `PURSE_UDB_WALLET_SPLIT_SCRIPTS`, default 8) on the four networks in
+/// turn through the live differential, OQ4 (b) stated in each script as
+/// `support::splitgen::Oq4b` states it, on both sides: every record
+/// (the split transactions, the published transactions, the filter loads
+/// and the bytes drawn compared exactly), every checkpoint and the final
+/// export, masked and unmasked. Each script starts with a split that fails
+/// at its publish and a signed one that succeeds and marks nothing used.
+/// Across eight scripts or more at least one split must succeed unsigned,
+/// and every network and every operation of [`SPLIT_GEN_OPS`] must run.
+#[test]
+fn generated_wallet_split_scripts_match_go() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let count: usize = std::env::var("PURSE_UDB_WALLET_SPLIT_SCRIPTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let mut rng = SplitMix64::from_env("purse-udb-wallet-split-generated");
+    let (mut ops, mut drawn) = (0, 0);
+    let mut stated = Oq4b::default();
+    let mut total = SplitOutcomes::default();
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut errors: BTreeMap<String, usize> = BTreeMap::new();
+    let mut networks: BTreeMap<String, usize> = BTreeMap::new();
+    for id in 0..count {
+        let plain = generate_wallet_split(&mut rng, id);
+        let dir = scratch("split-state");
+        let (_, script) = runner::run_inserting(&plain, &dir, &mut |ops, results, next| {
+            stated.insert(ops, results, next)
+        })
+        .unwrap_or_else(|e| panic!("generated wallet splits {id}: {e}: {plain}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let what = format!("generated wallet splits {id}: {script}");
+        let results = differential(&mut o, &what, &script);
+        ops += results.len();
+        let n = split_outcomes(&script, &results);
+        total.signed += n.signed;
+        total.nothing_marked += n.nothing_marked;
+        total.unsigned += n.unsigned;
+        total.failed_publish += n.failed_publish;
+        assert!(
+            n.failed_publish > 0,
+            "{what}: the first split fails at its publish"
+        );
+        assert!(
+            n.nothing_marked > 0,
+            "{what}: the second split succeeds and marks nothing"
+        );
+        *networks
+            .entry(
+                script["setup"]["network"]
+                    .as_str()
+                    .expect("network")
+                    .to_owned(),
+            )
+            .or_default() += 1;
+        for r in &results {
+            let op = r["op"].as_str().expect("op").to_owned();
+            if op == "wallet.individual_split" {
+                drawn += r["drawn"].as_u64().unwrap_or(0);
+                if let Some(e) = r.get("err") {
+                    *errors
+                        .entry(e["kind"].as_str().unwrap_or_default().to_owned())
+                        .or_default() += 1;
+                }
+            }
+            *seen.entry(op).or_default() += 1;
+        }
+    }
+    eprintln!(
+        "{count} generated wallet split scripts, {ops} operations equal; {} splits succeeded \
+         signed, {} of them marking nothing, and {} unsigned, {} failed at the publish; OQ4 (b) \
+         stated after {} operations and before {}; {drawn} bytes drawn by the splits; networks \
+         {networks:?}; by operation {seen:?}; splits' errors {errors:?}",
+        total.signed,
+        total.nothing_marked,
+        total.unsigned,
+        total.failed_publish,
+        stated.after,
+        stated.before,
+    );
+    if count >= 8 {
+        assert_eq!(networks.len(), 4, "all four networks");
+        assert!(total.unsigned > 0, "no unsigned split succeeded");
+        for op in SPLIT_GEN_OPS {
+            assert!(seen.contains_key(*op), "{op} never ran");
+        }
+    }
+}
+
+/// OQ4 (b) (decided 2026-11-29; QK-0253; PARITY.md, `purse-wallet`, item
+/// (5)) as an individual split meets it: the split address is issued in a
+/// write transaction of its own, which raises the branch's last returned
+/// child in dcr-purse and not in Go. A split that then fails, or is left
+/// unsigned, marks nothing used, so Go forgets the address at the next
+/// open and hands it out again.
+///
+/// Go's run of the script as written is shown beside dcr-purse's: a split
+/// refused for its balance, an unsigned one, and a new session. Every
+/// record before the second `wallet.open` is equal; after it the branch's
+/// next child and the split's address differ, both printed, and the export
+/// taken between the sessions differs in account 0's last returned
+/// internal child alone. Then Go is given that child
+/// (`mgr.mark_returned_child_index`) between the sessions, in its input
+/// alone: every record and export is dcr-purse's.
+#[test]
+fn a_refused_split_keeps_its_address_returned_where_go_forgets_it() {
+    use support::compare::{
+        check_record, check_wallet_draws, compare_checkpoints, compare_exports,
+        compare_exports_exact, go_checkpoints,
+    };
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let script = multisig_divergence_script(
+        "OQ4 (b): the split address of a refused split",
+        &[
+            json!({"op": "wallet.individual_split", "count": 2, "source_account": 0,
+                   "minconf": 1, "needed": 1_000_000_000, "rand": "91".repeat(32)}),
+            json!({"op": "wallet.individual_split", "count": 2, "source_account": 0,
+                   "minconf": 1, "needed": 20_000_000, "dont_sign_tx": true,
+                   "rand": "92".repeat(32)}),
+            json!({"op": "wallet.branch_next_indexes", "account": 0}),
+            json!({"op": "wallet.close"}),
+            json!({"op": "rt.checkpoint", "name": "between"}),
+            json!({"op": "wallet.open", "gap_limit": 6, "backend": "recording",
+                   "relay_fee": 10000}),
+            json!({"op": "wallet.branch_next_indexes", "account": 0}),
+            json!({"op": "wallet.individual_split", "count": 1, "source_account": 0,
+                   "minconf": 1, "needed": 20_000_000, "dont_sign_tx": true,
+                   "rand": "93".repeat(32)}),
+        ],
+    );
+    let what = "OQ4 (b), splits";
+    let close = op_index(&script, "wallet.close");
+    let dir = scratch("oq4b-split");
+    let rust = runner::run(&script, &dir.join("rust"))
+        .unwrap_or_else(|e| panic!("{what}: Rust runner: {e}"));
+
+    let (plain, _) = go_run(&mut o, &script, &dir.join("go-plain"));
+    assert_eq!(plain.len(), rust.results.len(), "{what}: record count");
+    let (next, again) = (close + 3, close + 4);
+    for (k, (g, r)) in plain.iter().zip(&rust.results).enumerate() {
+        if k != next && k != again {
+            check_record(what, g, r);
+        }
+        assert_eq!(g["drawn"], r["drawn"], "{what}: op {k}: bytes drawn");
+    }
+    assert!(
+        plain[close - 3]["err"]["kind"] == "InsufficientBalance"
+            && plain[close - 2].get("ok").is_some(),
+        "{what}: a refused split, then an unsigned one"
+    );
+    eprintln!(
+        "{what}: the next children after the reopen, Go: {}, dcr-purse: {}",
+        plain[next]["ok"], rust.results[next]["ok"]
+    );
+    // Children 0 (the refused split), 1 and 2 (the unsigned one's split
+    // address and its change, QK-0272) were issued: dcr-purse goes on past
+    // the last split address, Go starts again.
+    assert_eq!(plain[next]["ok"]["internal"], 0, "{what}: Go forgets");
+    assert_eq!(
+        rust.results[next]["ok"]["internal"], 2,
+        "{what}: dcr-purse keeps"
+    );
+    eprintln!(
+        "{what}: the split after the reopen, Go: {}, dcr-purse: {}",
+        plain[again]["ok"]["tx"], rust.results[again]["ok"]["tx"]
+    );
+    let first_script = |v: &Value| {
+        let tx = v["ok"]["tx"].as_str().expect("tx").to_owned();
+        let at = tx.find("1976a914").expect("a P2PKH output");
+        tx[at + 8..at + 48].to_owned()
+    };
+    assert_ne!(
+        first_script(&plain[again]),
+        first_script(&rust.results[again])
+    );
+    let plain_cps = go_checkpoints(&plain, &dir.join("go-plain"));
+    let diffs = export_differences(&plain_cps[0].1, &rust.checkpoints[0].1);
+    print_differences(
+        &format!("{what}: Go's export between the sessions beside dcr-purse's"),
+        &diffs,
+    );
+    let names: Vec<&str> = diffs.iter().map(|(n, _, _)| n.as_str()).collect();
+    assert_eq!(names, ["accounts", "derived"], "{what}: the sections");
+    for (name, g, r) in &diffs {
+        assert!(g.len() == 1 && r.len() == 1, "{what}: [{name}]: one line");
+        assert_eq!(
+            g[0].replace(" intret=4294967295", " intret=1"),
+            r[0],
+            "{what}: [{name}]: the last returned internal child alone"
+        );
+    }
+
+    let mut stated = script.clone();
+    stated["ops"].as_array_mut().expect("ops").insert(
+        close + 1,
+        json!({"op": "mgr.mark_returned_child_index", "account": 0, "branch": 1, "child": 1}),
+    );
+    let (go_all, go_pe) = go_run(&mut o, &stated, &dir.join("go"));
+    let go = without_records(&go_all, &[close + 1]);
+    assert_eq!(go.len(), rust.results.len(), "{what}: stated record count");
+    for (g, r) in go.iter().zip(&rust.results) {
+        check_record(&format!("{what}, stated"), g, r);
+    }
+    check_wallet_draws(what, &script, &go, &rust.results);
+    let go_cps = go_checkpoints(&go_all, &dir.join("go"));
+    compare_checkpoints(what, &go_cps, &rust.checkpoints);
+    for ((name, g), (_, r)) in go_cps.iter().zip(&rust.checkpoints) {
+        compare_exports_exact(&format!("{what}: checkpoint {name}"), g, r);
+    }
+    // The last split, unsigned, issued one more split address; its
+    // statement in Go's input is after the close.
+    let mut go_final = stated.clone();
+    go_final["ops"].as_array_mut().expect("ops").push(
+        json!({"op": "mgr.mark_returned_child_index", "account": 0, "branch": 1, "child": 2}),
+    );
+    let (_, go_final_pe) = go_run(&mut o, &go_final, &dir.join("go-final"));
+    let last = export_differences(&go_pe, &rust.export);
+    assert_eq!(
+        last.len(),
+        2,
+        "{what}: only the last split's child is unstated"
+    );
+    compare_exports(what, &go_final_pe, &rust.export);
+    compare_exports_exact(what, &go_final_pe, &rust.export);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// OQ4 (b) inside a split's own call: a signed split that succeeds and
+/// marks nothing of its source's internal branch used (it builds no output,
+/// or outputs of 0 atoms, and its change goes to another account) ends in
+/// `watchHDAddrs`, which loads the filter through the branch's last
+/// returned child plus the gap limit. dcr-purse's is the split address's
+/// child, recorded by its issue, and Go's is none, so dcr-purse's filter
+/// holds one address more, a superset of Go's while `watch_last` is 0, as
+/// here
+/// ([`with_watch_last_a_split_that_marks_nothing_starts_its_load_later`]).
+///
+/// Go's run of each script as written is shown beside dcr-purse's: every
+/// record is equal but for the filter loads of the split and of the one
+/// after it, whose used mark raises both sides' last returned child to the
+/// same value; both sides have then loaded the same addresses, and the
+/// final exports are equal. Then Go is given the child
+/// (`wallet.sync_last_returned_address`) before the first split, in its
+/// input alone: every record is dcr-purse's.
+#[test]
+fn a_signed_split_that_marks_nothing_watches_one_address_more() {
+    use support::compare::{check_record, check_wallet_draws, compare_exports_exact};
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    for (count, needed) in [(0, 1_000_000), (2, 0)] {
+        let what = format!("OQ4 (b), a signed split of {count} outputs of {needed} atoms");
+        let mut script = multisig_divergence_script(
+            &what,
+            &[
+                json!({"op": "wallet.individual_split", "count": count, "source_account": 0,
+                       "change_account": 1, "minconf": 1, "needed": needed,
+                       "rand": "97".repeat(32)}),
+                json!({"op": "wallet.individual_split", "count": 1, "source_account": 0,
+                       "change_account": 1, "minconf": 1, "needed": 1_000_000,
+                       "rand": "98".repeat(32)}),
+                json!({"op": "wallet.address_at_idx", "account": 0, "branch": 1, "child": 6}),
+            ],
+        );
+        let ops = script["ops"].as_array_mut().expect("ops");
+        for (k, op) in [
+            json!({"op": "mgr.unlock", "pass": "private"}),
+            json!({"op": "mgr.new_account", "name": "second"}),
+            json!({"op": "mgr.lock"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ops.insert(k, op);
+        }
+        let first = op_index(&script, "wallet.individual_split");
+        let dir = scratch("oq4b-split-loads");
+        let rust = runner::run(&script, &dir.join("rust"))
+            .unwrap_or_else(|e| panic!("{what}: Rust runner: {e}"));
+        let (plain, plain_pe) = go_run(&mut o, &script, &dir.join("go-plain"));
+        assert_eq!(plain.len(), rust.results.len(), "{what}: record count");
+        let loaded = |r: &Value| -> BTreeSet<String> {
+            r["ok"]["loads"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{what}: a split failed: {r}"))
+                .iter()
+                .flat_map(|l| l["addrs"].as_array().expect("addrs"))
+                .map(|a| a.as_str().expect("address").to_owned())
+                .collect()
+        };
+        let mut both = [BTreeSet::new(), BTreeSet::new()];
+        for (k, (g, r)) in plain.iter().zip(&rust.results).enumerate() {
+            let (mut g, mut r) = (g.clone(), r.clone());
+            if k == first || k == first + 1 {
+                both[0].extend(loaded(&g));
+                both[1].extend(loaded(&r));
+                assert_ne!(g["ok"]["loads"], r["ok"]["loads"], "{what}: op {k}");
+                for v in [&mut g, &mut r] {
+                    v["ok"].as_object_mut().expect("record").remove("loads");
+                }
+            }
+            check_record(&what, &g, &r);
+        }
+        let (g, r) = (loaded(&plain[first]), loaded(&rust.results[first]));
+        eprintln!("{what}: addresses its filter load holds, Go ({}):", g.len());
+        eprintln!("  {g:?}");
+        eprintln!("{what}: dcr-purse ({}):", r.len());
+        eprintln!("  {r:?}");
+        let more: Vec<&String> = r.difference(&g).collect();
+        assert!(g.is_subset(&r), "{what}: dcr-purse's load is a superset");
+        assert_eq!(more.len(), 1, "{what}: of one address more");
+        // Internal child 6: the split address's child, 0, and the gap
+        // limit, where Go's load ends at child 5.
+        let at = &rust.results[first + 2]["ok"];
+        assert!(
+            at.to_string().contains(more[0].as_str()),
+            "{what}: {more:?} is not internal child 6: {at}"
+        );
+        assert_eq!(both[0], both[1], "{what}: loaded by the end of both splits");
+        compare_exports_exact(&what, &plain_pe, &rust.export);
+
+        let mut stated = script.clone();
+        stated["ops"].as_array_mut().expect("ops").insert(
+            first,
+            json!({"op": "wallet.sync_last_returned_address", "account": 0, "branch": 1,
+                   "child": 0}),
+        );
+        let (go_all, go_pe) = go_run(&mut o, &stated, &dir.join("go"));
+        let go = without_records(&go_all, &[first]);
+        for (g, r) in go.iter().zip(&rust.results) {
+            check_record(&format!("{what}, stated"), g, r);
+        }
+        check_wallet_draws(&what, &script, &go, &rust.results);
+        compare_exports_exact(&what, &go_pe, &rust.export);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The other end of the range that `watchHDAddrs` loads, with `--watchlast`
+/// set (OQ4 (b); PARITY.md, `purse-wallet`, individual splits): a branch's
+/// first load starts at its last returned child less `watch_last`
+/// (`wallet/wallet.go:1004-1006`), so a last returned child that is higher
+/// in dcr-purse starts the range later too, and the oldest children of Go's
+/// range are not loaded.
+///
+/// Account 0 has issued internal children 0 to 8, returned on both sides
+/// (stated), the gap limit is 20 and nothing is used. Then none or two
+/// unsigned splits, a signed one with a count of 0, which makes the first
+/// load, and one with an output: dcr-purse's last returned child is 9 at
+/// that load, or 11, where Go's is 8. With `watch_last` 2 Go's filter holds
+/// internal child 6 (children 6 to 8 after the two unsigned splits) and
+/// dcr-purse's does not, after the last split as before it; nothing else
+/// differs by then. With `watch_last` 0 the filters end up equal. Every
+/// record but the loads and every export is equal, and with the child
+/// stated in Go's input before the first signed split every record is.
+#[test]
+fn with_watch_last_a_split_that_marks_nothing_starts_its_load_later() {
+    use support::compare::{check_record, check_wallet_draws, compare_exports_exact};
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let sync = |account: u32, branch: u32, child: u32| {
+        json!({"op": "wallet.sync_last_returned_address", "account": account,
+               "branch": branch, "child": child})
+    };
+    let split = |count: u32, rand: &str| {
+        json!({"op": "wallet.individual_split", "count": count, "source_account": 0,
+               "change_account": 1, "minconf": 1, "needed": 1_000_000,
+               "rand": rand.repeat(32)})
+    };
+    for (watch_last, unsigned, only_go) in [(2, 0, 6..7), (2, 2, 6..9), (0, 0, 0..0), (0, 2, 0..0)]
+    {
+        let what = format!("OQ4 (b), watch_last {watch_last}, {unsigned} unsigned splits before");
+        let mut rest =
+            vec![json!({"op": "wallet.new_internal_address", "account": 0, "policy": "error"}); 9];
+        // Each branch has returned an address, so that QK-0138 does not
+        // show: Go skips a branch that has returned none.
+        rest.extend([sync(0, 1, 8), sync(0, 0, 0), sync(1, 0, 0), sync(1, 1, 0)]);
+        for k in 0..unsigned {
+            let mut op = split(1, ["99", "9a"][k]);
+            op["dont_sign_tx"] = json!(true);
+            rest.push(op);
+        }
+        rest.extend([split(0, "97"), split(1, "98")]);
+        for child in 0..36 {
+            rest.push(
+                json!({"op": "wallet.address_at_idx", "account": 0, "branch": 1, "child": child}),
+            );
+        }
+        let mut script = multisig_divergence_script(&what, &rest);
+        let ops = script["ops"].as_array_mut().expect("ops");
+        let open = ops
+            .iter_mut()
+            .find(|o| o["op"] == "wallet.open")
+            .expect("wallet.open");
+        open["gap_limit"] = json!(20);
+        open["watch_last"] = json!(watch_last);
+        for (k, op) in [
+            json!({"op": "mgr.unlock", "pass": "private"}),
+            json!({"op": "mgr.new_account", "name": "second"}),
+            json!({"op": "mgr.lock"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ops.insert(k, op);
+        }
+        let signed = op_index(&script, "wallet.individual_split") + unsigned;
+        let dir = scratch("watch-last-split");
+        let rust = runner::run(&script, &dir.join("rust"))
+            .unwrap_or_else(|e| panic!("{what}: Rust runner: {e}"));
+        let (plain, plain_pe) = go_run(&mut o, &script, &dir.join("go-plain"));
+        assert_eq!(plain.len(), rust.results.len(), "{what}: record count");
+        let mut filters = [BTreeSet::new(), BTreeSet::new()];
+        for (k, (g, r)) in plain.iter().zip(&rust.results).enumerate() {
+            let (mut g, mut r) = (g.clone(), r.clone());
+            if k == signed || k == signed + 1 {
+                for (v, filter) in [&mut g, &mut r].into_iter().zip(&mut filters) {
+                    let loads = v["ok"]
+                        .as_object_mut()
+                        .unwrap_or_else(|| panic!("{what}: a split failed"))
+                        .remove("loads")
+                        .expect("loads");
+                    for l in loads.as_array().expect("loads") {
+                        for a in l["addrs"].as_array().expect("addrs") {
+                            filter.insert(a.as_str().expect("address").to_owned());
+                        }
+                    }
+                }
+            }
+            check_record(&what, &g, &r);
+        }
+        let [g, r] = &filters;
+        let only = |a: &BTreeSet<String>, b: &BTreeSet<String>| -> Vec<usize> {
+            let diff: Vec<&String> = a.difference(b).collect();
+            let children: Vec<usize> = (0..36)
+                .filter(|c| {
+                    let at = plain[signed + 2 + c]["ok"].to_string();
+                    diff.iter().any(|d| at.contains(d.as_str()))
+                })
+                .collect();
+            assert_eq!(children.len(), diff.len(), "{what}: internal children all");
+            children
+        };
+        eprintln!(
+            "{what}: the filters after both signed splits hold {} (Go) and {} (dcr-purse) \
+             addresses; account 0's internal children only in Go's {:?}, only in dcr-purse's {:?}",
+            g.len(),
+            r.len(),
+            only(g, r),
+            only(r, g)
+        );
+        assert_eq!(only(g, r), only_go.collect::<Vec<_>>(), "{what}");
+        assert_eq!(only(r, g), Vec::<usize>::new(), "{what}");
+        compare_exports_exact(&what, &plain_pe, &rust.export);
+
+        let mut stated = script.clone();
+        let child = 9 + u32::try_from(unsigned).expect("a small count");
+        stated["ops"]
+            .as_array_mut()
+            .expect("ops")
+            .insert(signed, sync(0, 1, child));
+        let (go_all, go_pe) = go_run(&mut o, &stated, &dir.join("go"));
+        let go = without_records(&go_all, &[signed]);
+        for (g, r) in go.iter().zip(&rust.results) {
+            check_record(&format!("{what}, stated"), g, r);
+        }
+        check_wallet_draws(&what, &script, &go, &rust.results);
+        compare_exports_exact(&what, &go_pe, &rust.export);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// QK-0272, confirmed against Go and reproduced: the change child of an
+/// unsigned split has no address row, so when the caller signs and
+/// publishes the transaction the wallet credits the change only if
+/// something else has written the row.
+///
+/// Every record, checkpoint and export is equal on both sides
+/// ([`differential`]), and Go's records are held to what QK-0272 says. A
+/// split from account 1 with its change to account 2, which has issued no
+/// internal address: the change child has no row after the authoring or
+/// after the wallet itself signed and published the transaction, and an
+/// individual split of account 2 finds no balance at all, the change
+/// (about 0.8 DCR) being the wallet's own. Once account 2's rows are
+/// written (by the refused split's address, recorded by the statement of
+/// OQ4 (b)), the same transaction handed to `AddTransaction` again credits
+/// it, and the same split succeeds. A split from account 0 to itself is
+/// not affected: its first output pays the split address, whose used mark
+/// writes the rows through the gap limit before the change output, the
+/// last, is looked up.
+#[test]
+fn an_unsigned_split_s_change_to_an_unused_branch_is_not_credited() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let mut script = multisig_divergence_script(
+        "QK-0272: an unsigned split's change",
+        &[
+            json!({"op": "wallet.individual_split", "count": 2, "source_account": 1,
+                   "change_account": 2, "minconf": 1, "needed": 10_000_000,
+                   "dont_sign_tx": true, "rand": "94".repeat(32), "label": "other"}),
+            json!({"op": "wallet.sign_transaction", "tx": "other", "label": "others"}),
+            json!({"op": "wallet.known_address", "addr": {"acct": 2, "branch": 1, "index": 0}}),
+            json!({"op": "wallet.publish_transaction", "tx": "others"}),
+            json!({"op": "wallet.known_address", "addr": {"acct": 2, "branch": 1, "index": 0}}),
+            json!({"op": "wallet.individual_split", "count": 1, "source_account": 2,
+                   "minconf": 0, "needed": 1_000_000, "rand": "95".repeat(32)}),
+            json!({"op": "wallet.sync_last_returned_address", "account": 2, "branch": 1, "child": 1}),
+            json!({"op": "wallet.add_transaction", "tx": "others"}),
+            json!({"op": "wallet.individual_split", "count": 1, "source_account": 2,
+                   "minconf": 0, "needed": 1_000_000, "rand": "95".repeat(32)}),
+            json!({"op": "wallet.individual_split", "count": 2, "source_account": 0,
+                   "minconf": 1, "needed": 10_000_000, "dont_sign_tx": true,
+                   "rand": "96".repeat(32), "label": "same"}),
+            json!({"op": "wallet.sign_transaction", "tx": "same", "label": "sames"}),
+            json!({"op": "wallet.known_address", "addr": {"acct": 0, "branch": 1, "index": 1}}),
+            json!({"op": "wallet.publish_transaction", "tx": "sames"}),
+            json!({"op": "wallet.known_address", "addr": {"acct": 0, "branch": 1, "index": 1}}),
+        ],
+    );
+    let ops = script["ops"].as_array_mut().expect("ops");
+    // Two more accounts, and the 1 DCR output account 1's.
+    for (k, op) in [
+        json!({"op": "mgr.unlock", "pass": "private"}),
+        json!({"op": "mgr.new_account", "name": "second"}),
+        json!({"op": "mgr.new_account", "name": "third"}),
+        json!({"op": "mgr.sync_account_to_addr_index", "account": 1, "index": 1, "branch": 0}),
+        json!({"op": "mgr.lock"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ops.insert(k, op);
+    }
+    for op in ops.iter_mut() {
+        if op["op"] == "tx.build" {
+            op["outputs"][2]["pay"] = json!({"acct": 1, "branch": 0, "index": 0});
+        }
+        if op["op"] == "store.add_credit" && op["index"] == 2 {
+            op["account"] = json!(1);
+        }
+    }
+    let what = "QK-0272";
+    let go = differential(&mut o, what, &script);
+    let at = op_index(&script, "wallet.individual_split");
+    let kind = |k: usize| go[k]["err"]["kind"].as_str().unwrap_or("ok").to_owned();
+    let kinds: Vec<String> = (at..at + 14).map(kind).collect();
+    eprintln!("{what}: the fourteen operations, Go and dcr-purse: {kinds:?}");
+    assert_eq!(
+        kinds,
+        [
+            "ok",
+            "ok",
+            "NotExist",
+            "ok",
+            "NotExist",
+            "InsufficientBalance",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "NotExist",
+            "ok",
+            "ok"
+        ],
+        "{what}"
+    );
+    // The published transaction's last output is the change the wallet
+    // does not hold: 1 DCR less two outputs of 0.1 DCR and the fee.
+    let tx = go[at + 3]["ok"]["published"][0][0]
+        .as_str()
+        .expect("the published transaction");
+    let (msg, _) =
+        dcroxide_wire::MsgTx::from_bytes(&purse_testutil::unhex(tx)).expect("a transaction");
+    assert_eq!(msg.tx_out.len(), 3, "{what}: two outputs and change");
+    eprintln!(
+        "{what}: the change not credited: {} atoms",
+        msg.tx_out[2].value
+    );
+    assert!(msg.tx_out[2].value > 79_900_000);
+}
+
+/// QK-0272 with the change going back to the source account, whose internal
+/// branch has recorded nothing past the split address: only a split output
+/// of a value other than 0 atoms makes up for the change row that is never
+/// written, since `processTransactionRecord` skips an output of 0
+/// atoms before its used mark (`wallet/chainntfns.go:568`) and a split
+/// without outputs has none.
+///
+/// Five accounts of 2 DCR each, with nothing issued on their internal
+/// branches, each author an unsigned split to themselves, which the script
+/// signs and publishes: with a count of 0, a count of −2 and two outputs of
+/// 0 atoms the change child has no row and the wallet's balance lacks the
+/// whole change; with an output of 1,000,000 atoms and one of −1,000 the
+/// used mark writes the row and the change is credited. Every record and
+/// export is equal on both sides ([`differential`]).
+#[test]
+fn an_unsigned_split_s_change_to_its_source_needs_a_used_split_address() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let cases = [
+        (0, 1_000_000, false),
+        (-2, 1_000_000, false),
+        (2, 0, false),
+        (1, 1_000_000, true),
+        (1, -1_000, true),
+    ];
+    let what = "QK-0272, change to the source account";
+    let mut rest = Vec::new();
+    for (k, (count, needed, _)) in cases.iter().enumerate() {
+        let (acct, label) = (k + 1, format!("u{k}"));
+        let signed = format!("s{k}");
+        rest.extend([
+            json!({"op": "wallet.individual_split", "count": count, "source_account": acct,
+                   "minconf": 1, "needed": needed, "dont_sign_tx": true,
+                   "rand": format!("{:02x}", 0xa0 + k).repeat(32), "label": label}),
+            // OQ4 (b): the split address's child.
+            json!({"op": "wallet.sync_last_returned_address", "account": acct, "branch": 1,
+                   "child": 0}),
+            json!({"op": "wallet.sign_transaction", "tx": label, "label": signed}),
+            json!({"op": "wallet.publish_transaction", "tx": signed}),
+            json!({"op": "wallet.known_address", "addr": {"acct": acct, "branch": 1, "index": 1}}),
+        ]);
+    }
+    let mut script = multisig_divergence_script(what, &rest);
+    let ops = script["ops"].as_array_mut().expect("ops");
+    // The accounts and their credits in place of account 0's.
+    let build = ops
+        .iter()
+        .position(|o| o["op"] == "tx.build")
+        .expect("tx.build");
+    let mut funding = vec![json!({"op": "mgr.unlock", "pass": "private"})];
+    for a in 1..=cases.len() {
+        funding.push(json!({"op": "mgr.new_account", "name": format!("account {a}")}));
+    }
+    funding.push(json!({"op": "mgr.lock"}));
+    for a in 1..=cases.len() {
+        funding.push(
+            json!({"op": "mgr.sync_account_to_addr_index", "account": a, "index": 1, "branch": 0}),
+        );
+    }
+    funding.push(ops[build - 1].clone());
+    let outputs: Vec<Value> = (1..=cases.len())
+        .map(|a| json!({"value": 200_000_000, "pay": {"acct": a, "branch": 0, "index": 0}}))
+        .collect();
+    funding.push(json!({"op": "tx.build", "label": "fund",
+                        "inputs": [{"prev": {"tx": "c7".repeat(32), "index": 0},
+                                    "value": 1_000_010_000}],
+                        "outputs": outputs}));
+    funding.push(json!({"op": "store.insert_mined_tx", "tx": "fund", "block": "b1"}));
+    for a in 1..=cases.len() {
+        funding.push(
+            json!({"op": "store.add_credit", "tx": "fund", "index": a - 1,
+                            "account": a, "block": "b1"}),
+        );
+    }
+    ops.splice(0..build + 5, funding);
+    ops.push(json!({"op": "store.account_balances", "minconf": 0}));
+
+    let go = differential(&mut o, what, &script);
+    let at = op_index(&script, "wallet.individual_split");
+    let balances = &go[go.len() - 1]["ok"];
+    eprintln!("{what}: balances, Go and dcr-purse: {balances}");
+    for (k, (count, needed, credited)) in cases.into_iter().enumerate() {
+        let case = format!("{what}: {count} outputs of {needed} atoms");
+        let i = at + 5 * k;
+        for j in 0..4 {
+            assert!(go[i + j].get("ok").is_some(), "{case}: {}", go[i + j]);
+        }
+        let row = go[i + 4]["err"]["kind"].as_str().unwrap_or("a row");
+        let tx = go[i]["ok"]["tx"].as_str().expect("tx");
+        let (msg, _) =
+            dcroxide_wire::MsgTx::from_bytes(&purse_testutil::unhex(tx)).expect("a transaction");
+        let change = msg.tx_out.last().expect("the change").value;
+        eprintln!("{case}: the change child's row: {row}; change {change} atoms");
+        assert!(change > 198_000_000, "{case}: {change}");
+        assert_eq!(row, if credited { "a row" } else { "NotExist" }, "{case}");
+        // All the account holds, or held: its change and its split output.
+        let total = balances
+            .as_array()
+            .expect("balances")
+            .iter()
+            .find(|b| b["account"] == k + 1)
+            .map(|b| b["total"].as_i64().expect("total"));
+        assert_eq!(
+            total,
+            credited.then_some(change + needed),
+            "{case}: the account's balance"
+        );
+    }
+}
+
+/// QK-0272's condition: an unsigned split's change is credited, once the
+/// transaction is signed and published, exactly when its change child has
+/// an address row by then, which it has when an address at or past that
+/// child has been recorded on the branch. A used address on the branch is
+/// one way and neither needed nor enough.
+///
+/// Each case is a script of its own, with its change to account 1 unless
+/// said otherwise, whose last unsigned split is signed and published; every
+/// record and export is equal on both sides ([`differential`], OQ4 (b)
+/// stated). Credited on a branch with no used address: a later address
+/// recorded between the split and its publish; the change wrapped round the
+/// gap limit to a recorded address; and, at a gap limit of 1 with a count
+/// of 0 and the change to the source account, wrapped to the split address
+/// itself. Not credited: nothing recorded; only an earlier address
+/// recorded; the change wrapped to the child of an earlier unsigned split's
+/// change, which recorded nothing either; and, on a branch with a used
+/// address, a change child past the rows its used mark wrote at a lower gap
+/// limit.
+#[test]
+fn an_unsigned_split_s_change_is_credited_when_its_child_has_a_row() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let issue = |account: u32| json!({"op": "wallet.new_internal_address", "account": account, "policy": "error"});
+    let sync = |account: u32, child: u32| {
+        json!({"op": "wallet.sync_last_returned_address", "account": account, "branch": 1,
+               "child": child})
+    };
+    // An unsigned split and OQ4 (b)'s statement of its split address's child.
+    let unsigned = |label: &str, count: u32, change: u32, child: u32| {
+        [
+            json!({"op": "wallet.individual_split", "count": count, "source_account": 0,
+                   "change_account": change, "minconf": 1, "needed": 1_000_000,
+                   "dont_sign_tx": true, "rand": "97".repeat(32), "label": label}),
+            sync(0, child),
+        ]
+    };
+    struct Case {
+        what: &'static str,
+        gap_limit: u32,
+        // Run before the split's signing: the last split's label is "u".
+        ops: Vec<Value>,
+        // The change account, its change child and whether it is credited.
+        change: u32,
+        child: u32,
+        credited: bool,
+    }
+    let case = |what, gap_limit, ops: Vec<&[Value]>, change, child, credited| Case {
+        what,
+        gap_limit,
+        ops: ops.concat(),
+        change,
+        child,
+        credited,
+    };
+    let issued_six: Vec<Value> = vec![issue(1); 6];
+    let cases = [
+        case(
+            "nothing recorded",
+            6,
+            vec![&unsigned("u", 1, 1, 0)],
+            1,
+            0,
+            false,
+        ),
+        case(
+            "an earlier address recorded",
+            6,
+            vec![&[issue(1), sync(1, 0)], &unsigned("u", 1, 1, 0)],
+            1,
+            1,
+            false,
+        ),
+        case(
+            "a later address recorded before the publish",
+            6,
+            vec![&unsigned("u", 1, 1, 0), &[issue(1), sync(1, 1)]],
+            1,
+            0,
+            true,
+        ),
+        case(
+            "wrapped to a recorded address",
+            6,
+            vec![&issued_six, &[sync(1, 5)], &unsigned("u", 1, 1, 0)],
+            1,
+            0,
+            true,
+        ),
+        case(
+            "wrapped to an unsigned split's change",
+            2,
+            vec![
+                &unsigned("a", 1, 1, 0),
+                &unsigned("b", 1, 1, 1),
+                &unsigned("u", 1, 1, 1),
+            ],
+            1,
+            0,
+            false,
+        ),
+        case(
+            "wrapped to the split address, gap limit 1",
+            1,
+            vec![&unsigned("u", 0, 0, 0)],
+            0,
+            0,
+            true,
+        ),
+        // A signed split's change uses account 1's child 0 at a gap limit of
+        // 2, which writes its rows through child 2.
+        case(
+            "past the rows of a used mark, the gap limit raised",
+            2,
+            vec![
+                &[
+                    json!({"op": "wallet.individual_split", "count": 1, "source_account": 0,
+                           "change_account": 1, "minconf": 1, "needed": 1_000_000,
+                           "rand": "96".repeat(32)}),
+                    json!({"op": "wallet.close"}),
+                    json!({"op": "wallet.open", "gap_limit": 6, "backend": "recording",
+                           "relay_fee": 10000}),
+                    json!({"op": "wallet.unlock", "pass": "private"}),
+                ],
+                &unsigned("a", 1, 1, 1),
+                &unsigned("b", 1, 1, 2),
+                &unsigned("u", 1, 1, 3),
+            ],
+            1,
+            3,
+            false,
+        ),
+    ];
+    for c in cases {
+        let what = format!("QK-0272, {}", c.what);
+        let mut rest = c.ops.clone();
+        let row = json!({"op": "wallet.known_address",
+                         "addr": {"acct": c.change, "branch": 1, "index": c.child}});
+        rest.extend([
+            json!({"op": "wallet.sign_transaction", "tx": "u", "label": "s"}),
+            row.clone(),
+            json!({"op": "wallet.close"}),
+            json!({"op": "store.account_balances", "minconf": 0}),
+            json!({"op": "wallet.open", "gap_limit": c.gap_limit, "backend": "recording",
+                   "relay_fee": 10000}),
+            json!({"op": "wallet.address_at_idx", "account": c.change, "branch": 1,
+                   "child": c.child}),
+            json!({"op": "wallet.publish_transaction", "tx": "s"}),
+            row,
+        ]);
+        let mut script = multisig_divergence_script(&what, &rest);
+        let ops = script["ops"].as_array_mut().expect("ops");
+        for (k, op) in [
+            json!({"op": "mgr.unlock", "pass": "private"}),
+            json!({"op": "mgr.new_account", "name": "second"}),
+            json!({"op": "mgr.lock"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ops.insert(k, op);
+        }
+        let open = ops
+            .iter_mut()
+            .find(|o| o["op"] == "wallet.open")
+            .expect("wallet.open");
+        open["gap_limit"] = json!(c.gap_limit);
+        ops.push(json!({"op": "store.account_balances", "minconf": 0}));
+        let go = differential(&mut o, &what, &script);
+
+        // The last ten records: sign, the row, close, balances, open, the
+        // change address, publish, the row, close, balances.
+        let end = &go[go.len() - 10..];
+        let has_row = |v: &Value| match v["err"]["kind"].as_str() {
+            None => true,
+            Some("NotExist") => false,
+            Some(k) => panic!("{what}: {k}: {v}"),
+        };
+        let total = |v: &Value| -> i64 {
+            v["ok"]
+                .as_array()
+                .expect("balances")
+                .iter()
+                .find(|b| b["account"] == c.change)
+                .map_or(0, |b| b["total"].as_i64().expect("total"))
+        };
+        assert!(end[6].get("ok").is_some(), "{what}: published: {}", end[6]);
+        let tx = end[6]["ok"]["published"][0][0]
+            .as_str()
+            .expect("the published transaction");
+        let (msg, _) =
+            dcroxide_wire::MsgTx::from_bytes(&purse_testutil::unhex(tx)).expect("a transaction");
+        let change = msg.tx_out.last().expect("the change");
+        // The change pays the named child: its hash160 stands behind the
+        // P2PKH script's three-byte prefix.
+        let addr = stdaddr::new_address_pub_key_hash_ecdsa_secp256k1_v0(
+            &change.pk_script[3..23],
+            &ChainParams::by_name("simnet").expect("simnet"),
+        )
+        .expect("p2pkh")
+        .encode();
+        assert!(
+            end[5].to_string().contains(addr.as_str()),
+            "{what}: the change pays {addr}, not the child {}",
+            end[5]
+        );
+        let spent: i64 = if c.change == 0 {
+            msg.tx_in
+                .iter()
+                .map(|i| {
+                    [300_000_000, 200_000_000, 100_000_000]
+                        [usize::try_from(i.previous_out_point.index).expect("index")]
+                })
+                .sum()
+        } else {
+            0
+        };
+        let moved = total(&end[9]) - total(&end[3]);
+        eprintln!(
+            "{what}: account {}'s internal child {}: a row before the publish: {}, after it: {}; \
+             change {} atoms, the account's balance moved by {moved}",
+            c.change,
+            c.child,
+            has_row(&end[1]),
+            has_row(&end[7]),
+            change.value
+        );
+        assert_eq!(has_row(&end[1]), c.credited, "{what}: the row before");
+        assert_eq!(has_row(&end[7]), c.credited, "{what}: the row after");
+        assert!(change.value > 90_000_000, "{what}: {}", change.value);
+        let credit = if c.credited { change.value } else { 0 };
+        assert_eq!(moved, credit - spent, "{what}: the credit");
+    }
+}
+
+/// The split output totals for which dcrwallet's authoring loop never ends
+/// (QK-0744, QK-0753), run through the wallet's own input source. The
+/// condition is on the total, the `int64` sum of the outputs, which wraps,
+/// and not on the per-ticket amount: with one output at 10,000 atoms per
+/// kB, whose transaction without inputs has a fee of 870 atoms, a total of
+/// more than `math.MaxInt64 - 870` and one of exactly `math.MinInt64`,
+/// whatever outputs sum to them.
+///
+/// Go's `wallet.individual_split` does not answer within [`ENDLESS_SPLIT`]
+/// and is killed, having written the checkpoint taken just before it;
+/// dcr-purse's split is refused for an insufficient balance, under
+/// `individualSplit`, and publishes nothing. One atom further, at
+/// `math.MaxInt64 - 870` and `math.MinInt64 + 1`, both answer alike
+/// ([`differential`]).
+#[test]
+fn split_totals_that_never_end_in_go_are_refused() {
+    /// How long Go is given. The checkpoint before the split shows that it
+    /// was reached in that time.
+    const ENDLESS_SPLIT: std::time::Duration = std::time::Duration::from_secs(10);
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let split = |count: i64, needed: i64| {
+        json!({"op": "wallet.individual_split", "count": count, "source_account": 0,
+               "minconf": 1, "needed": needed, "dont_sign_tx": true, "rand": "99".repeat(32)})
+    };
+    let state = |child: u32| {
+        json!({"op": "wallet.sync_last_returned_address", "account": 0, "branch": 1,
+               "child": child})
+    };
+    let what = "split totals near the ends";
+    let script = multisig_divergence_script(
+        what,
+        &[
+            split(1, i64::MAX - 870),
+            state(0),
+            split(1, i64::MIN + 1),
+            state(1),
+        ],
+    );
+    let go = differential(&mut o, what, &script);
+    let at = op_index(&script, "wallet.individual_split");
+    eprintln!("{what}: {} and {}", go[at]["err"], go[at + 2]["err"]);
+    assert_eq!(go[at]["err"]["kind"], "InsufficientBalance", "{what}");
+    assert_eq!(go[at + 2]["err"]["kind"], "Policy", "{what}: the high fee");
+    drop(o);
+
+    let cases: [(i64, i64, i64); 5] = [
+        (1, i64::MAX, i64::MAX),
+        (1, i64::MAX - 869, i64::MAX - 869),
+        (3, -3_074_457_345_618_258_603, i64::MAX),
+        (1, i64::MIN, i64::MIN),
+        (2, 1 << 62, i64::MIN),
+    ];
+    std::thread::scope(|scope| {
+        for (count, needed, total) in cases {
+            scope.spawn(move || {
+                let what = format!("a split of {count} outputs of {needed} atoms");
+                let sum = (0..count).fold(0i64, |s, _| s.wrapping_add(needed));
+                assert_eq!(sum, total, "{what}: the output total");
+                let script = multisig_divergence_script(
+                    &what,
+                    &[
+                        json!({"op": "rt.checkpoint", "name": "before"}),
+                        split(count, needed),
+                        json!({"op": "wallet.backend_published"}),
+                    ],
+                );
+                let at = op_index(&script, "wallet.individual_split");
+                let dir = scratch("endless-split");
+                let rust = runner::run(&script, &dir.join("rust"))
+                    .unwrap_or_else(|e| panic!("{what}: Rust runner: {e}"));
+                let err = &rust.results[at]["err"];
+                assert_eq!(
+                    err["text"],
+                    "individualSplit: insufficient balance:: txauthor.NewUnsignedTransaction",
+                    "{what}"
+                );
+                assert_eq!(rust.results[at + 1]["ok"], json!([]), "{what}: published");
+                let go_dir = dir.join("go");
+                let mut o = oracle_or_skip("oprunner").expect("the oracle was built");
+                let answer = o.call_within(
+                    "run",
+                    json!({"script": script, "dir": go_dir.to_str().expect("utf-8 path")}),
+                    ENDLESS_SPLIT,
+                );
+                assert!(
+                    answer.is_none(),
+                    "{what}: Go answered a split it loops on forever (QK-0744 or QK-0753 \
+                     fixed?): {answer:?}"
+                );
+                assert!(
+                    go_dir.join("before.pe").exists(),
+                    "{what}: Go did not reach the split within {ENDLESS_SPLIT:?}"
+                );
+                eprintln!("{what}: total {total}: no answer from Go; dcr-purse: {err}");
+                let _ = std::fs::remove_dir_all(&dir);
+            });
+        }
+    });
+}
+
+/// The setup and funding of the multisig and split divergence tests: a
+/// simnet wallet whose account 0 holds three mined outputs (3, 2 and 1 DCR)
+/// at external children 0 to 2, its internal branch without a row, then a
+/// session with the recording backend at a relay fee of 10,000 atoms per
+/// kB, unlocked; `rest` follows, and the session is closed.
 fn multisig_divergence_script(name: &str, rest: &[Value]) -> Value {
     let mut ops = vec![
         json!({"op": "mgr.sync_account_to_addr_index", "account": 0, "index": 4, "branch": 0}),

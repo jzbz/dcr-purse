@@ -89,7 +89,7 @@ use crate::unmined::unix_now;
 use crate::wallet::Wallet;
 
 /// The lock set's contents: the hash and index of each locked outpoint.
-type Locked = HashSet<(Hash, u32)>;
+pub(crate) type Locked = HashSet<(Hash, u32)>;
 
 #[cfg(test)]
 thread_local! {
@@ -121,24 +121,24 @@ pub enum OutputSelectionAlgorithm {
 
 /// The fields of Go's `authorTx` struct that are its arguments
 /// (`wallet/createtx.go:367-380`).
-struct AuthorTx<'a> {
-    outputs: &'a [TxOut],
-    account: u32,
-    change_account: u32,
-    minconf: i32,
-    randomize_change_idx: bool,
-    tx_fee: Amount,
-    dont_sign_tx: bool,
-    is_treasury: bool,
+pub(crate) struct AuthorTx<'a> {
+    pub(crate) outputs: &'a [TxOut],
+    pub(crate) account: u32,
+    pub(crate) change_account: u32,
+    pub(crate) minconf: i32,
+    pub(crate) randomize_change_idx: bool,
+    pub(crate) tx_fee: Amount,
+    pub(crate) dont_sign_tx: bool,
+    pub(crate) is_treasury: bool,
 }
 
 /// What Go's `authorTx` leaves on its struct (`atx`,
 /// `changeSourceUpdates`), with the inputs it added to the lock set,
 /// which the caller removes when the recording ends (QK-0259).
-struct Authored {
-    atx: AuthoredTx,
-    updates: AccountBranchChildUpdates,
-    inputs: Vec<(Hash, u32)>,
+pub(crate) struct Authored {
+    pub(crate) atx: AuthoredTx,
+    pub(crate) updates: AccountBranchChildUpdates,
+    pub(crate) inputs: Vec<(Hash, u32)>,
 }
 
 /// `RandomizeChangePosition` (`wallet/txauthor/author.go:168-181`) with
@@ -365,7 +365,7 @@ impl Wallet {
     /// On success the inputs stay in the lock set, returned in
     /// [`Authored::inputs`] for the caller to remove; on failure they have
     /// been removed, as Go's deferred function removes them.
-    fn author_tx(
+    pub(crate) fn author_tx(
         &self,
         ctx: &Ctx,
         op: &Op,
@@ -509,7 +509,7 @@ impl Wallet {
     /// When the write transaction has ended, committed or not, the
     /// authored inputs leave the lock set (QK-0259); a committed record
     /// has already removed them, as Go's does.
-    fn record_authored_tx(
+    pub(crate) fn record_authored_tx(
         &self,
         ctx: &Ctx,
         op: &Op,
@@ -562,7 +562,7 @@ impl Wallet {
     /// Wrapped in `op`: no backend set, kind `NoPeers` (the transaction
     /// stays recorded and is not abandoned, QK-0204, reproduced); the
     /// publish's.
-    fn publish_and_watch(
+    pub(crate) fn publish_and_watch(
         &self,
         ctx: &Ctx,
         op: &Op,

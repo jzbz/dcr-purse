@@ -22,6 +22,7 @@ pub mod msgen;
 pub mod ptrgen;
 pub mod runner;
 pub mod sendgen;
+pub mod splitgen;
 pub mod sweep;
 pub mod txgen;
 pub mod unminedgen;

@@ -1,6 +1,6 @@
 [package]
 name = "purse-wallet"
-description = "dcrwallet's wallet package over purse-udb: the wallet skeleton with its store, chain parameters and configuration, the passphrase lock state, the relay fee, outpoint locks, the NetworkBackend trait, the unmined record path, transaction creation and sends, and the multisig and consolidation paths"
+description = "dcrwallet's wallet package over purse-udb: the wallet skeleton with its store, chain parameters and configuration, the passphrase lock state, the relay fee, outpoint locks, the NetworkBackend trait, the unmined record path, transaction creation and sends, the multisig and consolidation paths, and the individual split transaction"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

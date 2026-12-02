@@ -437,6 +437,20 @@ purchase and mixing, which use them, come later.
 `individualSplit` only, through a helper operation of the wallet copy.
 Recorded in the brief's Phase 4 note of that date. Work: slice P9.
 
+*Built, 2026-12-02 (slice P9):* `individualSplit` is
+`purse-wallet`'s `Wallet::individual_split`
+(`crates/purse-wallet/src/split.rs`), compared with Go through the
+operation `wallet.individual_split`, whose Go side calls the private
+function through a test helper of the wallet copy
+(`tools/oracle/cmd/oprunner/internal/wallet/purse_helpers.go`; ADR-0002,
+addendum "The wallet's individual split transactions"; spec 23 section
+5.5.3, note of that date). `makeTicket`, `mixedSplit`, `purchaseTickets`
+and the vote builder are not ported, as option (a) has it. OQ4 (b)
+applies to the split address; OQ5 (b) and OQ7 (c) do not apply, since the
+record commits before the publish. Two new questions came out of it,
+under "Items found beyond the twelve": QK-0272's, and OQ4 (b) with
+`--watchlast`.
+
 Evidence: `individualSplit` (`wallet/createtx.go:1099-1150`; QK-0272)
 builds a plain split; `mixedSplit` (`:1000`) needs the mixing client
 (Phase 11); `makeTicket` (`:922-992`) and the vote builder (`:2027-2176`)
@@ -649,6 +663,43 @@ the twelve questions:
   owner, 2026-12-02: keep the success, the code as it stands. Recorded in
   QK-0795 and PARITY.md, `purse-wallet`, multisig and consolidation, item
   (3).*
+- **An unsigned split's change (QK-0272's dated note of 2026-12-02, slice
+  P9).** With `DontSignTx`, `individualSplit` never writes the change
+  child's address row. If the row is still missing when the caller has
+  signed the split transaction and the wallet publishes it, the wallet
+  records it without a credit for its change: it does not recognise an
+  output of its own until something writes the row and the transaction is
+  processed again. The row is missing when no address at or past the
+  change child of its branch has been recorded: none issued and recorded,
+  before the split (the wrap policy can come back to one) or between it
+  and the publish, and no used mark, which records the children through
+  the last used one plus the gap limit. At one gap limit that takes an
+  internal branch with no used address. Change to the source account is
+  credited all the same when a split output of a value other than 0 atoms
+  marks the split address used first, or when, at a gap limit of 1, the
+  change child is the split address's own. By the source, not run,
+  `NextAccount` and address discovery also record the children of the gap
+  limit, so the case is left to an account `NextAccount` did not create
+  and discovery has not reached (as QK-0793's entry has it), or to a gap
+  limit raised since the rows were written. Confirmed against Go and
+  reproduced. Pending owner, not asked yet (ADR-0012 Rule 11; Rule 7
+  names the outcome): keep Go's result (the code as it stands), or write
+  the change row in a write transaction of its own when an unsigned split
+  is authored, as `NewUnsignedTransaction` does, with a PARITY.md row
+  (proposed). Nothing in dcr-purse calls the split before
+  Phase 9's ticket purchase, so the ruling is needed by then.
+- **OQ4 (b) with `--watchlast` (2026-12-02, slice P9).** With a non-zero
+  `--watchlast`, a branch's first filter load starts at its last returned
+  child less that number (`wallet/wallet.go:1004-1006`). OQ4 (b) makes the
+  last returned child higher than Go's while the addresses issued last
+  are unused, so the range starts later and the oldest children of Go's
+  range are not watched, at most as many as the two children differ by
+  (PARITY.md, individual splits; shown for a split's own load, and by the
+  source the same for any issued address after a restart). Pending owner,
+  not asked yet: keep it as what OQ4 (b) entails, dcr-purse watching the
+  last `--watchlast` children it has returned (the code as it stands;
+  proposed), or start the range from Go's lower child, which would watch
+  more than the option names.
 
 ## Work slices referred to above
 
@@ -665,7 +716,7 @@ the twelve questions:
   `recordAuthoredTx`, `SendOutputs`).
 - P7: multisig, consolidation and the redeem helpers (OQ5, OQ7).
 - P8: signing (`SignTransaction`, `CreateSignature`, message signing).
-- P9: split transactions (OQ9).
+- P9: split transactions (OQ9). *(Built 2026-12-02; see OQ9's note.)*
 - P10: the scenario corpus and the exit differential.
 - P11a, P11b: the mempool acceptance harness and the acceptance run
   (OQ3).

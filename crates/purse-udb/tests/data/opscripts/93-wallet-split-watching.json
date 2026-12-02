@@ -1,0 +1,285 @@
+{
+ "format": "purse-opscript 1",
+ "name": "wallet session: individual splits on a watching-only wallet (simnet)",
+ "setup": {
+  "network": "simnet",
+  "xpub": {
+   "seed": "9393939393939393939393939393939393939393939393939393939393939393",
+   "path": [
+    "44'",
+    "115'",
+    "0'"
+   ]
+  },
+  "pubpass": "public",
+  "privpass": "",
+  "rand": "9393939393939393939393939393939393939393939393939393939393939393",
+  "clock": 1796500000
+ },
+ "ops": [
+  {
+   "op": "mgr.import_xpub_account",
+   "name": "watched",
+   "xpub": {
+    "seed": "9393939393939393939393939393939393939393939393939393939393939393",
+    "path": [
+     "44'",
+     "115'",
+     "9'"
+    ]
+   }
+  },
+  {
+   "op": "mgr.sync_account_to_addr_index",
+   "account": 0,
+   "index": 4,
+   "branch": 0
+  },
+  {
+   "op": "mgr.sync_account_to_addr_index",
+   "account": 2147483648,
+   "index": 1,
+   "branch": 0
+  },
+  {
+   "op": "store.extend_main_chain",
+   "label": "b1"
+  },
+  {
+   "op": "tx.build",
+   "label": "fund",
+   "inputs": [
+    {
+     "prev": {
+      "tx": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+      "index": 0
+     },
+     "value": 680010000
+    }
+   ],
+   "outputs": [
+    {
+     "value": 300000000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 0
+     }
+    },
+    {
+     "value": 200000000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 1
+     }
+    },
+    {
+     "value": 100000000,
+     "pay": {
+      "acct": 0,
+      "branch": 0,
+      "index": 2
+     }
+    },
+    {
+     "value": 80000000,
+     "pay": {
+      "acct": 2147483648,
+      "branch": 0,
+      "index": 0
+     }
+    }
+   ]
+  },
+  {
+   "op": "store.insert_mined_tx",
+   "tx": "fund",
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 0,
+   "account": 0,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 1,
+   "account": 0,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 2,
+   "account": 0,
+   "block": "b1"
+  },
+  {
+   "op": "store.add_credit",
+   "tx": "fund",
+   "index": 3,
+   "account": 2147483648,
+   "block": "b1"
+  },
+  {
+   "op": "store.extend_main_chain",
+   "label": "bt"
+  },
+  {
+   "op": "store.update_processed_txs_block_marker",
+   "block": "bt"
+  },
+  {
+   "op": "wallet.open",
+   "gap_limit": 6,
+   "backend": "recording",
+   "relay_fee": 10000
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.individual_split",
+   "count": 2,
+   "source_account": 0,
+   "minconf": 1,
+   "needed": 10000000,
+   "rand": "6161616161616161616161616161616161616161616161616161616161616161",
+   "label": "never"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 0,
+   "branch": 1,
+   "child": 1
+  },
+  {
+   "op": "wallet.individual_split",
+   "count": 2,
+   "source_account": 0,
+   "minconf": 1,
+   "dont_sign_tx": true,
+   "ticket_price": 20000000,
+   "rand": "6262626262626262626262626262626262626262626262626262626262626262",
+   "label": "u1"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 0,
+   "branch": 1,
+   "child": 2
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 2147483648
+  },
+  {
+   "op": "wallet.individual_split",
+   "count": 3,
+   "source_account": 0,
+   "change_account": 2147483648,
+   "minconf": 1,
+   "dont_sign_tx": true,
+   "needed": 15000000,
+   "rand": "6363636363636363636363636363636363636363636363636363636363636363",
+   "label": "u2"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 2147483648
+  },
+  {
+   "op": "wallet.known_address",
+   "addr": {
+    "acct": 2147483648,
+    "branch": 1,
+    "index": 0
+   }
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 0,
+   "branch": 1,
+   "child": 4
+  },
+  {
+   "op": "wallet.sign_transaction",
+   "tx": "u1"
+  },
+  {
+   "op": "wallet.individual_split",
+   "count": 1,
+   "source_account": 0,
+   "minconf": 1,
+   "dont_sign_tx": true,
+   "needed": 1000000000000,
+   "rand": "6464646464646464646464646464646464646464646464646464646464646464"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 0,
+   "branch": 1,
+   "child": 5
+  },
+  {
+   "op": "wallet.individual_split",
+   "count": 1,
+   "source_account": 2147483648,
+   "minconf": 1,
+   "needed": 1000000,
+   "rand": "6565656565656565656565656565656565656565656565656565656565656565"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 2147483648
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 2147483648,
+   "branch": 1,
+   "child": 2
+  },
+  {
+   "op": "wallet.unlock",
+   "pass": "private"
+  },
+  {
+   "op": "wallet.locked_outpoints",
+   "account": "*"
+  },
+  {
+   "op": "wallet.backend_published"
+  },
+  {
+   "op": "wallet.backend_filter_loads"
+  },
+  {
+   "op": "rt.checkpoint",
+   "name": "watching"
+  },
+  {
+   "op": "wallet.close"
+  }
+ ]
+}

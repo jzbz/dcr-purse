@@ -1132,6 +1132,25 @@
    "text": "refused"
   },
   {
+   "op": "wallet.individual_split",
+   "count": 2,
+   "source_account": 0,
+   "minconf": 0,
+   "dont_sign_tx": true,
+   "needed": 10000,
+   "rand": "8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f"
+  },
+  {
+   "op": "wallet.branch_next_indexes",
+   "account": 0
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 0,
+   "branch": 1,
+   "child": 2
+  },
+  {
    "op": "wallet.lock"
   },
   {

@@ -1538,6 +1538,21 @@ dcroxide's mechanism (`dcroxide:tools/mixpoolgen/run.sh:9-14, 49-58`,
 | `addrbufgen` | `wallet` | the address-buffer scenarios of `TestAccountIndexes` and `TestDiscoveryCursorPos` with the unexported state they read |
 | `walletgen` | `wallet` | scenarios needing unexported entry points (vote and revocation construction, ticket purchase with a stub VSP, mixing change handling) under the seeded stream and settable clock |
 
+*2026-12-02 (Phase 4, slice P9; OQ9 (a) of [PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md)): an unexported
+function of `wallet` can also be reached without an overlay exporter, through the operation-script runner's
+copy of the package (ADR-0002, addendum "The wallet session runs the wallet copy"). The copy's directory may
+hold a file of the runner's own, listed by name in the `own` field of the copy's entry in
+`tools/oracle/cmd/oprunner/copies_test.go`, as the seeded stream (`internal/rand/prng.go`) already is in the
+`rand` copy. `internal/wallet/purse_helpers.go` is the first in the `wallet` copy. Its rules: it holds only
+exported helpers that call the copied package's private functions and return what they return, or that repeat,
+token for token, statements inline in a function no helper can call, each repetition held to the copy by a Go
+test; it changes no copied file, so `TestCopiesAreVerbatim` still holds every copied file to the module cache;
+it reads no clock, randomness source or processor count (`TestCopiesDrawOnlyThroughTheSeams` scans it with the
+copies); and a pin move re-reads it, since `PURSE_REGEN_COPIES` rewrites only the copied files. Its helpers are
+`IndividualSplit` (`individualSplit`, `wallet/createtx.go:1095-1150`) and `NeededPerTicket` (the statements of
+`purchaseTickets`, `:1217-1242`, held by `TestNeededPerTicketRepeatsPurchaseTickets`). The scenarios the
+`walletgen` row names (ticket purchase, the vote builder, mixing change) are not built by either route.*
+
 dcroxide's other tools, and what each is a model for here. All were read at their
 header comments; none is reusable as code, since each runs inside a dcrd package.
 

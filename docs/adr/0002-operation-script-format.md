@@ -2533,3 +2533,235 @@ failure with Go's rolled-back change row, consolidation, the session
 without a backend and the script faults without the Rust side, and
 `TestWalletMultisigUnrecordableScript` checks QK-0807's publish and
 rollback for a 0-of-2 script the same way.
+
+## Addendum, 2026-12-02 — The wallet's individual split transactions
+
+Brief Phase 4's slice P9 (`purse-wallet`'s `split.rs`; spec 10 §4.16; OQ9
+(a) of [PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md)) adds one session
+operation to both runners
+(`tools/oracle/cmd/oprunner/ops_wallet_split.go`; the Rust runner's
+`crates/purse-udb/tests/support/runner/splitops.rs`).
+
+- **`wallet.individual_split`** {count, source_account, change_account?,
+  minconf, dont_sign_tx?, needed | ticket_price, rand?, label?}:
+  `individualSplit` (`wallet/createtx.go:1095-1150`) with a
+  `PurchaseTicketsRequest` of `Count` (Go's `int`, any `int64`),
+  `SourceAccount`, `ChangeAccount` (default the source account),
+  `MinConf` and `DontSignTx` (default false), every other field zero,
+  none of which the function reads. The per-ticket amount is `needed`
+  (any `int64`) or, with `ticket_price`, what `purchaseTickets` computes
+  from that price at the wallet's relay fee (`:1217-1242`). The record is
+  `{tx, hash, outindexes, needed, published, loads}`: the transaction
+  returned (unsigned with `dont_sign_tx`), its hash, the split outputs'
+  indexes (an empty list for Go's nil), the per-ticket amount, and the
+  backend's records during the call, as the sends' records carry them. A
+  failing call's record is its error. With `label`, the transaction is
+  recorded under it; a call that fails after handing its transaction to
+  `PublishTransactions` records the transaction it handed there under the
+  label all the same.
+
+Both or neither of `needed` and `ticket_price`, an unknown argument, a
+label already used and a malformed stream key are script faults on both
+sides.
+
+**The helper in the wallet copy.** `individualSplit` is private, and the
+runner is another package. The copy's directory therefore holds a file of
+the runner's own, `internal/wallet/purse_helpers.go`, named in the `own`
+field of the copy's entry in `copies_test.go`, the field that already
+names the seeded stream in the `rand` copy. `Wallet.IndividualSplit`
+there calls the private function and returns what it returns;
+`Wallet.NeededPerTicket` repeats, token for token, the statements of
+`purchaseTickets` that compute the per-ticket amount, which are inline and
+cannot be called. No copied file changes. `TestCopiesAreVerbatim` holds
+the copied files as before and still fails on a file neither copied nor
+listed, `TestCopiesDrawOnlyThroughTheSeams` scans the helpers with the
+copies, and `TestNeededPerTicketRepeatsPurchaseTickets` holds the repeated
+statements to the copy's. Spec 23 section 5.5.3 (note of this date) has
+the rules such a file keeps. Nothing of `makeTicket`, `mixedSplit`,
+`purchaseTickets` or the vote builder runs.
+
+**Draws.** Only the store's input source draws (`RandomUTXO` and
+`ShuffleSlice`): `randomizeChangeIdx` is false, and the split address, the
+change source, signing, the record and the publish draw nothing. The
+operation takes the optional `rand` key and is in `RANDOM_OPS`: its record
+and `drawn` are compared exactly. The record reads the injected clock.
+
+**Notifications.** The Rust runner holds a successful signed split to one
+unmined transaction notification, of the split (`recordAuthoredTx` records
+it through `processTransactionRecord`), and a successful unsigned one to
+none; Go's runner has no notification client.
+
+**OQ4 (b) in the scripts.** The split address is issued in a write
+transaction of its own, which raises the branch's last returned child in
+dcr-purse and not in Go (PARITY.md, `purse-wallet`, item (5)). A signed
+split that is recorded marks the split address used, when an output of a
+value other than 0 atoms pays it, which raises both sides'; a split that
+fails before its record or stays unsigned marks nothing, and neither does
+one that succeeds signed without such an output, when its change does not
+go back to the source account. The scripts state the difference on both
+sides, with `wallet.sync_last_returned_address`.
+
+After a split that fails before its record or stays unsigned, and a
+`wallet.branch_next_indexes`, the statement names the last child the
+source account issued or, after an unsigned split whose change came from
+the same account, the split address's child alone, so that the missing
+change row (QK-0272) stays missing; after the four wrapped splits of the
+fifth session below, one statement names the highest split address of the
+four. Where the branch has a used address, a statement of a child below
+the last one issued puts the cursor back on both sides alike.
+
+A signed split that succeeds and marks nothing of its source's internal
+branch is stated before it runs. It ends in `watchHDAddrs`, which loads
+each branch's children through the last returned one plus the gap limit,
+so without a statement its own record differs: dcr-purse's loads hold one
+address more. With `c` the next child, the statements are of `c + 1`, so
+that the address the split is about to take counts as returned on both
+sides, then of `c`, which puts the cursor of a branch with a used address
+back where the split takes `c + 1` (a branch without one keeps its cursor,
+and the split takes `c`). Scripts `89` to `92` do so twice, for a split
+without inputs or outputs and one without outputs.
+
+The children are read from runs of the oracle alone. Three tests of
+`crates/purse-udb/tests/oracle.rs` show the difference unstated.
+`a_refused_split_keeps_its_address_returned_where_go_forgets_it`: after a
+split refused for its balance, an unsigned one and a new session, Go's
+next internal child is 0 and dcr-purse's 2, the splits that follow pay
+different addresses, and the exports between the sessions differ in
+account 0's last returned internal child alone; given that child through
+`mgr.mark_returned_child_index`, every record and export of Go's is
+dcr-purse's.
+`a_signed_split_that_marks_nothing_watches_one_address_more`: a split with
+a count of 0, and one with two outputs of 0 atoms, each with its change to
+another account, load 25 addresses in Go and those and internal child 6 in
+dcr-purse (the split address's child, 0, plus the gap limit of 6); every
+other part of the records is equal, after the next split both sides have
+loaded the same addresses, and with the child stated in Go's input before
+the split every record is equal.
+`with_watch_last_a_split_that_marks_nothing_starts_its_load_later`: with a
+`watch_last` of 2, under which a branch's first load starts at its last
+returned child less 2, dcr-purse's starts later by as much as its child is
+higher, and the filter never holds the children before that: internal
+child 6 after a split with a count of 0, children 6 to 8 with two unsigned
+splits before it, the branch having returned children 0 to 8 on both
+sides. With a `watch_last` of 0 the filters end up equal, and with the
+child stated every record is equal. No script sets `watch_last` with a
+split. OQ5 (b) and OQ7 (c) do not apply: the record commits before the
+publish on both sides.
+
+**QK-0272.** Confirmed and reproduced: an unsigned split's change child
+gets no address row from the split, so the change is credited, when the
+split is signed and published, only if the child has a row by then. It has
+none when no address at or past that child of its branch has been recorded:
+none issued and recorded, before the split or between it and the publish,
+no used mark, which records the children through the last used one plus the
+gap limit, and neither `NextAccount` nor address discovery, which by the
+source record those of the gap limit (no script runs either). With the
+change going to the source account, an output of a value other than 0 atoms
+makes that mark before the change is read. Scripts `89` to `93` probe the
+row with `wallet.known_address`, and three tests of
+`crates/purse-udb/tests/oracle.rs` hold Go's records to it.
+`an_unsigned_split_s_change_to_an_unused_branch_is_not_credited` adds the
+transaction again once the row exists, which credits it.
+`an_unsigned_split_s_change_to_its_source_needs_a_used_split_address` has
+counts of 0 and −2 and outputs of 0, 1,000,000 and −1,000 atoms.
+`an_unsigned_split_s_change_is_credited_when_its_child_has_a_row` has seven
+scripts. The change is credited with a later address recorded before the
+publish, wrapped to a recorded address, and, at a gap limit of 1 and a
+count of 0, wrapped to the split address; all three on a branch with no
+used address. It is not with nothing recorded, with an earlier address
+alone, wrapped to the change child of an earlier unsigned split, and, on a
+branch with a used address, past the rows that mark wrote at a lower gap
+limit. Whether dcr-purse should write the row is pending owner, not asked
+yet ([PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md)).
+
+**What a script cannot run.** Two things Go does not answer the same way
+twice, or at all. `watchHDAddrs` loads the accounts' branches in the order
+of a Go map (`hdAccounts`, `wallet/wallet.go:891-1065`), so with more than
+one account the load a queued `wallet.backend_fail_filter_load` meets, and
+with it the loads recorded before the watch stops, vary from run to run;
+script `94` has a single account, whose external branch is always loaded
+first. And Go's authoring loop never ends for two kinds of output total,
+the count times the per-ticket amount as an `int64` that wraps: one above
+`math.MaxInt64` less the fee of the transaction without inputs (QK-0744;
+870 atoms for one output at 10,000 atoms per kB), and one of exactly
+`math.MinInt64` (QK-0753), which two outputs of 2^62 atoms reach as well
+as one of that value. No script may hold such a split, since the oracle
+would not answer; the hand-written scripts run two outputs of
+`math.MaxInt64`, whose total wraps to −2 atoms, and the generated ones
+draw totals of 0 to about 3,000 DCR.
+`split_totals_that_never_end_in_go_are_refused` runs five such splits,
+each in an oracle process killed after ten seconds, and the first totals
+past the two edges in a script.
+
+**Tests.** Hand-written scripts `89-wallet-split` to
+`92-wallet-split-mainnet` (`crates/purse-udb/tests/data/opscripts`: the
+same 283 operations on simnet, regnet, testnet3 and mainnet, each with its
+own seed): seven BIP0044 accounts, an imported key, an imported extended
+key and an imported voting account, a mined block paying them, an unmined
+credit, and five sessions. The first, with the recording backend: a split
+refused at signing while locked; an unsigned split whose change goes to an
+account with nothing issued, the change child's row probed, then signed
+and published by the script, the change not credited (a split of that
+account finds no balance) until the row exists and the transaction is
+added again; an unsigned split within one account, credited when
+published; splits of 1, 5 and 40 outputs, by amount and by ticket price; a
+split with no remainder, one with a remainder one atom below the dust edge
+and one at it; a locked outpoint that leaves the balance short and then
+does not; `minconf` 1, 0 and 100; change to another account, to the
+imported account (account 0's branch), to the voting account and to one
+that does not exist; the imported, the voting, a missing and the imported
+extended key's account as source, the last unsigned as well; an account
+with no balance. The second: counts of 0 and −3 paying only change; a
+count of 0 with no output deep enough, refused for its balance, with one
+input of 8,000 atoms, spent into no output, and, at a relay fee of 0, over
+an account's every output, paid to one change output, and over none, an
+empty transaction of 15 bytes, published; outputs of 1 and of 0 atoms,
+30,000 outputs (past every network's transaction size limit), the high-fee
+guard signed and unsigned at 1 DCR per kB, ticket prices at relay fees of
+100,000 and 0 atoms per kB, a refused publish and the split after it, an
+amount of −1,000,000 atoms and two of `math.MaxInt64`. The third, without
+a backend: `NoPeers` after the record, and an unsigned split. The fourth
+allows high fees. The fifth, at a gap limit of 3, runs four unsigned
+splits, whose split and change addresses wrap, and three signed ones; then
+a split that spends an unmined credit larger than the account's others
+together, and one that only that spent credit can pay (QK-0105): authored
+and signed, and refused at its record with a double spend, nothing
+published. `93-wallet-split-watching` (39 operations) runs on a
+watching-only wallet: a signed split refused after taking both addresses,
+unsigned ones to the same account and to an imported extended key's with
+the change child's row probed, an insufficient balance, and
+`wallet.sign_transaction` unable to sign. `94-wallet-split-loads` (38
+operations), on one account: the outputs' filter load refused while a
+rescan is pending, the first address load refused, then the first address
+load and the outputs' load, the split succeeding each time, and the next
+split loading what was not. They run against Go in
+`hand_written_scripts_match_go`, every record, checkpoint and final export
+equal, and are frozen with the corpus (`addrmgr_opvectors.txt`: 93 scripts
+and 11715 result lines, and their final and checkpoint exports under
+`opvectors/`). The Phase 0 corpus script `21-wallet-select` gains three
+operations at its session's end (an unsigned split, the cursors and the
+statement; 121 operations), so that `corpus_covers_the_vocabulary` holds;
+`go_corpus_scripts_match_go` then runs 19 of the 21 scripts whole, 914
+records, with the 16 records before `12-policies`' refused operation.
+Generated scripts (`crates/purse-udb/tests/support/splitgen.rs`,
+`generated_wallet_split_scripts_match_go`,
+`PURSE_UDB_WALLET_SPLIT_SCRIPTS`, default 8; the four networks in turn)
+draw splits of drawn counts, accounts, `minconf`, amounts and ticket
+prices, signed and not, under a drawn stream key or the stream as it
+stands, at gap limits of 3 to 12, with queued publish failures, relay fee
+changes, outpoint locks and internal addresses issued between them, over
+one or two sessions. OQ4 (b) is stated in each on both sides while
+dcr-purse's runner runs it (`runner::run_inserting`, which asks after each
+operation what to run next): after a split that failed or stayed unsigned
+the split address's child, followed for every second statement by the last
+child issued, which leaves the cursor where the split left it; and before
+each signed split with a count of 0 or below or an amount of 0, as the
+hand-written scripts do. Each script starts with a split that fails at its
+publish and then a signed one of a count of 0 with its change to another
+account, which must succeed, so those checks do not depend on the seed;
+across eight scripts an unsigned split must succeed and every drawn
+operation must run. They have no frozen set. The Go runner's own
+`TestWalletIndividualSplitOp` and `TestWalletUnsignedSplitChange`
+(`ops_wallet_split_test.go`) check the record shapes, the draws, the
+per-ticket amount, the lock set, the failures, the script faults and
+QK-0272 without the Rust side.

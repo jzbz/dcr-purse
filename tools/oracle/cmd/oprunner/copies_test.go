@@ -168,7 +168,12 @@ type copySpec struct {
 	dst    string // directory under internal/
 	// files to copy; nil copies every non-test .go file of dir.
 	files []string
-	// own names files of dst that are not copies (the interception).
+	// own names files of dst that are not copies: the interception, and
+	// in the wallet copy the runner's test helpers (purse_helpers.go),
+	// which export private functions of the copied package by calling
+	// them and change nothing in a copied file (docs/specs/23 section
+	// 5.5.3, dated note of 2026-12-02). The seam scan below reads them
+	// with the copies.
 	own      []string
 	rewrites []rewrite
 }
@@ -249,6 +254,9 @@ var copySpecs = []copySpec{
 		module: "decred.org/dcrwallet/v5",
 		dir:    "wallet",
 		dst:    "wallet",
+		// The runner's helpers: IndividualSplit and NeededPerTicket for
+		// wallet.individual_split (ops_wallet_split.go; OQ9 (a)).
+		own: []string{"purse_helpers.go"},
 		rewrites: []rewrite{
 			importRewrite("github.com/decred/dcrd/crypto/rand", "rand", 3),
 			importRewrite("decred.org/dcrwallet/v5/internal/compat", "compat", 4),

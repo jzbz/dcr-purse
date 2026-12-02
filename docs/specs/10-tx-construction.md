@@ -1036,6 +1036,25 @@ by the ticket-purchase spec; the construction steps are:
    change-address row updates are written with `UpdateDB(ctx, w, nil)` and its error becomes the return
    error.
 
+*Status (2026-12-02, slice P9 of Phase 4; OQ9 (a)): `individualSplit` is built in
+`crates/purse-wallet/src/split.rs` (`Wallet::individual_split`), over the authoring, record and publish steps
+of §4.8 to §4.10, with `PurchaseTicketsRequest` holding only the five fields it reads and `needed_per_ticket`
+the amount `purchaseTickets` passes it (`wallet/createtx.go:1217-1242`). `mixedSplit` (Phase 11), `makeTicket`
+(§4.17), `purchaseTickets` and the vote builder (Phase 9) are not. Checked by `crates/purse-wallet/tests/split.rs`
+against a model of these steps, and against the wallet copy, through a test helper of the copy, by the
+operation-script differential (ADR-0002, addendum "The wallet's individual split transactions": the hand-written
+scripts `89` to `94` of `crates/purse-udb/tests/data/opscripts` and generated scripts, the transactions, the
+published transactions, the backend's filter loads, the bytes drawn and the exports equal). The split adds no
+divergence of its own ([PARITY.md](../PARITY.md), `purse-wallet`, individual splits). Two points the steps above
+do not show, both confirmed by the oracle: the split outputs are built with no `CheckOutput`, so outputs of 0, 1
+or a negative number of atoms are authored, published and recorded; and quirk 43 leaves change uncredited in some
+cases (there). A count of 0 or below builds no split output, and what is published then depends on the relay fee.
+Above 0: a transaction paying only change, or one that spends its inputs into no output when the change would be
+dust; with no eligible output, an insufficient balance. At a relay fee of 0 the target is 0, which the store's input
+source answers with every eligible output of the account (`wallet/udb/txmined.go:3101`): they are paid to one change
+output, and with none eligible the transaction is empty (15 bytes, no inputs, no outputs), recorded and published
+like any other. Scripts `89` to `92` run each of these.*
+
 ### 4.17 `makeTicket` (`wallet/createtx.go:923-992`)
 
 `makeTicket(params, input, addrVote, addrSubsidy, ticketCost)`:
@@ -1941,6 +1960,19 @@ Each item is observed behaviour at the pin that a faithful port must reproduce o
 43. **`individualSplit` with `DontSignTx` drops change-address row updates**, and `PurchaseTickets` writes
     the fee-split transaction's change updates twice (`wallet/createtx.go:1137-1149`,
     `wallet/wallet.go:1673-1684`).
+    *(2026-12-02, slice P9: the first half is confirmed by the oracle and reproduced. When the change child has no
+    address row by the time the caller has signed the split transaction and the wallet publishes it, the
+    transaction is recorded without a credit for its change. The row is missing when no address at or past that
+    child of its branch has been recorded: none issued and recorded, before the split (the wrap policy can come
+    back to one) or between it and the publish, no used mark, which records the children through the last used one
+    plus the gap limit, and neither `NextAccount` nor address discovery, which by the source (not run) record those
+    of the gap limit; at one gap limit that takes an internal branch with no used address. With the change going to
+    the source account, a split output of a value other than 0 atoms marks the split address used before the change
+    output is read, and the change is credited. A count of 0 or below, or outputs of 0 atoms, make no
+    such mark, and the change is then credited only if the row is there for one of the other reasons, as at a gap
+    limit of 1, where the change child is the split address's own. QK-0272; whether dcr-purse should write the row
+    is pending owner, not asked yet: [PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md), "Items found beyond the
+    twelve".)*
 44. **`FetchP2SHMultiSigOutput`** ignores one address-construction error and returns the second
     unwrapped; **`PrepareRedeemMultiSigOutTxOutput`** assumes a 110-byte sigScript per input regardless of
     M and N (under-estimating real multisig redemptions) and forces output script version 0

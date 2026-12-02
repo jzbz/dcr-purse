@@ -66,8 +66,9 @@
 //! split whose change goes to its source account can make up for it: an
 //! output of a value other than 0 atoms marks the split address used before
 //! the change output is read, and at a gap limit of 1 the change child is
-//! the split address's own. Whether dcr-purse should write the row is an
-//! open question of `docs/PHASE4-QUESTIONS.md`.
+//! the split address's own. dcr-purse is to write the row when an unsigned
+//! split is authored (decided 2026-12-02, `docs/PHASE4-QUESTIONS.md`); that
+//! is not built yet.
 //!
 //! # The random stream
 //!

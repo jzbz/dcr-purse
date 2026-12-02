@@ -5,8 +5,8 @@
 // the LICENSE file.
 
 //! dcrwallet's `wallet` package over `purse-udb` (brief section 5,
-//! `purse-wallet`): the wallet skeleton Phase 4 needs before address
-//! buffers and transaction construction (brief Phase 4, first item).
+//! `purse-wallet`): the wallet skeleton, address buffers and gap policies,
+//! input selection, signing and transaction construction (brief Phase 4).
 //!
 //! It holds the [`Wallet`] value over the address manager and the
 //! transaction store on `purse-store`, with the chain parameters and the
@@ -34,7 +34,7 @@
 //! |---|---|---|
 //! | `Create` | [`create`] | ported (the seed-length check, then `purse_udb::initialize`) |
 //! | `CreateWatchOnly` | [`create_watch_only`] | ported (through `purse_udb::initialize_watch_only`) |
-//! | `Config` | [`Config`] | the options held so far: `GapLimit`, `AccountGapLimit`, `RelayFee`, `AllowHighFees`, `WatchLast` (the second and last kept for account discovery and the address watcher, which come later) |
+//! | `Config` | [`Config`] | the options held so far: `GapLimit`, `AccountGapLimit`, `RelayFee`, `AllowHighFees`, `WatchLast` (the second kept for account discovery, which comes later; the last read by the address watcher) |
 //! | `Open` | [`Wallet::open`] | in progress: the managers, the configuration, the address buffers and the initial height; the rest comes with the code that reads it |
 //! | `Unlock`, `replacePassphraseTimeout`, `Lock` | [`Wallet::unlock`], [`Wallet::lock`] | ported (the timeout as a [`Timeout`]; the stale timeout of spec 06 Q2 reproduced) |
 //! | `Locked`, `Unlocked`, `WatchingOnly` | [`Wallet::locked`], [`Wallet::unlocked`], [`Wallet::watching_only`] | ported |
@@ -276,11 +276,13 @@
 //! the Rust runner (ADR-0002, addendum "Signing";
 //! `crates/purse-udb/tests/wallet_sign.rs`) on all four networks and a
 //! watching-only wallet, every record equal but for the divergences above,
-//! each shown beside Go's record. No operation runs `signP2PKHMsgTx`,
-//! `validateMsgTx`, `validateTxInput` or the secrets sources themselves
-//! (their key and script lookups are `SignTransaction`'s address-manager
-//! path); they, and the QK-0682 refusal of [`Wallet::sign_p2pkh_msg_tx`],
-//! are checked against the pinned source only.
+//! each shown beside Go's record. `signP2PKHMsgTx`, `validateMsgTx`,
+//! `validateTxInput` and the crate-internal secrets source have no
+//! operation of their own; they run in the differential through the
+//! unmined record, send, multisig and consolidation operations below. The
+//! exported [`SecretsSource`] and the QK-0682 refusal of
+//! [`Wallet::sign_p2pkh_msg_tx`] are checked against the pinned source
+//! only.
 //!
 //! The selection wrappers (module `select`, [`maturity`]) are checked by
 //! `tests/select.rs`: property tests over UTXO sets built in the store
@@ -459,9 +461,10 @@
 //! failing, the readers and filter loads across sessions and reopens,
 //! with OQ4 (b) stated in Go's input (`crates/purse-udb/tests/support/
 //! addrgen.rs`); `failed_sync_moves_only_gos_cursor` shows Go's result
-//! beside this crate's for OQ6 (b). Not in it: `signingAddressAtIdx`,
-//! the change sources and the non-first `watchHDAddrs`, which no exported
-//! Go call of the oracle runner reaches.
+//! beside this crate's for OQ6 (b). The change sources and the non-first
+//! `watchHDAddrs` run in it through the sends and the other publishing
+//! operations. Not in it: `signingAddressAtIdx`, which Go reaches only
+//! through ticket purchase.
 
 mod addresses;
 mod consolidate;

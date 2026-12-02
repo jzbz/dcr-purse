@@ -11,10 +11,10 @@
 //! into `tests/data/mempool_verdicts.txt`. It first runs every funding
 //! transaction through dcrd's `blockchain.CheckTransaction` and gives the
 //! case the verdict `funding-invalid` if one fails, so no verdict judges a
-//! spend of an output that could not be created. Whether a transaction
-//! "passes mempool acceptance on simnet" is not defined yet
-//! (`docs/PARITY.md`, "Mempool acceptance harness"); this file is the
-//! plumbing, seeded before the wallet produces transactions of its own.
+//! spend of an output that could not be created. What "passes mempool
+//! acceptance on simnet" means is decided (OQ3 (a), `docs/PARITY.md`,
+//! "Mempool acceptance harness"); this file is the plumbing, seeded with
+//! signing cases that are not yet the wallet's own transactions.
 //!
 //! The cases come from the `sign` entries of `txauthor_vectors.txt` whose
 //! Go answer has no error. Those transactions spend made-up outpoints, so

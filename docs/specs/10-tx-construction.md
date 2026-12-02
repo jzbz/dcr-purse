@@ -1973,6 +1973,8 @@ Each item is observed behaviour at the pin that a faithful port must reproduce o
     limit of 1, where the change child is the split address's own. QK-0272; whether dcr-purse should write the row
     is pending owner, not asked yet: [PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md), "Items found beyond the
     twelve".)*
+    *(2026-12-02, later: decided, project owner: dcr-purse writes the row in a write transaction of its own when an
+    unsigned split is authored. Not built yet; until it is, the code reproduces Go.)*
 44. **`FetchP2SHMultiSigOutput`** ignores one address-construction error and returns the second
     unwrapped; **`PrepareRedeemMultiSigOutTxOutput`** assumes a 110-byte sigScript per input regardless of
     M and N (under-estimating real multisig redemptions) and forces output script version 0

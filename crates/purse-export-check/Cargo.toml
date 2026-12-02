@@ -1,6 +1,6 @@
 [package]
 name = "purse-export-check"
-description = "The logical-export conformance checks (a strict parser of format purse-export 2 and its oracle tests), held here until purse-udb exists"
+description = "The logical-export conformance checks (a strict parser of format purse-export 2 and its oracle tests), a test utility also used by purse-udb's tests"
 publish = false
 version.workspace = true
 authors.workspace = true

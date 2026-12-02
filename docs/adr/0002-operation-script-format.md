@@ -798,7 +798,10 @@ stated), and the 16 records before `12-policies`' refused operation.)*
    mixing client, so such a purchase run there would stop with "mixing
    client is not running" (`wallet/mixing.go:591-597`) before any of
    those draws. The operations themselves are not written yet and stay
-   open as Phase 4 work.*
+   open as Phase 4 work.* *(2026-12-02: the transaction creation operations
+   are written, the addenda on the sends, on multisig and consolidation, and
+   on individual splits; ticket purchase (Phase 9) and discovery (Phase 5)
+   are not.)*
 2. Whether the Rust store commits to Go's draw order (`drawn` equality and
    exact exports), or only to masked equality (spec 23 §13). *For the
    transaction store's random selections it does (addendum of
@@ -2672,7 +2675,9 @@ used address. It is not with nothing recorded, with an earlier address
 alone, wrapped to the change child of an earlier unsigned split, and, on a
 branch with a used address, past the rows that mark wrote at a lower gap
 limit. Whether dcr-purse should write the row is pending owner, not asked
-yet ([PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md)).
+yet ([PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md)). *(2026-12-02, later:
+decided, project owner: it writes the row when an unsigned split is
+authored. Not built yet; the scripts above stand until it is.)*
 
 **What a script cannot run.** Two things Go does not answer the same way
 twice, or at all. `watchHDAddrs` loads the accounts' branches in the order

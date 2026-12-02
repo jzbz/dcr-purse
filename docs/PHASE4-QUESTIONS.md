@@ -33,13 +33,19 @@ date. None of the twelve is pending owner. QK-0792 and QK-0793
 are Rule 7 cases once the oracle confirms each (OQ8); neither has been
 run through the oracle yet.)*
 
+*(2026-12-02: they have been since. The oracle confirms QK-0792
+(2026-11-30) and QK-0793 for sendtomultisig, QK-0795, QK-0796 and QK-0797
+(2026-12-01), and the fixes decided for QK-0792, QK-0793 and QK-0797 are
+built; QK-0794's comparison waits for Phase 5's notifications.)*
+
 **Citations.** Go paths are relative to the root of dcrwallet's module at
 the parity pin `54b85b33` (`decred.org/dcrwallet/v5`); dcrd modules are
 named with the version dcrwallet's `go.mod` selects, or, for the mempool
 harness, dcrd master `46e9df48`, dcroxide's dcrd pin. Repository paths are
 relative to the repository root. Every line was re-read for this file
 against the tree it is committed in. The work slices named in the
-recommendations (P1 to P13) are listed at the end.
+recommendations (P1 to P13) are listed at the end *(since 2026-12-02 with
+what is built, what remains and what waits for the project owner)*.
 
 ## Summary
 
@@ -687,7 +693,11 @@ the twelve questions:
   the change row in a write transaction of its own when an unsigned split
   is authored, as `NewUnsignedTransaction` does, with a PARITY.md row
   (proposed). Nothing in dcr-purse calls the split before
-  Phase 9's ticket purchase, so the ruling is needed by then.
+  Phase 9's ticket purchase, so the ruling is needed by then. *Decided,
+  project owner, 2026-12-02: write the change row in a write transaction
+  of its own when an unsigned split is authored, with a PARITY.md row. Not
+  built yet: until it is, the code reproduces Go as described. Recorded in
+  QK-0272.*
 - **OQ4 (b) with `--watchlast` (2026-12-02, slice P9).** With a non-zero
   `--watchlast`, a branch's first filter load starts at its last returned
   child less that number (`wallet/wallet.go:1004-1006`). OQ4 (b) makes the
@@ -699,7 +709,8 @@ the twelve questions:
   not asked yet: keep it as what OQ4 (b) entails, dcr-purse watching the
   last `--watchlast` children it has returned (the code as it stands;
   proposed), or start the range from Go's lower child, which would watch
-  more than the option names.
+  more than the option names. *Decided, project owner, 2026-12-02: keep
+  it, the code as it stands.*
 
 ## Work slices referred to above
 
@@ -723,3 +734,69 @@ the twelve questions:
 - P12a, P12b: benchmarks for signing and `createtx` (ADR-0014's Phase 4
   row); a run of record only on the owner's word.
 - P13: pinning upkeep (OQ12).
+
+### What is built and what remains (2026-12-02)
+
+Built, each with the commit that added it:
+
+| Slice | What | Commit |
+|---|---|---|
+| P0 | the triage record; the dispositions of its questions | `efc412f`; `5cda5ea` |
+| P1, P2 | the `purse-wallet` crate with the wallet skeleton, lock state, outpoint lock set and `NetworkBackend` | `725ab5a` |
+| P1G | the Go wallet-package copy | `d1700ff` |
+| P3 | address buffers, gap policies and `watchHDAddrs` | `1f9d887` |
+| P4 | the unmined record path and the notification sink | `e3f3f9b` |
+| P5 | the selection wrappers | `d78f574` |
+| P6 | the `createtx` core and the sends | `a39114a` |
+| P7 | multisig, consolidation and the redeem helpers; the zero-value record fix | `36bacec`; `49507b6` |
+| P8 | transaction and message signing | `be6c91a` |
+| P9 | `individualSplit` | `f16125e` |
+| P11a | the dcrd mempool harness and its first verdicts | `3a227a8` |
+| P12a | the signing workloads of `purse-bench`, not measured | `f22b082` |
+
+Remains. The first three were begun; none of their work is in the
+repository:
+
+- The change row of an unsigned split (QK-0272), decided 2026-12-02 above:
+  the write, its tests beside Go's state and its PARITY.md row.
+- P10, the scenario corpus and the exit differential: every class the
+  brief's Phase 4 exit names (plain sends, change and no change, dust
+  edges, the high-fee guard, multisig, sweeps, treasury), with
+  consolidations, individual splits and failed sends, the exports compared
+  before and after each scenario and the transactions byte-identical; and
+  the produced transactions with their previous outputs written out for
+  P11b.
+- P12b, the `createtx` workloads of `purse-bench`, which ADR-0014's Phase 4
+  row needs before it can be measured. Nothing depends on it but the run
+  of record.
+- P11b, the mempool acceptance run: P10's transactions through dcrd's
+  harness (`tools/mempoolgen`) and through `dcroxide-mempool`, which is not
+  wired up yet, every verdict accepted (OQ3 (a)). It needs P10.
+- P13: what is left of it is the `purse-txauthor` fuzz soak, after which
+  its PARITY.md row can move to pinned. `purse-txrules` is pinned since
+  2026-11-29 (OQ12).
+- The Phase 4 exit record, as for the phases before it.
+
+Waits for the project owner:
+
+- When the run of record of ADR-0014's Phase 4 row is made, after P12b.
+- Which of the `sign.*` workloads that row's "signing" clause holds.
+  Proposed: `sign.tx_2` and `sign.tx_16`, the whole `SignTransaction` of 2
+  and of 16 inputs, the others reported and not judged.
+- When and where the `purse-txauthor` fuzz soak runs (OQ12).
+- D12, the releases Phase 4's acceptance is recorded against: PARITY.md's
+  table "Pins and acceptance releases" is empty, and OQ3 (a) adds dcrd
+  `release-v2.1.7` when it is recorded.
+- Closing the phase, on its exit record.
+- Not needed for Phase 4's exit: rejecting `--gaplimit=0` at startup
+  (QK-0270, QK-0800), deferred to Phase 8; QK-0800's load of 2^31
+  addresses is reproduced until then.
+
+Placed in Phase 4 or optional in it, not in the brief's exit and not done:
+
+- The integrity check on the wallet's own open, off by default, placed in
+  Phase 4/5 (ADR-0003, addendum of 2026-11-28, point 2): `Wallet::open`
+  takes a store its caller has opened, and nothing in `purse-wallet` asks
+  for the check.
+- The thin wrappers of the `wallet`-level query sweep, optional in Phase 4
+  and due at Phase 5's exit ([PHASE3-EXIT.md](PHASE3-EXIT.md), "Verdict").

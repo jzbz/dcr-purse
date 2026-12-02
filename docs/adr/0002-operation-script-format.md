@@ -2355,7 +2355,10 @@ of 0 atoms, whose 0-atom P2SH output dcr-purse's record credits and Go's
 `processTransactionRecord` skips (QK-0797's dated note of 2026-12-01). No
 hand-written or generated script sends 0 atoms;
 `a_zero_value_multisig_output_is_credited_where_go_never_credits_it` shows
-it.
+it. *(2026-12-02: no longer so. dcr-purse's record skips an output of no
+value, as `processTransactionRecord` does (decided, project owner,
+2026-12-02; QK-0797), so the statement brings Go to dcr-purse's state for
+every amount, and both kinds of script send 0 atoms.)*
 
 **Memory after a rolled-back call (decision 2).** A failure before or at
 either publish rolls back a transaction that wrote address manager rows
@@ -2396,7 +2399,13 @@ script`). `a_zero_value_multisig_output_is_credited_where_go_never_credits_it`
 sends 0 atoms with the statement in the script on both sides: every
 record and the bytes drawn are equal, the exports differ in the 0-atom
 unmined credit alone (with the imported account's two balance lines, each
-0), and Go's export is dcr-purse's once given that credit.
+0), and Go's export is dcr-purse's once given that credit. *(2026-12-02:
+replaced by `a_zero_value_multisig_output_is_credited_on_neither_side`,
+with `a_negative_multisig_output_is_credited_as_go_credits_it` for an
+amount of −1: Go given the statement in its input alone, right after the
+send, equals dcr-purse's run without it in every record, the bytes drawn,
+the checkpoint and the final export, masked and unmasked, and the two
+runs are equal again with the statement on both sides.)*
 
 **Tests.** Hand-written scripts `84-wallet-multisig` to
 `87-wallet-multisig-mainnet` (`crates/purse-udb/tests/data/opscripts`:
@@ -2468,7 +2477,17 @@ with a gap limit of 20, sends `math.MaxInt64` and `math.MaxInt64` −
 1,000 at no confirmations, each published with a negative change and
 stated (QK-0808), the first's multisig output fetched, then
 `math.MaxInt64` − 5,000, `math.MaxInt64` less the network's allowance
-and one atom more, each `InsufficientBalance`.
+and one atom more, each `InsufficientBalance`. *(2026-12-02: 33 more
+operations end the four scripts, 251 to 283, 873 to 905 in `87`, which
+now hold 284 and 906.)* An eighth session sends 0 atoms from account 0 to
+a 1-of-2 script with one of the wallet's keys and from account 5 to a
+2-of-2 script of foreign keys, each stated and its multisig output (of 0
+atoms) fetched, a second outpoint refused, and 0 atoms from an account
+that holds nothing (`InsufficientBalance`), then takes a checkpoint. A
+ninth has the redeem helper refuse the first output (the fee is above 0
+atoms), signs and publishes a spend of it and fetches it with its
+redeemer; after it both sends are mined, and the balances are read before
+and after.
 `88-wallet-multisig-watching` (27 operations) runs on a watching-only
 wallet: both paths refused at signing after taking a change address, the
 cursor read around each, a fetch refused, a redeem prepared that
@@ -2476,7 +2495,8 @@ cursor read around each, a fetch refused, a redeem prepared that
 They run against Go in `hand_written_scripts_match_go`, every record,
 checkpoint and final export equal, and are frozen with the corpus
 (`addrmgr_opvectors.txt`: 87 scripts and 10374 result lines, and their
-final and checkpoint exports under `opvectors/`). The Phase 0 corpus
+final and checkpoint exports under `opvectors/`; *2026-12-02: 10506 result
+lines, and a checkpoint export `zero` for each of the four*). The Phase 0 corpus
 script `21-wallet-select` gains five operations at its session's end
 (both paths and the backend operation answering `NoPeers`, a fetch
 refused, a redeem prepared; 118 operations), so that
@@ -2498,7 +2518,15 @@ failure (OQ7 (c) is not something a later operation of Go's restores),
 no threshold of 0, no more than three keys (so no script `AddMultisigOut`
 refuses, QK-0807, whose rollback the generator could not arrange to
 remove nothing that lasts) and no amount of 0 (QK-0797's zero-value
-case), and have no frozen set. The Go runner's own `TestWalletMultisigOps`
+case; *2026-12-02: drawn now, for about one multisig send in five*), and
+have no frozen set. *(2026-12-02: the outcomes required above, and a
+successful send of 0 atoms, no longer depend on the draws or on
+`PURSE_TEST_SEED`. Script 0 opens with a session that is not drawn, on a
+funded account of its own which no drawn operation names; it runs every
+drawn operation, and its 0-atom send and its consolidation succeed and a
+second send fails at its publish at every seed.
+`the_undrawn_multisig_session_covers_at_every_seed` holds it to that on
+dcr-purse's runner alone.)* The Go runner's own `TestWalletMultisigOps`
 (`ops_wallet_multisig_test.go`) checks the record shapes, the draws, the
 fetch, the redeem helper and its fee check, the queued filter-load
 failure with Go's rolled-back change row, consolidation, the session

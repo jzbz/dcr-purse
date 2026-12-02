@@ -29,7 +29,8 @@
 //! The targeted tests pin what dcr-purse does where it departs from Go
 //! (OQ5 (b): the transaction and its credits recorded before the publish;
 //! OQ7 (c): a failure after the publish commits the change row and still
-//! returns Go's error; QK-0795: a negative count), the gap policies of
+//! returns Go's error; QK-0795: a negative count), that an output of no
+//! value is not credited and a negative one is, the gap policies of
 //! the two change sources and QK-0808's wrapping sums, and every failure
 //! in Go's order with what memory and the store hold afterwards. Go's own
 //! state beside dcr-purse's is the operation-script runner's to show; the
@@ -1184,21 +1185,24 @@ fn an_unrecordable_multisig_script_is_published_and_committed() {
     }
 }
 
-/// OQ5 (b) with an amount of 0: the record before the publish credits
-/// the 0-atom P2SH output to the imported account, as Go's
-/// `insertCreditsIntoTxMgr` would; Go's `processTransactionRecord` skips
-/// it when the transaction comes back, so Go never holds that credit
-/// (`a_zero_value_multisig_output_is_credited_where_go_never_credits_it` in
-/// `purse-udb`'s `tests/oracle.rs`).
+/// OQ5 (b) with an amount of 0: the record before the publish skips the
+/// 0-atom P2SH output, as Go's `processTransactionRecord` skips it when the
+/// transaction comes back (`wallet/chainntfns.go:568-571`), and nothing
+/// else: the record, the spent input, the change credit and its used mark
+/// and the multisig output's row are those of any other amount, the row's
+/// value 0. The transaction coming back changes nothing, and the redeem
+/// helper refuses the output, whose value no fee fits under. Against Go:
+/// `a_zero_value_multisig_output_is_credited_on_neither_side` in
+/// `purse-udb`'s `tests/oracle.rs`.
 #[test]
-fn a_zero_value_multisig_output_is_credited() {
+fn a_zero_value_multisig_output_is_not_credited() {
     let mut f = Fx::new(18);
-    f.fund_mined(0, &[500_000_000]);
+    let funding = f.fund_mined(0, &[500_000_000]);
     f.empty_block();
     let keys = [foreign_pub_key(9)];
     let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
     let mut p = Prng::from_seed([18; 32]);
-    let (created, addr, _) =
+    let (created, addr, script) =
         f.w.create_multisig_tx_with(
             &Ctx::background(),
             0,
@@ -1210,10 +1214,59 @@ fn a_zero_value_multisig_output_is_credited() {
             RECEIVED,
         )
         .expect("sent");
-    let hash = created.msg_tx.tx_hash();
-    assert_eq!(created.msg_tx.tx_out[0].value, 0);
-    assert_eq!(created.msg_tx.tx_out[0].pk_script, script_of(&addr));
-    assert!(f.unspent_keys().contains(&(hash, 0)), "the 0-atom credit");
+    let tx = created.msg_tx;
+    let hash = tx.tx_hash();
+    assert_eq!(tx.tx_out.len(), 2);
+    assert_eq!(tx.tx_out[0].value, 0);
+    assert_eq!(tx.tx_out[0].pk_script, script_of(&addr));
+    assert_eq!(f.recorded(&hash), Some(-1), "recorded unmined");
+    assert!(f.has_row(&addr), "the script imported");
+    let change = vec![((hash, 1), tx.tx_out[1].value)];
+    assert_eq!(
+        f.unspent(),
+        change,
+        "the input {funding} spent, the change credited, the 0-atom output not"
+    );
+    assert_eq!(f.last_used_internal(0), 0, "the change child marked used");
+    let outpoint = OutPoint {
+        hash,
+        index: 0,
+        tree: 0,
+    };
+    let held = f.w.fetch_p2sh_multisig_output(&outpoint).expect("the row");
+    assert_eq!(held.output_amount, Amount(0));
+    assert_eq!(held.redeem_script, script);
+    let mut redeem = MsgTx::default();
+    redeem.tx_in.push(dummy_in());
+    let err =
+        f.w.prepare_redeem_multisig_out_tx_output(&mut redeem, &held, &script_of(&addr))
+            .unwrap_err();
+    assert!(
+        render(&err).ends_with("is above output value 0 DCR"),
+        "{}",
+        render(&err)
+    );
+
+    f.w.add_transaction_received(&Ctx::background(), &tx, RECEIVED)
+        .expect("the transaction coming back");
+    assert_eq!(f.unspent(), change, "nothing credited when it returns");
+}
+
+/// The contrast: a negative value is not skipped. A send of −1 atom
+/// (QK-0806) credits its P2SH output before the publish, as Go's
+/// `processTransactionRecord` credits it.
+#[test]
+fn a_negative_multisig_output_is_credited() {
+    let mut f = Fx::new(19);
+    f.fund_mined(0, &[500_000_000]);
+    f.empty_block();
+    let tx = multisig_once(&f, -1, &[foreign_pub_key(9)], 1, 19).expect("sent");
+    let hash = tx.tx_hash();
+    let left: HashMap<_, _> = f.unspent().into_iter().collect();
+    assert_eq!(
+        left,
+        HashMap::from([((hash, 0), -1), ((hash, 1), tx.tx_out[1].value)])
+    );
 }
 
 /// A failed publish rolls everything back, as Go's does; the cursor stays

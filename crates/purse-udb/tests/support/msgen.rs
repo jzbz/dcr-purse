@@ -24,11 +24,11 @@
 //! children, private key 1's public key, foreign keys) with a drawn
 //! threshold (now and then one the script refuses; never 0, and never a
 //! key list longer than three, so never a script `AddMultisigOut` refuses,
-//! QK-0807), amount (the network's fee allowance negated, a small one, a
-//! usual one, more than the wallet holds; never 0, QK-0797's zero-value
-//! case, which the statement does not bring to Go's state), source account (account 0, the second account, the imported
-//! account at one confirmation, an account that does not exist) and
-//! `minconf`, each under a drawn `rand` key and a label of its own;
+//! QK-0807), amount (the network's fee allowance negated, 0, whose P2SH
+//! output neither side credits, a small one, a usual one, more than the
+//! wallet holds), source account (account 0, the second account, the
+//! imported account at one confirmation, an account that does not exist)
+//! and `minconf`, each under a drawn `rand` key and a label of its own;
 //! consolidations of a drawn input count (0, 1, 2, 3, 10, 1000 or −1) from
 //! a drawn account, to a change address, a child of the account or a
 //! foreign P2SH address; fetches of outputs that are not multisig outputs;
@@ -42,6 +42,14 @@
 //! `a_failure_after_the_multisig_publish_commits_where_go_rolls_back`
 //! (`tests/oracle.rs`) shows it. The network is forced by the id, so
 //! every four consecutive ids cover the four networks.
+//!
+//! Script 0 opens with a session that is not drawn ([`coverage_session`]),
+//! on an account of its own which no drawn operation names, funded by a
+//! transaction of its own: every operation of [`MS_GEN_OPS`] runs, and a
+//! multisig send of 0 atoms, a consolidation and a send that fails at its
+//! publish have those outcomes at every seed, so that a run's coverage
+//! does not depend on the draws. The session draws nothing from the
+//! generator, so the drawn parts are what they are without it.
 //!
 //! A multisig send from the imported account is drawn at one confirmation
 //! only: at none it could select the unmined P2SH outputs earlier sends
@@ -111,6 +119,36 @@ fn allowance(network: &str) -> i64 {
     }
 }
 
+/// The session script 0 opens with, which no draw decides (see the
+/// module's documentation): `account` holds three mined outputs of 1 DCR
+/// and nothing else. The 0-atom send takes one, the consolidation the
+/// other two, and the send whose publish fails the first send's change, at
+/// no confirmations.
+pub fn coverage_session(account: u64) -> Vec<Value> {
+    let send = |amount: i64, minconf: u64, key: &str, label: &str| {
+        json!({"op": "wallet.create_multisig_tx", "account": account, "amount": amount,
+               "pubkeys": [FOREIGN_PUBS[0], {"acct": account, "branch": 0, "index": 0}],
+               "nrequired": 1, "minconf": minconf, "rand": key.repeat(32), "label": label})
+    };
+    vec![
+        json!({"op": "wallet.open", "gap_limit": 10, "relay_fee": 10_000, "backend": "recording"}),
+        json!({"op": "wallet.unlock", "pass": "private"}),
+        json!({"op": "wallet.set_relay_fee", "fee": 1_000}),
+        send(0, 1, "c1", "cover1"),
+        json!({"op": "wallet.consolidate", "inputs": 10, "account": account}),
+        json!({"op": "wallet.backend_fail_publish", "kind": "Other", "text": "failure cover"}),
+        send(100_000, 0, "c2", "cover2"),
+        json!({"op": "wallet.fetch_p2sh_multisig_output", "outpoint": {"tx": "cover", "index": 0}}),
+        json!({"op": "wallet.prepare_redeem_multisig_out_tx_output", "tx": "rd",
+               "amount": 100_000_000, "script": FOREIGN}),
+        json!({"op": "wallet.branch_next_indexes", "account": account}),
+        json!({"op": "wallet.locked_outpoints", "account": "*"}),
+        json!({"op": "wallet.backend_published"}),
+        json!({"op": "rt.checkpoint", "name": "cover"}),
+        json!({"op": "wallet.close"}),
+    ]
+}
+
 /// A generated script of the multisig and consolidation paths (see the
 /// module's documentation).
 pub fn generate_wallet_multisig(rng: &mut SplitMix64, id: usize) -> Value {
@@ -123,12 +161,20 @@ pub fn generate_wallet_multisig(rng: &mut SplitMix64, id: usize) -> Value {
         ops.push(json!({"op": "mgr.new_account", "name": "second"}));
         accounts = 2;
     }
+    // Script 0's undrawn session has an account of its own.
+    let cover = (id == 0).then_some(accounts);
+    if cover.is_some() {
+        ops.push(json!({"op": "mgr.new_account", "name": "cover"}));
+    }
     ops.push(json!({"op": "mgr.import_private_key", "key": format!("{:064x}", 1), "label": "k1"}));
     let mut recorded = Vec::new();
     for acct in 0..accounts {
         let ext = 2 + rng.below(8);
         ops.push(json!({"op": "mgr.sync_account_to_addr_index", "account": acct, "index": ext, "branch": 0}));
         recorded.push(ext);
+    }
+    if let Some(acct) = cover {
+        ops.push(json!({"op": "mgr.sync_account_to_addr_index", "account": acct, "index": 2, "branch": 0}));
     }
     ops.push(json!({"op": "mgr.lock"}));
     ops.push(json!({"op": "store.extend_main_chain", "label": "b1"}));
@@ -165,6 +211,18 @@ pub fn generate_wallet_multisig(rng: &mut SplitMix64, id: usize) -> Value {
     for (i, acct, _) in &credits {
         ops.push(json!({"op": "store.add_credit", "tx": "fund", "index": i, "account": acct, "block": "b1"}));
     }
+    if let Some(acct) = cover {
+        let outs: Vec<Value> = (0..3)
+            .map(|i| json!({"value": 100_000_000, "pay": {"acct": acct, "branch": 0, "index": i}}))
+            .collect();
+        ops.push(json!({"op": "tx.build", "label": "cover",
+                        "inputs": [{"prev": {"tx": "e8".repeat(32), "index": 0}, "value": 300_100_000}],
+                        "outputs": outs}));
+        ops.push(json!({"op": "store.insert_mined_tx", "tx": "cover", "block": "b1"}));
+        for i in 0..3 {
+            ops.push(json!({"op": "store.add_credit", "tx": "cover", "index": i, "account": acct, "block": "b1"}));
+        }
+    }
     ops.push(json!({"op": "store.extend_main_chain", "label": "bt"}));
     ops.push(json!({"op": "store.update_processed_txs_block_marker", "block": "bt"}));
     if id.is_multiple_of(2) {
@@ -181,6 +239,9 @@ pub fn generate_wallet_multisig(rng: &mut SplitMix64, id: usize) -> Value {
         .map(|k| json!({"prev": {"tx": "e7".repeat(32), "index": k}, "value": 1_000_000}))
         .collect();
     ops.push(json!({"op": "tx.build", "label": "rd", "inputs": rd_inputs, "outputs": []}));
+    if let Some(acct) = cover {
+        ops.extend(coverage_session(acct));
+    }
     let a = allowance(network);
     let mut labels = 0usize;
     let mut unlocks = 0;
@@ -227,6 +288,7 @@ pub fn generate_wallet_multisig(rng: &mut SplitMix64, id: usize) -> Value {
                         0 => -a,
                         1 => 1_000,
                         2 => 5_000_000_000,
+                        3 | 4 => 0,
                         _ => 100_000 + small(rng.below(200_000_000)),
                     };
                     let (account, minconf) = match rng.below(10) {
@@ -362,6 +424,19 @@ pub fn state_oq5b_in_script(
             None => return (stated, after.len()),
         }
     }
+}
+
+/// The multisig sends of 0 atoms in `script` that succeeded in `results`.
+pub fn zero_value_sends(script: &Value, results: &[Value]) -> usize {
+    script["ops"]
+        .as_array()
+        .expect("ops")
+        .iter()
+        .zip(results)
+        .filter(|(o, r)| {
+            o["op"] == "wallet.create_multisig_tx" && o["amount"] == 0 && r.get("ok").is_some()
+        })
+        .count()
 }
 
 /// The multisig sends and consolidations of a run's records that

@@ -37,9 +37,9 @@
 //!   no input, as 0 does, so the call returns Go's result for 0: the
 //!   output is dust and the error `InsufficientBalance` (Rule 2(a)). A
 //!   positive count spends up to that many eligible outputs and
-//!   publishes, also a count Go cannot allocate, where Go panics or exits;
-//!   whether such a count should return an error instead is pending
-//!   owner, not asked yet.
+//!   publishes, also a count Go cannot allocate, where Go panics or exits
+//!   (decided 2026-12-02: the success is Go's own result for every count
+//!   it can allocate).
 //! - QK-0793 (OQ7 (c), decided 2026-11-29): when recording the
 //!   transaction or its credits fails after the publish, Go's rollback
 //!   removes the change address's row when the call created it. Here no
@@ -522,5 +522,51 @@ pub(crate) mod tests {
                 .iter()
                 .all(|i| i.previous_out_point.hash == funding)
         );
+    }
+
+    /// The credits consolidation records test no value, as Go's
+    /// `insertCreditsIntoTxMgr` does not: an output of 0 atoms is credited
+    /// and its address marked used. Only the multisig send skips it
+    /// (QK-0797). Consolidation itself never makes one: an output of no
+    /// value is dust at every relay fee.
+    #[test]
+    fn the_credits_test_no_value() {
+        let (w, _, funding) = mined(&[50_000_000]);
+        let addr = w.address_at_idx(0, 0, 2).expect("address");
+        let msg = MsgTx {
+            tx_in: vec![new_tx_in(
+                &OutPoint {
+                    hash: funding,
+                    index: 0,
+                    tree: 0,
+                },
+                50_000_000,
+            )],
+            tx_out: vec![TxOut {
+                value: 0,
+                version: 0,
+                pk_script: addr.payment_script().1,
+            }],
+            ..MsgTx::default()
+        };
+        let (credits, last_used) = w
+            .store()
+            .update(|tx| -> Result<_, AnyError> {
+                let rec = w.insert_into_tx_mgr(tx, &msg, 1_800_000_000)?;
+                w.insert_credits_into_tx_mgr(&Op::new("wallet.Consolidate"), tx, &msg, &rec)?;
+                let credits = w.tx_store().unspent_outputs(tx)?;
+                let used = w
+                    .manager()
+                    .account_properties(tx, 0)?
+                    .last_used_external_index;
+                Ok((credits, used))
+            })
+            .expect("recorded");
+        let held: Vec<_> = credits
+            .iter()
+            .map(|c| (c.outpoint.hash, c.outpoint.index, c.amount))
+            .collect();
+        assert_eq!(held, [(msg.tx_hash(), 0, 0)], "the 0-atom credit");
+        assert_eq!(last_used, 2, "child 2 marked used");
     }
 }

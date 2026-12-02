@@ -1402,6 +1402,15 @@ error here is reported to the client although the local change stands.
    transaction <hash>`.
 7. Return `{txhash, address: P2SH address, redeemscript: hex}`.
 
+*Decided, project owner, 2026-12-02, for Phase 7: dcr-purse's handler
+rejects a negative amount and an amount above the network's maximum atoms
+at step 2 (QK-0505, QK-0806, QK-0808), an `nrequired` outside 1 to 16 at
+step 3, where Go truncates it to `int8`, and more than 16 keys (both
+QK-0807). `purse-wallet`'s `create_multisig_tx` takes what Go's takes, so
+this handler is the only check. Each is a divergence with a PARITY.md row
+and a test when it is built; the replies' codes and texts are not
+settled.*
+
 ### 5.22 `sendrawtransaction` (`methods.go:4674-4712`)
 
 1. W.
@@ -2352,7 +2361,8 @@ before rounding, so `-0.000000001` is rejected; `sendtoaddress` tests
 after rounding, so the same value rounds to zero atoms, passes the
 handler, and fails later with the dust policy error; `sendmany` and
 `sendtomultisig` have no handler-level sign check of their own
-(`sendmany` relies on `makeOutputs`).
+(`sendmany` relies on `makeOutputs`). *(2026-12-02: dcr-purse's
+`sendtomultisig` checks the sign and the maximum; 5.21.)*
 
 **Q-B23. `walletpassphrase` accepts negative timeouts** (immediate
 re-lock, unless the wallet was already unlocked without a timeout, in
@@ -2387,7 +2397,8 @@ hex public key**, returning a raw (`-4`) hex or key error rather than
 the `-5` address error.
 
 **Q-B30. `sendtomultisig` truncates `nrequired` to `int8`** and ignores
-`fromaccount`.
+`fromaccount`. *(2026-12-02: dcr-purse rejects an `nrequired` outside 1 to
+16 instead; 5.21.)*
 
 **Q-B31. `getcoinjoinsbyacct` has an unreachable `Passphrase` branch.**
 

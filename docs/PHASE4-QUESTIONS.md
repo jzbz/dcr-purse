@@ -255,7 +255,9 @@ can try to spend them again.
 sendtomultisig records its transaction and credits through
 `InsertMemPoolTx` before publishing, in the same write transaction; the
 transaction's bytes are unchanged. Recorded in QK-0264 (quirk 28),
-QK-0797 and spec 10 §12 question 5. Work: slice P7.
+QK-0797 and spec 10 §12 question 5. Work: slice P7. *(2026-12-02: the
+credits skip an output of no value; decided with the items found beyond
+the twelve.)*
 
 Evidence: the inputs are locked while `txToMultisigInternal` runs and
 unlocked by a deferred function when it returns
@@ -591,14 +593,27 @@ the twelve questions:
   Pending owner, not asked yet: whether dcr-purse should refuse such a
   script before it publishes (a departure that changes what a client
   sees), and whether the JSON-RPC layer (Phase 7) should reject an
-  `nrequired` outside 1 to 16 rather than truncate it.
+  `nrequired` outside 1 to 16 rather than truncate it. *Decided, project
+  owner, 2026-12-02: `purse-wallet` keeps Go's behaviour, with OQ7 (c)
+  for what is kept after the failure, as the code stands; the JSON-RPC
+  layer, when Phase 7 builds `sendtomultisig`, rejects an `nrequired`
+  outside 1 to 16, instead of truncating it to `int8`, and more than 16
+  keys, a divergence with a PARITY.md row then. Recorded in QK-0807, spec
+  18 §5.21 and Q-B30, spec 10 §12 question 5 and the brief's Phase 7.*
 - **OQ5 (b) and a zero-value output (QK-0797's dated note of
   2026-12-01).** The record before the publish credits a 0-atom P2SH
   output, which Go's `processTransactionRecord` never credits. Pending
   owner, not asked yet: whether the record should skip zero-value outputs
   that are not ticket commitments, as `processTransactionRecord` does
   (OQ5 (b) names `insertCreditsIntoTxMgr`, which credits them). Until a
-  ruling the credit is kept and recorded in PARITY.md.
+  ruling the credit is kept and recorded in PARITY.md. *Decided, project
+  owner, 2026-12-02: the multisig record skips an output of value 0 that
+  is not a ticket commitment, as `processTransactionRecord` does, and only
+  that value; consolidation's record keeps Go's `insertCreditsIntoTxMgr`,
+  which tests no value. Built the same day (`crates/purse-wallet/src/multisig.rs`);
+  once the transaction comes back, dcr-purse's export equals Go's for an
+  amount of 0 too (QK-0797's note of 2026-12-02; PARITY.md, `purse-wallet`,
+  multisig and consolidation, item (1)).*
 - **A negative multisig amount under OQ5 (b) (QK-0806).** With a backend
   that does not wait for a reject, dcr-purse holds the refused
   transaction's record, a negative credit and change above the inputs
@@ -614,6 +629,12 @@ the twelve questions:
   yet: whether the JSON-RPC layer bounds the amount (to the network's
   maximum atoms, as dcrd's sanity check does) and whether
   `CreateMultisigTx` refuses such an amount before it selects.)*
+  *Decided, project owner, 2026-12-02, for both: `CreateMultisigTx` keeps
+  Go's behaviour, as the code stands, and the JSON-RPC layer, when Phase 7
+  builds `sendtomultisig`, rejects a negative amount and one above the
+  network's maximum atoms, a divergence with a PARITY.md row then.
+  Recorded in QK-0505, QK-0806, QK-0808, spec 18 §5.21 and Q-B22, spec 10
+  §12 question 5 and the brief's Phase 7.*
 - **A consolidation count Go cannot allocate (QK-0795's dated note of
   2026-12-01, second review).** Go's preallocation panics for any count
   above 2^45 on a 64-bit host, and ends the process for a smaller count
@@ -624,7 +645,10 @@ the twelve questions:
   can allocate is that success. Pending owner, not asked yet (Rule 11):
   keep the success (the code as it stands; proposed), or return an
   error, with `InsufficientBalance`'s kind or the invalid-parameter
-  kind, for a count above a fixed bound such as 2^45.
+  kind, for a count above a fixed bound such as 2^45. *Decided, project
+  owner, 2026-12-02: keep the success, the code as it stands. Recorded in
+  QK-0795 and PARITY.md, `purse-wallet`, multisig and consolidation, item
+  (3).*
 
 ## Work slices referred to above
 

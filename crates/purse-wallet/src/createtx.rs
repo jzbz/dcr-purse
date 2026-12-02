@@ -980,20 +980,16 @@ impl Wallet {
         Ok(rec)
     }
 
-    /// Go's `insertCreditsIntoTxMgr` (`wallet/createtx.go:267-303`): for
-    /// each output of `tx` in turn, for each address its script yields at
-    /// its own version, an address the address manager records gets an
-    /// unmined credit of its account (`AddCredit`, `change` from its
-    /// branch) and is marked used ([`mark_used_address`](Self::mark_used_address));
-    /// an address it does not record is skipped. A multisig output's
-    /// owned keys each get a credit, as in Go.
+    /// Go's `insertCreditsIntoTxMgr` (`wallet/createtx.go:267-303`):
+    /// [`insert_output_credits`](Self::insert_output_credits) for each
+    /// output of `tx` in turn, whatever its value. Consolidation records
+    /// its credits through it, as Go's does; the multisig send, which in Go
+    /// records none, skips the outputs of no value itself.
     ///
     /// # Errors
     ///
-    /// The address manager's lookup other than `NotExist`, and
-    /// `AddCredit`'s, wrapped in `op`; [`mark_used_address`](Self::mark_used_address)'s,
-    /// already under `op`. Credits written before the failing output stay
-    /// in `dbtx`, as in Go.
+    /// As [`insert_output_credits`](Self::insert_output_credits). Credits
+    /// written before the failing output stay in `dbtx`, as in Go.
     pub(crate) fn insert_credits_into_tx_mgr(
         &self,
         op: &Op,
@@ -1002,21 +998,48 @@ impl Wallet {
         rec: &TxRecord,
     ) -> Result<(), AnyError> {
         for (i, output) in tx.tx_out.iter().enumerate() {
-            let (_, addrs) =
-                stdscript::extract_addrs(output.version, &output.pk_script, self.chain_params());
-            // A transaction cannot carry 2^32 outputs.
-            let index = u32::try_from(i).unwrap_or(u32::MAX);
-            for addr in &addrs {
-                let ma = match self.manager().address(dbtx, addr) {
-                    Ok(ma) => ma,
-                    Err(err) if err.is_kind(Kind::NotExist) => continue,
-                    Err(err) => return Err(e!(op, err).into()),
-                };
-                self.tx_store()
-                    .add_credit(dbtx, rec, None, index, ma.internal(), ma.account())
-                    .map_err(|err| AnyError::from(e!(op, err)))?;
-                self.mark_used_address(op, dbtx, &ma)?;
-            }
+            self.insert_output_credits(op, dbtx, rec, i, output)?;
+        }
+        Ok(())
+    }
+
+    /// The body of `insertCreditsIntoTxMgr`'s loop
+    /// (`wallet/createtx.go:276-300`) for `output`, output `i` of `rec`'s
+    /// transaction: for each address its script yields at its own version,
+    /// an address the address manager records gets an unmined credit of its
+    /// account (`AddCredit`, `change` from its branch) and is marked used
+    /// ([`mark_used_address`](Self::mark_used_address)); an address it does
+    /// not record is skipped. A multisig output's owned keys each get a
+    /// credit, as in Go.
+    ///
+    /// # Errors
+    ///
+    /// The address manager's lookup other than `NotExist`, and
+    /// `AddCredit`'s, wrapped in `op`; [`mark_used_address`](Self::mark_used_address)'s,
+    /// already under `op`. Credits written before the failing address stay
+    /// in `dbtx`, as in Go.
+    pub(crate) fn insert_output_credits(
+        &self,
+        op: &Op,
+        dbtx: &mut WriteTx<'_>,
+        rec: &TxRecord,
+        i: usize,
+        output: &TxOut,
+    ) -> Result<(), AnyError> {
+        let (_, addrs) =
+            stdscript::extract_addrs(output.version, &output.pk_script, self.chain_params());
+        // A transaction cannot carry 2^32 outputs.
+        let index = u32::try_from(i).unwrap_or(u32::MAX);
+        for addr in &addrs {
+            let ma = match self.manager().address(dbtx, addr) {
+                Ok(ma) => ma,
+                Err(err) if err.is_kind(Kind::NotExist) => continue,
+                Err(err) => return Err(e!(op, err).into()),
+            };
+            self.tx_store()
+                .add_credit(dbtx, rec, None, index, ma.internal(), ma.account())
+                .map_err(|err| AnyError::from(e!(op, err)))?;
+            self.mark_used_address(op, dbtx, &ma)?;
         }
         Ok(())
     }

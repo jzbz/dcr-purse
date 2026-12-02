@@ -35,20 +35,23 @@
 //! - Quirk 28 (QK-0264, QK-0797): Go records only the multisig output's
 //!   rows, so the spent outputs stay unspent and the change uncredited
 //!   until the transaction comes back from the network. Here the
-//!   transaction is recorded through `InsertMemPoolTx`, with its credits
-//!   (`insertCreditsIntoTxMgr`, as Go's consolidation records its own),
+//!   transaction is recorded through `InsertMemPoolTx`, with its credits,
 //!   in the same write transaction, after the high-fee check and before
 //!   the publish (OQ5 (b), decided 2026-11-29). The transaction's bytes do
-//!   not change. The credits are those `insertCreditsIntoTxMgr` gives:
-//!   the change to its internal address, and the P2SH output to the
-//!   imported account, whose script the call imported; each address is
-//!   marked used (a no-op for the imported script). No unmined-transaction
-//!   notification is sent (QK-0794). The credits test no value, as Go's
-//!   `insertCreditsIntoTxMgr` does not: an amount of 0 credits a 0-atom
-//!   P2SH output that Go's `processTransactionRecord` never credits, even
-//!   when the transaction comes back (QK-0797's dated note of
-//!   2026-12-01), and a negative amount (QK-0806) a negative one; both are
-//!   pending owner, and kept until a ruling.
+//!   not change. The credits are those Go's `processTransactionRecord`
+//!   adds when the transaction comes back: the change to its internal
+//!   address, and the P2SH output to the imported account, whose script
+//!   the call imported; each address is marked used (a no-op for the
+//!   imported script). An output of no value is skipped, as
+//!   `processTransactionRecord` skips every one but a ticket commitment
+//!   (`wallet/chainntfns.go:568-571`): an amount of 0 credits no P2SH
+//!   output and asks for no used mark, and its multisig row is written all
+//!   the same (QK-0797, decided 2026-12-02). Only the value 0 is skipped:
+//!   a negative amount (QK-0806) credits a negative output, as Go does.
+//!   The skip is in this module's loop and not in
+//!   `insert_credits_into_tx_mgr`, through which consolidation records its
+//!   credits and which tests no value, as Go's `insertCreditsIntoTxMgr`
+//!   does not. No unmined-transaction notification is sent (QK-0794).
 //! - QK-0793: after the publish, Go's filter load or multisig row can
 //!   fail (the row with no fault at all for a script `AddMultisigOut`
 //!   refuses, a threshold of 0 or more than 16 keys, QK-0807; it then
@@ -62,6 +65,17 @@
 //!   steps after the publish write nothing before they can fail, apart
 //!   from a store failure; a commit that then fails returns the store's
 //!   error in place of Go's.
+//!
+//! # Left to the JSON-RPC layer
+//!
+//! The arguments are taken as Go's `CreateMultisigTx` takes them: any
+//! amount, the sums wrapping (QK-0806, QK-0808), and any threshold and
+//! number of keys `MultiSigScriptV0` builds a script of, a script
+//! `AddMultisigOut` refuses then ending as above (QK-0807). Both are kept
+//! (decided 2026-12-02). `sendtomultisig`, built in Phase 7, is to reject
+//! a negative amount, an amount above the network's maximum atoms, an
+//! `nrequired` outside 1 to 16, which Go's handler truncates to an `int8`,
+//! and more than 16 keys.
 //!
 //! # Memory after a rolled-back call
 //!
@@ -454,11 +468,21 @@ impl Wallet {
 
         // OQ5 (b): the transaction and its credits, recorded before the
         // publish in the same write transaction, as consolidation records
-        // its own (`wallet/createtx.go:907-914`).
+        // its own (`wallet/createtx.go:907-914`), but an output of no value
+        // skipped, as `processTransactionRecord` skips it when the
+        // transaction comes back (`wallet/chainntfns.go:568-571`; its other
+        // case, a ticket commitment, is never an output here). The change
+        // is never 0: it is added only when the input total differs from
+        // what is needed.
         let rec = self
             .insert_into_tx_mgr(dbtx, &msgtx, req.received)
             .map_err(wrap)?;
-        self.insert_credits_into_tx_mgr(op, dbtx, &msgtx, &rec)?;
+        for (i, output) in msgtx.tx_out.iter().enumerate() {
+            if output.value == 0 {
+                continue;
+            }
+            self.insert_output_credits(op, dbtx, &rec, i, output)?;
+        }
 
         n.publish_transactions(ctx, std::slice::from_ref(&msgtx))
             .map_err(wrap)?;

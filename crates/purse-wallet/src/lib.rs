@@ -85,7 +85,7 @@
 //! | `SendOutputs`, `SendOutputsToTreasury` | [`Wallet::send_outputs`], [`Wallet::send_outputs_with`], [`Wallet::send_outputs_to_treasury`], [`Wallet::send_outputs_to_treasury_with`] | ported (QK-0204 reproduced; the stream and the received time given to the `_with` forms) |
 //! | `AbandonTransaction`, `PublishTransaction`, `SetPublished`, `isRelevantTx` | [`Wallet::abandon_transaction`], [`Wallet::publish_transaction`], [`Wallet::publish_transaction_received`], [`Wallet::set_published`] | ported (QK-0203 and QK-0214 reproduced; `isRelevantTx` crate-internal) |
 //! | `CreateMultisigTx`, `txToMultisig`, `insertMultisigOutIntoTxMgr`, `CreatedTx` | [`Wallet::create_multisig_tx`], [`Wallet::create_multisig_tx_with`], [`CreatedTx`], [`multisig_fee_allowance`] | ported, with OQ5 (b): the transaction and its credits recorded before the publish (QK-0264, QK-0797), and OQ7 (c): no step after the publish rolls back (QK-0793); QK-0806 and QK-0808 reproduced; module `multisig` |
-//! | `Consolidate`, `compressWallet`, `insertIntoTxMgr`, `insertCreditsIntoTxMgr` | [`Wallet::consolidate`], [`Wallet::consolidate_with`] | ported (QK-0265 reproduced; QK-0795's negative count `InsufficientBalance`, ADR-0012 Rule 2(a), and a count past Go's allocation limit consolidated, pending owner; OQ7 (c)); module `consolidate` |
+//! | `Consolidate`, `compressWallet`, `insertIntoTxMgr`, `insertCreditsIntoTxMgr` | [`Wallet::consolidate`], [`Wallet::consolidate_with`] | ported (QK-0265 reproduced; QK-0795's negative count `InsufficientBalance`, ADR-0012 Rule 2(a), and a count past Go's allocation limit consolidated, decided 2026-12-02; OQ7 (c)); module `consolidate` |
 //! | `FetchP2SHMultiSigOutput`, `PrepareRedeemMultiSigOutTxOutput`, `P2SHMultiSigOutput`, `BlockIdentity`, `OutputRedeemer` | [`Wallet::fetch_p2sh_multisig_output`], [`Wallet::prepare_redeem_multisig_out_tx_output`], [`P2shMultiSigOutput`], [`BlockIdentity`], [`OutputRedeemer`] | ported (spec 10 quirk 44 reproduced) |
 //! | `NotificationServer.notifyRemovedTransaction` (the sending side) | [`NotificationSink::removed_transaction`] | the hash passed after the abandon commits; recorded by [`RecordingSink`] |
 //! | `NotificationServer.notifyUnminedTransaction` (the sending side) | [`NotificationSink`], [`TxView`], [`RecordingSink`], [`Notification`], [`Wallet::set_notification_sink`] | both of Go's arguments passed (a read-only view of the open write transaction, and the details), the details recorded; the server and the comparison with Go are Phase 5's |
@@ -161,7 +161,9 @@
 //! - [`Wallet::create_multisig_tx`] records its transaction and credits
 //!   before the publish, in the same write transaction (OQ5 (b), QK-0264
 //!   quirk 28, QK-0797), where Go records the multisig output's row only;
-//!   the bytes do not change.
+//!   the bytes do not change. An output of no value is not credited, as
+//!   Go's `processTransactionRecord` does not credit it when the
+//!   transaction comes back.
 //! - A failure after the publish in [`Wallet::create_multisig_tx`] or
 //!   [`Wallet::consolidate`] commits the write transaction and returns
 //!   Go's error (OQ7 (c), QK-0793), where Go's rollback can remove the
@@ -171,7 +173,7 @@
 //!   preallocation by the eligible outputs, so that a count Go cannot
 //!   allocate (above 2^45 on a 64-bit host, where Go panics) consolidates
 //!   every eligible output and publishes (QK-0795, ADR-0012 Rule 2; that
-//!   outcome pending owner).
+//!   success kept, decided 2026-12-02).
 //!
 //! - [`Wallet::lock`] inherits `purse-udb`'s QK-0160 divergence: the
 //!   address manager drops every account key on every lock, also when
@@ -211,6 +213,15 @@
 //! an armed timeout from Phase 7, decided 2026-11-29): a timeout armed
 //! before [`Wallet::lock`] is not cancelled by it and locks the wallet
 //! when it fires, after any later unlock (spec 06 §10 Q5).
+//!
+//! Left to the JSON-RPC layer (Phase 7, decided 2026-12-02):
+//! [`Wallet::create_multisig_tx`] takes, as Go's does, any amount, and any
+//! threshold and number of keys `MultiSigScriptV0` builds a script of: a
+//! threshold of 0 and more than 16 keys among them, a negative threshold
+//! and one above the number of keys not. `sendtomultisig` is to reject a
+//! negative amount (QK-0505, QK-0806), an amount above the network's
+//! maximum atoms (QK-0808), and an `nrequired` outside 1 to 16 and more
+//! than 16 keys (QK-0807).
 //!
 //! # How it is verified
 //!
@@ -357,7 +368,8 @@
 //! magic, no backend, a locked and a watching-only wallet, the script's
 //! errors, change with no dust test, the mainnet size cap, counts of 0,
 //! below 0 and past the eligible outputs, the dust refusal, a script
-//! `AddMultisigOut` refuses and an amount of 0 (QK-0807, QK-0797), the redeem
+//! `AddMultisigOut` refuses (QK-0807), an amount of 0 and a negative one
+//! (QK-0797, QK-0806), the redeem
 //! path through `FetchP2SHMultiSigOutput`, `PrepareRedeemMultiSigOutTxOutput`
 //! and [`Wallet::sign_transaction`], no notification, and the lock order
 //! against sends on other threads) with the store and memory after each;
@@ -373,12 +385,12 @@
 //! published transaction, filter load and bytes-drawn count compared
 //! exactly, and every export, with OQ5 (b) stated in the scripts (each
 //! successful multisig send followed by the transaction coming back,
-//! `wallet.add_transaction`; the scripts send no amount of 0, at which the
-//! statement does not reach Go's state);
+//! `wallet.add_transaction`, amounts of 0 among them);
 //! `multisig_sends_record_where_go_does_not`,
 //! `a_failure_after_the_multisig_publish_commits_where_go_rolls_back`,
-//! `an_unrecordable_multisig_script_commits_where_go_rolls_back` and
-//! `a_zero_value_multisig_output_is_credited_where_go_never_credits_it`
+//! `an_unrecordable_multisig_script_commits_where_go_rolls_back`,
+//! `a_zero_value_multisig_output_is_credited_on_neither_side` and
+//! `a_negative_multisig_output_is_credited_as_go_credits_it`
 //! in `purse-udb`'s `tests/oracle.rs` show Go's state beside dcr-purse's
 //! for OQ5 (b) and OQ7 (c), and
 //! `a_consolidation_count_past_gos_allocation_limit_publishes_where_go_panics`

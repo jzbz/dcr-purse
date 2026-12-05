@@ -758,27 +758,26 @@ Built, each with the commit that added it:
 | P11b | mempool acceptance run: all 27 Phase 4 txs accepted by `dcrd 46e9df48109a`, `dcrd release-v2.1.7`, and `dcroxide-mempool` (`tools/mempool-dcroxide`, CI-wired) | `1e22aed` |
 | P12a | the signing workloads of `purse-bench`, not measured | `f22b082` |
 | P12b | the `createtx.*` workloads of `purse-bench` and `tools/oracle/cmd/bench` | `2d29a5b` |
-| P12 (run) | ADR-0014 Phase 4 run of record on quiet `machine d1` (`sign.tx_2` 0.629×, `sign.tx_16` 0.625× vs ≤1.15×; all five `createtx.*` 0.312×–0.738× vs ≤1.00×; [bench-ledger.md](bench-ledger.md)) | recorded 2026-12-04 |
+| P12 (run) | ADR-0014 Phase 4 run of record on quiet `machine d1` (`sign.tx_2` 0.629×, `sign.tx_16` 0.625× vs ≤1.15×; all five `createtx.*` 0.312×–0.738× vs ≤1.00×; [bench-ledger.md](bench-ledger.md)) | `da2a7db` |
+| P13 | `purse-txauthor` 8.00 CPU-hour libFuzzer + ASan soak (16 workers × 30 min, 5,471,260 executions, `cov 8,065`, `ft 32,374`, 0 crashes/timeouts/OOMs) and `purse-txauthor` moved to `pinned` in [PARITY.md](PARITY.md) | recorded 2026-12-04 |
 
 Remains (as of 2026-12-04):
 
-- P13: what is left of it is the `purse-txauthor` fuzz soak (2–4 hours or
-  overnight on the desktop, waiting for the owner's go-ahead), after which
-  its PARITY.md row can move to pinned. `purse-txrules` is pinned since
-  2026-11-29 (OQ12).
-- The Phase 4 exit record, as for the phases before it.
+- Push `master` for a green 4-platform CI run across all Phase 4 slices,
+  then write the Phase 4 exit record (`docs/PHASE4-EXIT.md`), as for the
+  phases before it.
 
 Owner decisions of 2026-12-04 (and what still waits for the project owner):
 
 - **Signing clause workloads (decided 2026-12-04):** `sign.tx_2` and
   `sign.tx_16` are gated at ≤ 1.15× Go under ADR-0014's Phase 4 row; the
   other five `sign.*` workloads are reported only.
-- **ADR-0014 Phase 4 run of record (decided 2026-12-04):** on the quiet
-  desktop (`machine d1`) after P12b lands; still waits for the owner's
-  go-ahead once P12b is ready.
-- **`purse-txauthor` fuzz soak, OQ12 (decided 2026-12-04):** 2–4 hours or
-  overnight on the desktop before Phase 4's exit; still waits for the
-  owner's go-ahead to launch.
+- **ADR-0014 Phase 4 run of record (decided 2026-12-04; completed 2026-12-04,
+  `da2a7db`):** run on quiet `machine d1`; every gated clause met.
+- **`purse-txauthor` fuzz soak, OQ12 (decided 2026-12-04; completed
+  2026-12-04):** 8.00 CPU-hours (16 workers × 30 min), 5,471,260 executions,
+  0 crashes/timeouts/OOMs; `purse-txauthor` moved to `pinned` in
+  [PARITY.md](PARITY.md).
 - **D12 acceptance releases (decided 2026-12-04):** `dcrd` and `dcrctl`
   recorded as `release-v2.1.7` in [PARITY.md](PARITY.md), so P11b adds
   `release-v2.1.7` under OQ3 (a); `vspd` and `Decrediton` stay blank until

@@ -2675,9 +2675,7 @@ used address. It is not with nothing recorded, with an earlier address
 alone, wrapped to the change child of an earlier unsigned split, and, on a
 branch with a used address, past the rows that mark wrote at a lower gap
 limit. Whether dcr-purse should write the row is pending owner, not asked
-yet ([PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md)). *(2026-12-02, later:
-decided, project owner: it writes the row when an unsigned split is
-authored. Not built yet; the scripts above stand until it is.)*
+yet ([PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md)). *(2026-12-02, later: decided, project owner: it writes the row when an unsigned split is authored. Not built yet; the scripts above stand until it is.)* *(2026-12-04, built: `Wallet::individual_split_with` now writes the deferred change row and raises its branch's last returned child in a write transaction of its own when an unsigned split is authored, as `NewUnsignedTransaction` does. The three QK-0272 tests of `crates/purse-udb/tests/oracle.rs`—renamed `an_unsigned_split_writes_its_change_row_where_go_drops_it`, `an_unsigned_split_to_its_source_credits_change_without_a_used_split_address` and `an_unsigned_split_credits_its_change_regardless_of_prior_rows`—and `a_refused_split_keeps_its_address_returned_where_go_forgets_it` now show Go's uncredited change and missing row beside dcr-purse's written row and credited change, and verify that giving Go `wallet.sync_last_returned_address` (or `mgr.sync_account_to_addr_index` and `mgr.mark_returned_child_index`) for the change child makes every record and exact export equal dcr-purse's. Scripts `89` to `92` (280 operations each), `93-wallet-split-watching` (40 operations), `21-wallet-select` (child 3) and generated scripts (`support::splitgen::Oq4b`) state the change child on both sides after each succeeding unsigned split with change; `addrmgr_opvectors.txt` holds 93 scripts and 11,704 result lines.)*
 
 **What a script cannot run.** Two things Go does not answer the same way
 twice, or at all. `watchHDAddrs` loads the accounts' branches in the order

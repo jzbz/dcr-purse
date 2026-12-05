@@ -1148,7 +1148,7 @@
    "op": "wallet.sync_last_returned_address",
    "account": 0,
    "branch": 1,
-   "child": 2
+   "child": 3
   },
   {
    "op": "wallet.lock"

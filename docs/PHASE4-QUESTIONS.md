@@ -62,7 +62,7 @@ what is built, what remains and what waits for the project owner)*.
 | OQ9 | How much of "split transactions" Phase 4 builds | decided (project owner, 2026-11-29): (a) | (a) `individualSplit` only |
 | OQ10 | Whether `walletlock` should cancel an earlier unlock's timer | decided (project owner, 2026-11-29): cancel on lock, built in Phase 7 | fix: cancel on lock |
 | OQ11 | Whether Phase 4 may start while Phase 3 is still open | decided (project owner, 2026-11-28): yes | yes |
-| OQ12 | When `purse-txrules` becomes pinned, and when and where the `purse-txauthor` fuzz soak runs | decided (project owner, 2026-11-29): pinned; the soak when and where the owner names, not yet named | pinned now that CI history confirms the four platforms; the soak at the owner's word |
+| OQ12 | When `purse-txrules` becomes pinned, and when and where the `purse-txauthor` fuzz soak runs | decided (project owner, 2026-11-29): pinned; soak decided 2026-12-04: 2–4 h or overnight on the desktop before Phase 4 exit, on owner go-ahead | pinned now that CI history confirms the four platforms; the soak at the owner's word |
 
 ## OQ1. Randomness and the clock in the Go oracle's wallet session
 
@@ -543,7 +543,8 @@ and place are the owner's.
 pinned** on the CI history recorded beside its PARITY.md row (runs
 46227901832 and 46237363530 and the 25-run history); PARITY.md's row now
 reads pinned. The `purse-txauthor` fuzz soak runs when and where the
-owner names; neither is named yet.
+owner names *(decided, project owner, 2026-12-04: 2–4 hours or overnight
+on the desktop before Phase 4's exit, on the owner's go-ahead)*.
 
 Evidence: CI runs `cargo test --workspace --locked --no-fail-fast` with
 `PURSE_REQUIRE_ORACLE=1` on Linux x86-64 and arm64, macOS and Windows
@@ -695,9 +696,10 @@ the twelve questions:
   (proposed). Nothing in dcr-purse calls the split before
   Phase 9's ticket purchase, so the ruling is needed by then. *Decided,
   project owner, 2026-12-02: write the change row in a write transaction
-  of its own when an unsigned split is authored, with a PARITY.md row. Not
-  built yet: until it is, the code reproduces Go as described. Recorded in
-  QK-0272.*
+  of its own when an unsigned split is authored, with a PARITY.md row.
+  Built 2026-12-04 (`crates/purse-wallet/src/split.rs`, `PARITY.md`
+  `purse-wallet` individual splits divergence (4),
+  `crates/purse-udb/tests/oracle.rs`). Recorded in QK-0272.*
 - **OQ4 (b) with `--watchlast` (2026-12-02, slice P9).** With a non-zero
   `--watchlast`, a branch's first filter load starts at its last returned
   child less that number (`wallet/wallet.go:1004-1006`). OQ4 (b) makes the
@@ -750,15 +752,12 @@ Built, each with the commit that added it:
 | P6 | the `createtx` core and the sends | `a39114a` |
 | P7 | multisig, consolidation and the redeem helpers; the zero-value record fix | `36bacec`; `49507b6` |
 | P8 | transaction and message signing | `be6c91a` |
-| P9 | `individualSplit` | `f16125e` |
+| P9 | `individualSplit`; unsigned split change-row fix (QK-0272) | `f16125e`; built 2026-12-04 |
 | P11a | the dcrd mempool harness and its first verdicts | `3a227a8` |
 | P12a | the signing workloads of `purse-bench`, not measured | `f22b082` |
 
-Remains. The first three were begun; none of their work is in the
-repository:
+Remains (as of 2026-12-04):
 
-- The change row of an unsigned split (QK-0272), decided 2026-12-02 above:
-  the write, its tests beside Go's state and its PARITY.md row.
 - P10, the scenario corpus and the exit differential: every class the
   brief's Phase 4 exit names (plain sends, change and no change, dust
   edges, the high-fee guard, multisig, sweeps, treasury), with
@@ -770,23 +769,29 @@ repository:
   row needs before it can be measured. Nothing depends on it but the run
   of record.
 - P11b, the mempool acceptance run: P10's transactions through dcrd's
-  harness (`tools/mempoolgen`) and through `dcroxide-mempool`, which is not
+  harness (`tools/mempoolgen`, at dcrd `46e9df48` and `release-v2.1.7` per
+  D12 recorded 2026-12-04) and through `dcroxide-mempool`, which is not
   wired up yet, every verdict accepted (OQ3 (a)). It needs P10.
 - P13: what is left of it is the `purse-txauthor` fuzz soak, after which
   its PARITY.md row can move to pinned. `purse-txrules` is pinned since
   2026-11-29 (OQ12).
 - The Phase 4 exit record, as for the phases before it.
 
-Waits for the project owner:
+Owner decisions of 2026-12-04 (and what still waits for the project owner):
 
-- When the run of record of ADR-0014's Phase 4 row is made, after P12b.
-- Which of the `sign.*` workloads that row's "signing" clause holds.
-  Proposed: `sign.tx_2` and `sign.tx_16`, the whole `SignTransaction` of 2
-  and of 16 inputs, the others reported and not judged.
-- When and where the `purse-txauthor` fuzz soak runs (OQ12).
-- D12, the releases Phase 4's acceptance is recorded against: PARITY.md's
-  table "Pins and acceptance releases" is empty, and OQ3 (a) adds dcrd
-  `release-v2.1.7` when it is recorded.
+- **Signing clause workloads (decided 2026-12-04):** `sign.tx_2` and
+  `sign.tx_16` are gated at ≤ 1.15× Go under ADR-0014's Phase 4 row; the
+  other five `sign.*` workloads are reported only.
+- **ADR-0014 Phase 4 run of record (decided 2026-12-04):** on the quiet
+  desktop (`machine d1`) after P12b lands; still waits for the owner's
+  go-ahead once P12b is ready.
+- **`purse-txauthor` fuzz soak, OQ12 (decided 2026-12-04):** 2–4 hours or
+  overnight on the desktop before Phase 4's exit; still waits for the
+  owner's go-ahead to launch.
+- **D12 acceptance releases (decided 2026-12-04):** `dcrd` and `dcrctl`
+  recorded as `release-v2.1.7` in [PARITY.md](PARITY.md), so P11b adds
+  `release-v2.1.7` under OQ3 (a); `vspd` and `Decrediton` stay blank until
+  the phases that test against them (Phase 9 and Phases 12–13).
 - Closing the phase, on its exit record.
 - Not needed for Phase 4's exit: rejecting `--gaplimit=0` at startup
   (QK-0270, QK-0800), deferred to Phase 8; QK-0800's load of 2^31

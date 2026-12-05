@@ -30,8 +30,8 @@
 //! counts (0 to 12, and sometimes 40), ticket prices and relay fees through
 //! `needed_per_ticket`, confirmation counts, source and change accounts,
 //! caller locks, `dont_sign_tx` and refused publishes, and checks after
-//! each split the record, the publish, the change row (absent after
-//! `dont_sign_tx`, QK-0272), both internal cursors and the lock set.
+//! each split the record, the publish, the change row (written for
+//! `dont_sign_tx` too, QK-0272), both internal cursors and the lock set.
 //!
 //! The targeted tests cover a split without change (an exact input and a
 //! dust remainder), a count of 0 (with change, without, and at no relay
@@ -720,18 +720,28 @@ fn splits_follow_the_model_draw_for_draw() {
                     if r.dont_sign_tx {
                         assert_eq!(f.published().len(), before, "{ctx}");
                         assert_eq!(f.recorded(&hash), None, "{ctx}");
-                        // QK-0272: no change row, no last returned.
-                        if took_change && !change_row_before {
+                        // QK-0272, fixed: the change row and last returned
+                        // child are written when the split has change.
+                        if took_change {
+                            assert!(f.has_row(&change_addr), "{ctx}");
+                        } else if !change_row_before {
                             assert!(!f.has_row(&change_addr), "{ctx}");
                         }
-                        let want = if same {
-                            lr_change_before.max(model.split_child)
-                        } else {
-                            lr_change_before
-                        };
-                        if lr_change_before != u32::MAX {
-                            assert_eq!(f.last_returned_internal(model.change_account), want);
+                        let mut want = (lr_change_before != u32::MAX).then_some(lr_change_before);
+                        if same {
+                            want =
+                                Some(want.map_or(model.split_child, |v| v.max(model.split_child)));
                         }
+                        if took_change {
+                            want = Some(
+                                want.map_or(model.change_child, |v| v.max(model.change_child)),
+                            );
+                        }
+                        assert_eq!(
+                            f.last_returned_internal(model.change_account),
+                            want.unwrap_or(u32::MAX),
+                            "{ctx}"
+                        );
                     } else {
                         let published = f.published();
                         assert_eq!(published.len(), before + 1, "{ctx}");

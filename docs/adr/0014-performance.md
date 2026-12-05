@@ -312,7 +312,11 @@ At 40,002 addresses, R3, R6 and R7 are estimated to take the rescan from
   signature cross-checked between the sides (`crates/purse-bench/src/lib.rs`,
   "Workloads"). They ran only as smoke and indicative checks; no figure is
   recorded, and the row is not measured. Which of them the row's
-  "signing" clause holds is not settled.*
+  "signing" clause holds is not settled.* *2026-12-04, decided, project
+  owner: the signing clause gates `sign.tx_2` and `sign.tx_16` at
+  ≤1.15× Go, and the other five `sign.*` workloads are reported only; the
+  Phase 4 run of record runs on the quiet desktop (machine d1) after
+  `createtx` workloads (P12b) land, on the owner's go-ahead.*
 
   *2026-11-20: the row for Phases 2 and 3 measured for `purse-store` as
   built against dcrwallet's udb on one generated wallet, on the shared

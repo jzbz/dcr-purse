@@ -1870,6 +1870,8 @@ authorTx collects deferred address-row updates but they are only written by reco
 
 *Decided, project owner, 2026-12-02: the proposal, a Rule 7 fix. When an unsigned split is authored, dcr-purse writes the change row in a write transaction of its own, with a PARITY.md row. Not built yet: until it is, the code reproduces Go as described above.*
 
+*Built, 2026-12-04: `Wallet::individual_split_with` (`crates/purse-wallet/src/split.rs`) now writes the deferred change address row (and raises the branch's last returned child, OQ4 (b)) in a write transaction of its own after releasing the authored inputs from the lock set whenever `dont_sign_tx` is set and authoring produced change; no row is written when there is no change output or when authoring fails (for example at the high-fee guard). Recorded in [PARITY.md](PARITY.md) (`purse-wallet`, individual splits, divergence (4)), pinned in `src/split.rs` and `tests/split.rs`, and shown beside Go's missing row and uncredited change in `crates/purse-udb/tests/oracle.rs` (`an_unsigned_split_writes_its_change_row_where_go_drops_it`, `an_unsigned_split_to_its_source_credits_change_without_a_used_split_address`, `an_unsigned_split_credits_its_change_regardless_of_prior_rows`, and `a_refused_split_keeps_its_address_returned_where_go_forgets_it`).*
+
 ## QK-0273 — Dead code
 
 Spec: [10](specs/10-tx-construction.md). Source: wallet/createtx.go:120-126,242-247,1785,2056-2059; wallet/addresses.go:256-382,634-636

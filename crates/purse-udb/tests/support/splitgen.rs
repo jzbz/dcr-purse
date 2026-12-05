@@ -31,8 +31,9 @@
 //! `dont_sign_tx` for one in three, a ticket price or a per-ticket amount
 //! (from 0 atoms to more than the wallet holds) and, for most, a stream
 //! key; without one it draws from where the last operation left the
-//! stream. A `wallet.branch_next_indexes` of the source account precedes
-//! and follows each.
+//! stream. A `wallet.branch_next_indexes` of the source account (and of
+//! the effective change account when it differs) precedes and follows
+//! each.
 //!
 //! Not drawn: output totals (the count times the per-ticket amount, an
 //! `int64` that wraps) within a transaction's fee of `math.MaxInt64`, or
@@ -96,9 +97,15 @@ fn split(rng: &mut SplitMix64, ops: &mut Vec<Value>) {
     };
     let mut o = json!({"op": "wallet.individual_split", "count": count, "source_account": source,
                        "minconf": *pick(rng, &[0, 1, 1, 1, 2])});
-    if rng.below(2) == 0 {
-        o["change_account"] = json!(*pick(rng, &[0, 1, 2, 2, IMPORTED, 9]));
+    let change_opt = (rng.below(2) == 0).then(|| *pick(rng, &[0, 1, 2, 2, IMPORTED, 9]));
+    if let Some(c) = change_opt {
+        o["change_account"] = json!(c);
     }
+    let eff_change = match change_opt {
+        Some(IMPORTED) => 0,
+        Some(c) => c,
+        None => source,
+    };
     if rng.below(3) == 0 {
         o["dont_sign_tx"] = json!(true);
     }
@@ -116,8 +123,14 @@ fn split(rng: &mut SplitMix64, ops: &mut Vec<Value>) {
     if rng.below(5) != 0 {
         o["rand"] = json!(hex(&rng.bytes(32)));
     }
+    if eff_change != source {
+        ops.push(json!({"op": "wallet.branch_next_indexes", "account": eff_change}));
+    }
     ops.push(json!({"op": "wallet.branch_next_indexes", "account": source}));
     ops.push(o);
+    if eff_change != source {
+        ops.push(json!({"op": "wallet.branch_next_indexes", "account": eff_change}));
+    }
     ops.push(json!({"op": "wallet.branch_next_indexes", "account": source}));
 }
 
@@ -265,29 +278,28 @@ fn may_mark_nothing(op: &Value) -> bool {
             || op.get("ticket_price").is_some_and(|v| v == 0))
 }
 
-/// OQ4 (b) stated in the script, on both sides: dcr-purse's `UpdateDB`
-/// raises its branch's last returned child with each issued child, and Go's
-/// does not, so a `wallet.sync_last_returned_address` of the child raises
-/// Go's too. [`Oq4b::insert`] is the `insert` of `runner::run_inserting`:
-/// the children are read from the run itself, and the statements stand
-/// beside the `wallet.branch_next_indexes` that frame each split and each
-/// issued address.
+/// OQ4 (b) and QK-0272 stated in the script, on both sides: dcr-purse's
+/// `UpdateDB` raises its branch's last returned child with each issued
+/// child, and writes the change address's row (with its last returned
+/// child) when an unsigned split is authored, where Go does neither; a
+/// `wallet.sync_last_returned_address` of the child brings Go's store up
+/// to dcr-purse's. [`Oq4b::insert`] is the `insert` of
+/// `runner::run_inserting`: the children are read from the run itself, and
+/// the statements stand beside the `wallet.branch_next_indexes` that frame
+/// each split and each issued address.
 ///
 /// *After* an operation that issued its source account's next internal
 /// child and whose record in the store does not mark that child used: an
 /// issued address, and a split that failed or was left unsigned. (A signed
 /// split that succeeded with an output to credit needs none: the split
 /// address's used mark raises both sides' last returned child, before the
-/// call's own filter load reads it.) The child is the `internal` of the
-/// `wallet.branch_next_indexes` before the operation; after a wrap it is
-/// one past the children the branch had returned, so the statement then
-/// records one child more, alike on both sides. The statement puts the
-/// cursor back past the split address when the branch has a used address,
-/// so that the next address is the change child the split took; for every
-/// second statement another one follows for the last child the operation
-/// issued, which leaves the cursor where the operation left it. With a
-/// change account other than the source neither names the change child,
-/// whose missing row (QK-0272) the exports then show on both sides.
+/// call's own filter load reads it.) When a succeeding unsigned split took
+/// a change address, both the source child and the change child (whether
+/// on the source account or on the effective change account) are stated:
+/// `max(before, after - 1)` covers both on either side of a wrap, followed
+/// by `after - 1` when `after - 1 < before` (or for every second
+/// non-unsigned statement) to leave the cursor where the operation left
+/// it.
 ///
 /// *Before* a signed split that can succeed and mark nothing
 /// ([`may_mark_nothing`]): its own `watchHDAddrs` loads the filter through
@@ -343,8 +355,29 @@ impl Oq4b {
                 _ => Vec::new(),
             };
         }
-        let Some(p) = last.checked_sub(1) else {
-            return Vec::new();
+        // Look back past an optional `branch_next_indexes` for a distinct
+        // effective change account: when `eff_change != source`, the
+        // sequence is `[idx(chg), idx(src), split, idx(chg), idx(src)]`,
+        // so wait until `idx(src)` runs before emitting any statements.
+        let (p, has_distinct_change) = match last.checked_sub(1) {
+            Some(i) if ops[i]["op"] == "wallet.individual_split" => {
+                if next_op.is_some_and(|n| n["op"] == "wallet.branch_next_indexes")
+                    && ops[last]["account"] != ops[i]["source_account"]
+                {
+                    return Vec::new();
+                }
+                (i, false)
+            }
+            Some(i) if ops[i]["op"] == "wallet.new_internal_address" => (i, false),
+            Some(i)
+                if ops[i]["op"] == "wallet.branch_next_indexes"
+                    && i >= 1
+                    && ops[i - 1]["op"] == "wallet.individual_split"
+                    && ops[last]["account"] == ops[i - 1]["source_account"] =>
+            {
+                (i - 1, true)
+            }
+            _ => return Vec::new(),
         };
         let op = &ops[p];
         let account = match op["op"].as_str() {
@@ -357,6 +390,9 @@ impl Oq4b {
         }
         // Every signed split left to this point builds an output, and one
         // of more than 0 atoms.
+        let unsigned_ok = op["op"] == "wallet.individual_split"
+            && results[p].get("ok").is_some()
+            && op.get("dont_sign_tx").is_some();
         let credited = op["op"] == "wallet.individual_split"
             && results[p].get("ok").is_some()
             && op.get("dont_sign_tx").is_none();
@@ -364,18 +400,40 @@ impl Oq4b {
             !credited || results[p]["ok"]["needed"].as_i64().is_some_and(|v| v > 0),
             "a signed split that marks nothing and was not stated: {op}"
         );
-        let (Some(before), Some(after)) = (next(p - 1), next(last)) else {
-            return Vec::new();
-        };
-        if before == after || credited {
-            return Vec::new();
+        let mut out = Vec::new();
+        if let (Some(before), Some(after)) = (next(p - 1), next(last))
+            && before != after
+            && !credited
+        {
+            self.after += 1;
+            if unsigned_ok {
+                let high = before.max(after.saturating_sub(1));
+                out.push(sync(account, high));
+                if after > 0 && after - 1 < high {
+                    out.push(sync(account, after - 1));
+                }
+            } else if self.after.is_multiple_of(2) {
+                out.push(sync(account, before));
+                out.push(sync(account, after - 1));
+            } else {
+                out.push(sync(account, before));
+            }
         }
-        self.after += 1;
-        if self.after.is_multiple_of(2) {
-            vec![sync(account, before), sync(account, after - 1)]
-        } else {
-            vec![sync(account, before)]
+        // QK-0272: when a succeeding unsigned split took a change address
+        // on another account, state that account's change child too.
+        if unsigned_ok && has_distinct_change {
+            let change_acct = &ops[p + 1]["account"];
+            if let (Some(c_before), Some(c_after)) = (next(p - 2), next(p + 1))
+                && c_before != c_after
+            {
+                let high = c_before.max(c_after.saturating_sub(1));
+                out.push(sync(change_acct, high));
+                if c_after > 0 && c_after - 1 < high {
+                    out.push(sync(change_acct, c_after - 1));
+                }
+            }
         }
+        out
     }
 }
 

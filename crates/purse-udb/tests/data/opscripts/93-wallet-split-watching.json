@@ -180,7 +180,7 @@
    "op": "wallet.sync_last_returned_address",
    "account": 0,
    "branch": 1,
-   "child": 2
+   "child": 3
   },
   {
    "op": "wallet.branch_next_indexes",
@@ -200,6 +200,12 @@
   {
    "op": "wallet.branch_next_indexes",
    "account": 2147483648
+  },
+  {
+   "op": "wallet.sync_last_returned_address",
+   "account": 2147483648,
+   "branch": 1,
+   "child": 0
   },
   {
    "op": "wallet.known_address",

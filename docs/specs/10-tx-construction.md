@@ -1974,7 +1974,8 @@ Each item is observed behaviour at the pin that a faithful port must reproduce o
     is pending owner, not asked yet: [PHASE4-QUESTIONS.md](../PHASE4-QUESTIONS.md), "Items found beyond the
     twelve".)*
     *(2026-12-02, later: decided, project owner: dcr-purse writes the row in a write transaction of its own when an
-    unsigned split is authored. Not built yet; until it is, the code reproduces Go.)*
+    unsigned split is authored. Built 2026-12-04 in `crates/purse-wallet/src/split.rs`; [PARITY.md](../PARITY.md),
+    `purse-wallet`, individual splits, divergence (4).)*
 44. **`FetchP2SHMultiSigOutput`** ignores one address-construction error and returns the second
     unwrapped; **`PrepareRedeemMultiSigOutTxOutput`** assumes a 110-byte sigScript per input regardless of
     M and N (under-estimating real multisig redemptions) and forces output script version 0

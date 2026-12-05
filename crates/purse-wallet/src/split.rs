@@ -43,32 +43,28 @@
 //! Every error after step 1 is wrapped in the operation `individualSplit`,
 //! as Go's `authorTx`, `recordAuthoredTx` and `publishAndWatch` wrap it.
 //!
-//! # QK-0272, reproduced
+//! # QK-0272, fixed (decided 2026-12-02)
 //!
-//! With `dont_sign_tx` the change row `authorTx` deferred is never
-//! written, since only `recordAuthoredTx` writes it: the change address's
-//! row and (OQ4 (b)) its branch's last returned child are not recorded,
-//! while the in-memory cursor stays advanced past it, and the inputs leave
-//! the lock set as `authorTx` returns. The unsigned transaction is
-//! returned, unrecorded and unpublished. Go's result is kept (ADR-0012
-//! Rule 1: the cursor shows in the next address issued).
+//! In Go, with `DontSignTx`, the change row `authorTx` deferred is never
+//! written, since only `recordAuthoredTx` writes it: neither the change
+//! address's row nor (OQ4 (b)) its branch's last returned child is
+//! recorded, while the in-memory cursor stays advanced past it. Once the
+//! caller has signed the transaction and published it through the wallet,
+//! the wallet records it and credits its change only if the change child
+//! has an address row by then (`wallet/chainntfns.go:580-588`), leaving
+//! the change unrecognised whenever nothing has recorded an address at or
+//! past that child of its branch (no address issued and recorded before
+//! the split or between it and the publish, no used mark through the gap
+//! limit, and neither `NextAccount` nor address discovery).
 //!
-//! What follows from it, in both: once the caller has signed the
-//! transaction and published it through the wallet, the wallet records it,
-//! and credits its change only if the change child has an address row by
-//! then (`wallet/chainntfns.go:580-588`). It has none when nothing has
-//! recorded an address at or past that child of its branch: no address
-//! issued and recorded, before the split (the wrap policy can come back to
-//! one) or between it and the publish, no used mark, which records the
-//! children through the last used one plus the gap limit, and neither
-//! `NextAccount` nor address discovery, which record those of the gap
-//! limit. At one gap limit that takes a branch with no used address. A
-//! split whose change goes to its source account can make up for it: an
-//! output of a value other than 0 atoms marks the split address used before
-//! the change output is read, and at a gap limit of 1 the change child is
-//! the split address's own. dcr-purse is to write the row when an unsigned
-//! split is authored (decided 2026-12-02, `docs/PHASE4-QUESTIONS.md`); that
-//! is not built yet.
+//! dcr-purse writes the deferred change row in a write transaction of its
+//! own when an unsigned split is authored (and raises the branch's last
+//! returned child, OQ4 (b)), as `NewUnsignedTransaction` does
+//! (`wallet/createtx.go:154-159`), before returning the unsigned
+//! transaction unrecorded and unpublished, with the inputs removed from
+//! the lock set (`docs/PARITY.md`, `purse-wallet`, individual splits). If
+//! authoring produced no change output, or failed before returning (for
+//! example at the high-fee guard), no change row is written.
 //!
 //! # The random stream
 //!
@@ -83,10 +79,12 @@
 //! transaction and then the address-buffer lock, as Go's
 //! `NewInternalAddress` is. Authoring and recording then take the locks as
 //! a send does (module `createtx`): the outpoint lock set, held from the
-//! start of authoring until the record's write transaction has ended
+//! start of authoring until the record's write transaction (or, with
+//! `dont_sign_tx`, the change row's write transaction) has ended
 //! (QK-0259's design row), then a store transaction, then the
-//! address-buffer lock; with `dont_sign_tx` the set is released when
-//! authoring ends. The publish runs with no lock held.
+//! address-buffer lock; with `dont_sign_tx` the authored inputs leave the
+//! set before the change row's write so a failed write does not leave
+//! them locked. The publish runs with no lock held.
 //!
 //! # The count
 //!
@@ -110,7 +108,7 @@
 
 use dcroxide_wire::{MsgTx, TxOut};
 use purse_dcrutil::Amount;
-use purse_errors::{AnyError, Op};
+use purse_errors::{AnyError, Op, e};
 use purse_snacl::RandomSource;
 use purse_txrules::txsizes::{
     P2PKH_PK_SCRIPT_SIZE, REDEEM_P2PKH_SIG_SCRIPT_SIZE, TICKET_COMMITMENT_SCRIPT_SIZE,
@@ -148,7 +146,8 @@ pub struct PurchaseTicketsRequest {
     /// `MinConf`: the confirmations an input needs.
     pub min_conf: i32,
     /// `DontSignTx`: author the transaction without signing, recording or
-    /// publishing it (QK-0272).
+    /// publishing it; dcr-purse still writes the change address's row
+    /// (QK-0272).
     pub dont_sign_tx: bool,
 }
 
@@ -210,11 +209,12 @@ impl Wallet {
     /// an exhausted branch); unless `dont_sign_tx`, a signing failure (a
     /// locked wallet: kind `Locked`; a watching-only wallet: the address
     /// manager's); kind `Policy`, `high fee`, unless the wallet allows
-    /// high fees; unless `dont_sign_tx`, a script check failure, the
-    /// record's, no network backend (kind `NoPeers`; the transaction stays
-    /// recorded, QK-0204) and a failed publish (the transaction abandoned
-    /// first). The in-memory cursors stay advanced past every address
-    /// taken before a failure (QK-0796).
+    /// high fees; with `dont_sign_tx`, the change row's write; unless
+    /// `dont_sign_tx`, a script check failure, the record's, no network
+    /// backend (kind `NoPeers`; the transaction stays recorded, QK-0204)
+    /// and a failed publish (the transaction abandoned first). The
+    /// in-memory cursors stay advanced past every address taken before a
+    /// failure (QK-0796).
     pub fn individual_split_with(
         &self,
         ctx: &Ctx,
@@ -258,10 +258,17 @@ impl Wallet {
             let authored = self.author_tx(ctx, &OP, &a, &mut locked, rng)?;
             if req.dont_sign_tx {
                 // Go's `authorTx` removed the inputs from the lock set as
-                // it returned; nothing writes the deferred change row
-                // (QK-0272, reproduced).
+                // it returned and dropped the deferred change row
+                // (QK-0272). dcr-purse writes the change row in a write
+                // transaction of its own, as `NewUnsignedTransaction` does.
                 for k in &authored.inputs {
                     locked.remove(k);
+                }
+                if !authored.updates.is_empty() {
+                    authored
+                        .updates
+                        .update_db(self, None)
+                        .map_err(|err| AnyError::from(e!(OP, err)))?;
                 }
                 return Ok((authored.atx.tx, out_indexes));
             }
@@ -360,11 +367,13 @@ mod tests {
         assert_eq!(w.bip0044_branch_next_indexes(0).expect("indexes").1, 2);
     }
 
-    /// QK-0272: with `dont_sign_tx` nothing is signed, recorded or
-    /// published, the split address's row is written (by its own issue)
-    /// but the change row is not, while the cursor stays past both.
+    /// QK-0272, fixed: with `dont_sign_tx` nothing is signed, recorded or
+    /// published and the inputs leave the lock set, while both the split
+    /// address's row (by its own issue) and the change address's row (by
+    /// its own write transaction, with OQ4 (b)'s last-returned child) are
+    /// written and the cursor stays past both.
     #[test]
-    fn dont_sign_tx_drops_the_change_row() {
+    fn dont_sign_tx_writes_the_change_row() {
         let (w, backend, funding) = mined(&[50_000_000, 60_000_000, 70_000_000]);
         let mut prng = Prng::from_seed([9; 32]);
         let r = PurchaseTicketsRequest {
@@ -386,7 +395,7 @@ mod tests {
         assert!(backend.published().is_empty());
         assert!(!recorded(&w, &tx.tx_hash()));
         assert!(has_row(&w, &internal(&w, 0)), "the split address's row");
-        assert!(!has_row(&w, &internal(&w, 1)), "no change row (QK-0272)");
+        assert!(has_row(&w, &internal(&w, 1)), "the change row (QK-0272)");
         assert_eq!(w.bip0044_branch_next_indexes(0).expect("indexes").1, 2);
         assert!(!w.locked_outpoint(&funding, 0), "released by authoring");
         let last_returned = w
@@ -397,7 +406,89 @@ mod tests {
             })
             .expect("properties")
             .last_returned_internal_index;
-        assert_eq!(last_returned, 0, "only the split address's (OQ4 (b))");
+        assert_eq!(last_returned, 1, "both the split and change children");
+    }
+
+    /// With `dont_sign_tx` and no change output (a dust remainder), only
+    /// the split address's row and last-returned child are written.
+    #[test]
+    fn dont_sign_tx_without_change_writes_no_change_row() {
+        let (w, backend, funding) = mined(&[20_005_000]);
+        w.set_relay_fee(Amount(10_000));
+        let mut prng = Prng::from_seed([9; 32]);
+        let r = PurchaseTicketsRequest {
+            dont_sign_tx: true,
+            ..req(1)
+        };
+        let (tx, indexes) = w
+            .individual_split_with(
+                &Ctx::background(),
+                &r,
+                Amount(20_000_000),
+                &mut prng_source(&mut prng),
+                1_800_000_000,
+            )
+            .expect("split");
+        assert_eq!(indexes, vec![0]);
+        assert_eq!(tx.tx_out.len(), 1, "no change output");
+        assert!(tx.tx_in.iter().all(|i| i.signature_script.is_empty()));
+        assert!(backend.published().is_empty());
+        assert!(!recorded(&w, &tx.tx_hash()));
+        assert!(has_row(&w, &internal(&w, 0)), "the split address's row");
+        assert!(!has_row(&w, &internal(&w, 1)), "no change address taken");
+        assert_eq!(w.bip0044_branch_next_indexes(0).expect("indexes").1, 1);
+        assert!(!w.locked_outpoint(&funding, 0), "released by authoring");
+        let last_returned = w
+            .store()
+            .view(|t| {
+                let mut r = t;
+                w.manager().account_properties(&mut r, 0)
+            })
+            .expect("properties")
+            .last_returned_internal_index;
+        assert_eq!(last_returned, 0, "only the split address's");
+    }
+
+    /// With `dont_sign_tx`, a split refused by the high-fee guard fails
+    /// inside `author_tx` before the change row's write, so the change
+    /// row is not written while the cursor stays past both (QK-0796).
+    #[test]
+    fn dont_sign_tx_refused_for_high_fee_writes_no_change_row() {
+        let (w, backend, funding) = mined(&[200_000_000]);
+        w.set_relay_fee(Amount(100_000_000));
+        let mut prng = Prng::from_seed([9; 32]);
+        let r = PurchaseTicketsRequest {
+            dont_sign_tx: true,
+            ..req(1)
+        };
+        let err = w
+            .individual_split_with(
+                &Ctx::background(),
+                &r,
+                Amount(10_000_000),
+                &mut prng_source(&mut prng),
+                1_800_000_000,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.render(purse_errors::DAEMON_SEPARATOR),
+            "individualSplit: policy violation: high fee"
+        );
+        assert!(err.is_kind(Kind::Policy));
+        assert!(backend.published().is_empty());
+        assert!(has_row(&w, &internal(&w, 0)), "the split address's row");
+        assert!(!has_row(&w, &internal(&w, 1)), "change row not written");
+        assert_eq!(w.bip0044_branch_next_indexes(0).expect("indexes").1, 2);
+        assert!(!w.locked_outpoint(&funding, 0), "released on error");
+        let last_returned = w
+            .store()
+            .view(|t| {
+                let mut r = t;
+                w.manager().account_properties(&mut r, 0)
+            })
+            .expect("properties")
+            .last_returned_internal_index;
+        assert_eq!(last_returned, 0, "only the split address's");
     }
 
     /// An insufficient balance after the split address was taken: the

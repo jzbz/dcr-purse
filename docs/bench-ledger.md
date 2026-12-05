@@ -1433,3 +1433,109 @@ idle machine, other processors, signing end to end.
 
 Raw: `txauthor-1.log` to `txauthor-3.log` (with start and end load
 averages).
+
+## Phase 4 — signing and `createtx`
+
+### 2026-12-04 — signing and `createtx` end to end on the dedicated machine
+
+Phase 4's run of record: ADR-0014 §4's Phase 4 row (`createtx` end to end,
+no slower than Go; signing ≤ 1.15× Go, gated on `sign.tx_2` and `sign.tx_16`
+with the other five `sign.*` workloads reported only, per the project
+owner's decision of 2026-12-04). Recorded in ADR-0014's addendum
+"Phase 4's run of record".
+
+- **Machine:** d1 with no other job running on it, which counts as the
+  dedicated machine (ADR-0014, addendum of 2026-11-21, item 2); the run
+  was made on the project owner's word that the machine was quiet. A `top`
+  snapshot before the session showed the processors 99.4% idle (desktop
+  compositor and editor at 4.7% of one CPU each, and `top`); one after the
+  session showed 99.7% idle (editor and a git process at 4.8% of one CPU
+  each, and no other process above 0.0%). Frequency governor: `powersave`
+  (read, not changed). One-minute load average 1.24 at start (five- and
+  fifteen-minute 0.60 and 0.56) and 1.34 at end (0.94 and 0.70). Pinned
+  with `taskset -c 12-15` (four cores of one die; their SMT siblings not
+  reserved). 2026-12-05, 03:48:21 to 03:50:31 UTC (2026-12-04 local).
+- **Commits:** dcr-purse `2d29a5b`, a clean checkout (0 uncommitted or
+  untracked paths), containing P12a (`sign.*`) and P12b (`createtx.*`);
+  dcroxide `1587ca1`; redb 5.0.0; Rust 1.100.0 (`rustc 1.100.0
+  (0ef1bc386 2026-11-09)`), workspace release profile (thin LTO, single
+  codegen unit, `purse-bench` built before the timed session). Go:
+  dcrwallet `54b85b33` (`decred.org/dcrwallet/v5@v5.0.1-0.20261105142009-54b85b336077`)
+  over bbolt (`bdb` driver), `dcrd/dcrec/secp256k1/v4@v4.4.1`,
+  `dcrd/txscript/v4@v4.1.2`, `dcrd/hdkeychain/v3@v3.1.3`,
+  `golang.org/x/crypto@v0.57.0`, built with Go 1.27.4
+  (`go1.27.4-X:nodwarf5`), no build tags.
+- **Workloads:** the twelve workloads of `sign.*` (7) and `createtx.*` (5)
+  in `crates/purse-bench/src/workloads.rs` and `tools/oracle/cmd/bench`
+  (`sign.go`, `createtx.go`): simnet wallets on disk under the temporary
+  directory (redb on Rust, bbolt on Go); for `createtx.send_*`, each timed
+  call runs the full wallet path (output checks, UTXO selection, change
+  derivation, RFC 6979 signing, `txscript` input verification, durable
+  database commit, `PublishTransactions` to an in-memory no-op backend)
+  with an untimed `AbandonTransaction` teardown outside the timer so every
+  call sees the exact same UTXO count and database size. All 18 `CHECK`
+  outputs — fixture digests, signed-transaction SHA-256 digests (`sign.tx_1`,
+  `sign.tx_2`, `sign.tx_16`), signatures, `VerifyMessage`, deterministic
+  end-to-end `SendOutputs` (`createtx.send_exact_sha256`) and
+  `SendOutputsToTreasury` (`createtx.send_treasury_exact_sha256`) serialized
+  transaction SHA-256 digests, unsigned summaries, and published shapes —
+  were equal in every run of both sides.
+- **Command:**
+
+  ```text
+  cargo build --release -p purse-bench --locked
+  target/release/purse-bench drive --runs 5 --reps 5 --ms 200 \
+      --cpus 12-15 --only sign.,createtx. --out <session directory>
+  ```
+
+  Five alternating runs per side (10 processes total: Rust then Go in odd
+  runs, Go then Rust in even runs), five calibrated repetitions of 200 ms
+  each per workload per process. Medians, ranges, and unrounded ratios
+  below were recomputed directly from the ten `run-*.txt` files.
+
+| workload | Go median (range), 5 processes | Rust median (range), 5 processes | Rust/Go | Phase 4 criterion | verdict |
+|---|---|---|---|---|---|
+| `sign.tx_1` | 178.29 µs (177.31–178.63 µs) | 110.25 µs (109.78–110.56 µs) | 0.618 | reported only | — |
+| `sign.tx_2` | 347.21 µs (345.86–348.51 µs) | 218.38 µs (218.19–219.03 µs) | 0.629 | signing ≤ 1.15 | **met** (1.59× faster) |
+| `sign.tx_16` | 2.83 ms (2.80–2.83 ms) | 1.77 ms (1.76–1.78 ms) | 0.625 | signing ≤ 1.15 | **met** (1.60× faster) |
+| `sign.create_signature` | 71.78 µs (71.47–72.01 µs) | 82.02 µs (81.80–82.24 µs) | 1.143 | reported only | — |
+| `sign.hashes_4` | 142.54 µs (141.87–143.21 µs) | 151.21 µs (150.88–151.51 µs) | 1.061 | reported only | — |
+| `sign.message` | 49.57 µs (49.09–49.62 µs) | 63.12 µs (63.00–63.24 µs) | 1.273 | reported only | — |
+| `sign.verify_message` | 106.93 µs (106.69–107.48 µs) | 26.82 µs (26.73–26.88 µs) | 0.251 | reported only | — |
+| `createtx.unsigned_1` | 38.89 µs (38.54–39.48 µs) | 28.69 µs (28.04–29.12 µs) | 0.738 | `createtx` ≤ 1.00 | **met** (1.36× faster) |
+| `createtx.unsigned_all` | 18.90 µs (18.61–19.51 µs) | 5.90 µs (5.86–6.02 µs) | 0.312 | `createtx` ≤ 1.00 | **met** (3.20× faster) |
+| `createtx.send_1` | 690.19 µs (687.02–694.01 µs) | 489.75 µs (488.86–495.47 µs) | 0.710 | `createtx` ≤ 1.00 | **met** (1.41× faster) |
+| `createtx.send_16` | 3.34 ms (3.34–3.36 ms) | 2.16 ms (2.15–2.16 ms) | 0.645 | `createtx` ≤ 1.00 | **met** (1.55× faster) |
+| `createtx.send_treasury` | 689.42 µs (688.77–690.39 µs) | 488.73 µs (486.87–492.41 µs) | 0.709 | `createtx` ≤ 1.00 | **met** (1.41× faster) |
+
+**Phase 4's row: met on every gated clause.** On every workload the five-run
+ranges are tight (under 1.5% spread on every `send_*` and `sign.tx_*`
+workload) and never overlap between Go and Rust:
+
+- *Signing (≤ 1.15× Go on `sign.tx_2` and `sign.tx_16`):* met with wide
+  margin — `sign.tx_2` is 0.629× Go (1.59× faster) and `sign.tx_16` is
+  0.625× Go (1.60× faster), because `SignTransaction` also validates every
+  input script (where Rust's `dcroxide-txscript` and secp256k1 verification
+  are ~4× faster than Go, as `sign.verify_message` at 0.251× reflects) and
+  reads previous scripts from `redb`. Among the reported-only signing
+  primitives, `sign.create_signature` (1.143×) and `sign.hashes_4` (1.061×)
+  stay within 1.15×, while `sign.message` (1.273×) reflects constant-time
+  compact ECDSA recovery-ID signing against Go's variable-time secret path.
+- *`createtx` end to end (no slower than Go):* met on all five workloads,
+  ranging from 0.738× (`createtx.unsigned_1`, 1.36× faster) and
+  0.710×/0.709× (`createtx.send_1` and `createtx.send_treasury`, 1.41×
+  faster) to 0.645× (`createtx.send_16`, 1.55× faster) and 0.312×
+  (`createtx.unsigned_all`, 3.20× faster).
+
+**What this entry does not show.** Multi-session pooling (one 5-run session
+was taken rather than three pooled 5-run sessions); wallets larger than 200
+UTXOs (ADR-0003 M3 covers 61,073 UTXOs for selection and commits separately);
+`Consolidate`, `CreateMultisigTx`, and `individualSplit`; memory use; other
+machines, processors, architectures (ARM), operating systems (macOS,
+Windows), and file systems. No 15%-warn or 25%-fail regression gate was
+applied because this is the first dedicated-machine run for `sign.*` and
+`createtx.*`.
+
+Raw: `s1/` (`run-1-rust.txt` to `run-5-go.txt`, `table.md`, `purse-bench-go`),
+`state.txt` (before/after load averages, `top` snapshots, CPU governor, and
+Rust binary SHA-256).

@@ -757,12 +757,11 @@ Built, each with the commit that added it:
 | P11a | the dcrd mempool harness and its first verdicts | `3a227a8` |
 | P11b | mempool acceptance run: all 27 Phase 4 txs accepted by `dcrd 46e9df48109a`, `dcrd release-v2.1.7`, and `dcroxide-mempool` (`tools/mempool-dcroxide`, CI-wired) | `1e22aed` |
 | P12a | the signing workloads of `purse-bench`, not measured | `f22b082` |
-| P12b | the `createtx.*` workloads of `purse-bench` and `tools/oracle/cmd/bench`, not measured | built 2026-12-04 |
+| P12b | the `createtx.*` workloads of `purse-bench` and `tools/oracle/cmd/bench` | `2d29a5b` |
+| P12 (run) | ADR-0014 Phase 4 run of record on quiet `machine d1` (`sign.tx_2` 0.629×, `sign.tx_16` 0.625× vs ≤1.15×; all five `createtx.*` 0.312×–0.738× vs ≤1.00×; [bench-ledger.md](bench-ledger.md)) | recorded 2026-12-04 |
 
 Remains (as of 2026-12-04):
 
-- The ADR-0014 Phase 4 benchmark run of record (`sign.*` and `createtx.*` on
-  the quiet desktop, `machine d1`, waiting for the owner's go-ahead).
 - P13: what is left of it is the `purse-txauthor` fuzz soak (2–4 hours or
   overnight on the desktop, waiting for the owner's go-ahead), after which
   its PARITY.md row can move to pinned. `purse-txrules` is pinned since

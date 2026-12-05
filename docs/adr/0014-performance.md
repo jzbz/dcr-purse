@@ -62,6 +62,11 @@
   Phase 2 was closed on and the batch question, is named for Phase 13's
   re-measurement (decided, project owner, 2026-11-29): the note under
   section 5, item 4.*
+  *2026-12-04: Phase 4's dedicated-machine run of record was made on the
+  quiet desktop (`machine d1`) on the project owner's go-ahead, meeting
+  every gated clause of Phase 4's row (`sign.tx_2` 0.629×, `sign.tx_16`
+  0.625× against ≤1.15×; all five `createtx.*` workloads 0.312× to 0.738×
+  against ≤1.00×): the addendum "Phase 4's run of record".*
 - **Date:** 2026-11-19
 
 ## Context
@@ -329,6 +334,14 @@ At 40,002 addresses, R3, R6 and R7 are estimated to take the rescan from
   `SendOutputsToTreasury` (`crates/purse-bench/src/lib.rs`, "Workloads").
   They ran only as smoke and full-size parity checks; no figure is recorded,
   and the Phase 4 run of record still waits for the owner's go-ahead.*
+  *2026-12-04, run of record: made on the quiet desktop (`machine d1`) on
+  the project owner's go-ahead (`docs/bench-ledger.md`, "2026-12-04 —
+  signing and `createtx` end to end on the dedicated machine"; addendum
+  "Phase 4's run of record"). Every gated clause is met: `sign.tx_2`
+  0.629× (1.59× faster) and `sign.tx_16` 0.625× (1.60× faster) against
+  ≤1.15×; `createtx.unsigned_1` 0.738×, `createtx.unsigned_all` 0.312×,
+  `createtx.send_1` 0.710×, `createtx.send_16` 0.645×, and
+  `createtx.send_treasury` 0.709× against ≤1.00×.*
 
   *2026-11-20: the row for Phases 2 and 3 measured for `purse-store` as
   built against dcrwallet's udb on one generated wallet, on the shared
@@ -1018,3 +1031,39 @@ list of tests in `lib.rs` and three notes in crate `txstore`) and the
 header of `crates/purse-udb/tests/measure.rs`.
 
 This addendum records a measurement; it decides nothing.
+
+## Addendum (2026-12-04) — Phase 4's run of record
+
+The dedicated-machine run of record for ADR-0014 §4's Phase 4 row
+(`createtx` end to end, no slower than Go; signing ≤ 1.15× Go, gated on
+`sign.tx_2` and `sign.tx_16` with the other five `sign.*` workloads
+reported only, as decided by the project owner on 2026-12-04) was made on
+`machine d1` while quiet on the project owner's go-ahead, at clean commit
+`2d29a5b` (`dcroxide 1587ca1`, `redb 5.0.0`, Rust 1.100.0 release profile)
+against `dcrwallet 54b85b33` over bbolt (`Go 1.27.4`), five alternating
+runs per side pinned to `taskset -c 12-15` (`--runs 5 --reps 5 --ms 200
+--only sign.,createtx.`). Full figures, load averages, `top` snapshots, and
+module versions are in `docs/bench-ledger.md` ("2026-12-04 — signing and
+`createtx` end to end on the dedicated machine").
+
+Every gated clause is met, with all 18 `CHECK` outputs (including
+byte-identical signed transactions for `sign.tx_1`, `sign.tx_2`,
+`sign.tx_16`, exact no-change `SendOutputs`, and `SendOutputsToTreasury`)
+equal across all ten processes:
+
+- **Signing (≤ 1.15× Go):** `sign.tx_2` 0.629× (218.38 µs vs 347.21 µs,
+  1.59× faster) and `sign.tx_16` 0.625× (1.77 ms vs 2.83 ms, 1.60×
+  faster). Reported-only signing workloads: `sign.tx_1` 0.618×,
+  `sign.create_signature` 1.143×, `sign.hashes_4` 1.061×, `sign.message`
+  1.273× (constant-time compact recovery-ID signing), and
+  `sign.verify_message` 0.251× (3.99× faster).
+- **`createtx` end to end (≤ 1.00× Go):** `createtx.unsigned_1` 0.738×
+  (28.69 µs vs 38.89 µs), `createtx.unsigned_all` 0.312× (5.90 µs vs
+  18.90 µs), `createtx.send_1` 0.710× (489.75 µs vs 690.19 µs),
+  `createtx.send_16` 0.645× (2.16 ms vs 3.34 ms), and
+  `createtx.send_treasury` 0.709× (488.73 µs vs 689.42 µs).
+
+No 15%-warn or 25%-fail regression gate was applied because this is the
+first dedicated-machine run over `sign.*` and `createtx.*`; this entry is
+their reference baseline. This addendum records a measurement; it decides
+nothing.

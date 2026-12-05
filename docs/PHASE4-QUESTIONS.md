@@ -759,13 +759,14 @@ Built, each with the commit that added it:
 | P12a | the signing workloads of `purse-bench`, not measured | `f22b082` |
 | P12b | the `createtx.*` workloads of `purse-bench` and `tools/oracle/cmd/bench` | `2d29a5b` |
 | P12 (run) | ADR-0014 Phase 4 run of record on quiet `machine d1` (`sign.tx_2` 0.629×, `sign.tx_16` 0.625× vs ≤1.15×; all five `createtx.*` 0.312×–0.738× vs ≤1.00×; [bench-ledger.md](bench-ledger.md)) | `da2a7db` |
-| P13 | `purse-txauthor` 8.00 CPU-hour libFuzzer + ASan soak (16 workers × 30 min, 5,471,260 executions, `cov 8,065`, `ft 32,374`, 0 crashes/timeouts/OOMs) and `purse-txauthor` moved to `pinned` in [PARITY.md](PARITY.md) | recorded 2026-12-04 |
+| P13 | `purse-txauthor` 8.00 CPU-hour libFuzzer + ASan soak (16 workers × 30 min, 5,471,260 executions, `cov 8,065`, `ft 32,374`, 0 crashes/timeouts/OOMs) and `purse-txauthor` moved to `pinned` in [PARITY.md](PARITY.md) | `ab69c4d` |
 
-Remains (as of 2026-12-04):
+Remains (as of 2026-12-05):
 
-- Push `master` for a green 4-platform CI run across all Phase 4 slices,
-  then write the Phase 4 exit record (`docs/PHASE4-EXIT.md`), as for the
-  phases before it.
+- GitHub Actions CI run `47481683786` at `ab69c4d` completed green in all 15
+  jobs across Linux x86-64, Linux arm64, macOS, and Windows, and the Phase 4
+  exit record is written ([PHASE4-EXIT.md](PHASE4-EXIT.md)). Closing Phase 4
+  is the project owner's call.
 
 Owner decisions of 2026-12-04 (and what still waits for the project owner):
 

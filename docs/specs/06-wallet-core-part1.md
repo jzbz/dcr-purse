@@ -1954,11 +1954,15 @@ database layer, the address manager and the tx store expose the methods listed i
 
    *Triage (2026-11-29): ADR-0012 Rule 2, the UNVERIFIED part answered from the source (JSON-RPC websocket handlers run in a goroutine of their own, `internal/rpc/jsonrpc/server.go:444-459`, so a panic ends the process; HTTP POST runs the handler inline, `:595`, and net/http recovers it; the daemon's one `recover` re-raises, `dcrwallet.go:176-182`). Q3 is `FetchOutput`'s part of QK-0493, built with `spendoutputs` in Phase 7; Q4 (`TSpendPolicy`) and Q11e (the missing-filter loop) are Phase 5's.*
 
+   *Triage for Phase 5 (2026-12-05): answered by ADR-0012 Rule 2. Q4 (`TSpendPolicy`, QK-0143, QK-0302; `wallet/wallet.go:615`): returns abstain (`0`) without panicking when a cached tspend has no inputs or a signature script shorter than `66 + 33` bytes (`TSpendPolicy` returns a vote value with no error). Q11e (`fetchMissingCFilters`, `wallet/wallet.go:1376-1377`): returns a `Protocol` error if the backend returns more filters than requested instead of panicking at `get[i]`.*
+
 6. **Op string for the cfilter fetch (Q11c).** Proposed: `wallet.FetchMissingCFilters(chain.Syncer)`
    or the bare `wallet.FetchMissingCFilters`; a decision is needed because the Go text is not
    reproducible.
 
    *Triage (2026-11-29): not Phase 4; deferred to Phase 5 (the committed-filter fetch).*
+
+   *Triage for Phase 5 (2026-12-05): pending owner, OQ12 item 1 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0142; recommended: bare `wallet.FetchMissingCFilters`).*
 
 7. **Split-output fee estimate (Q9a).** Reproducing 275 bytes keeps split transactions
    amount-identical to dcrwallet for the same inputs; correcting it changes the output value by

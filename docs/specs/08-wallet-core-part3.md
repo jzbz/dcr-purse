@@ -2127,10 +2127,14 @@ backend traits exist.
 
    *Triage (2026-11-29): not Phase 4; deferred to Phase 5 (notifications and chain processing).*
 
+   *Triage for Phase 5 (2026-12-05): pending owner, OQ6 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0208; recommended: compute from `purse-store`'s running balance sums in O(accounts), sorted by account number).*
+
 3. **`RemovedTransactionNotifications`.** Keep the subscriber API for parity
    although nothing consumes it (Q17)?
 
    *Triage (2026-11-29): not Phase 4; deferred to Phase 5 (notifications and chain processing).*
+
+   *Triage for Phase 5 (2026-12-05): pending owner, OQ6 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0212; recommended: keep for full Phase 5 notification comparison parity — already wired in Phase 4's `NotificationSink`).*
 
 4. **Q6 (WIF keys in error text).** Reproduce byte-for-byte or redact?
    Reproducing leaks caller-supplied keys back to the same caller; redacting
@@ -2143,16 +2147,22 @@ backend traits exist.
 
    *Triage (2026-11-29): ADR-0012 Rule 2. Phase 4's part: `SignTransaction`'s unchecked `TxOut[prevIndex]` (`wallet/wallet.go:4809`) returns an error with the kind and code of Go's nearest comparable failure (QK-0493, disposition of this date). The other panics of §8 are on chain paths: Phase 5.* *(2026-11-30: `SignTransaction`'s part implemented, PARITY.md, `purse-wallet` signing, item (2). Go's panic confirmed by the oracle runner, a record of kind `Panic`, beside dcr-purse's error in `previous_output_past_the_outputs_is_an_error_where_go_panics`, `crates/purse-udb/tests/wallet_sign.rs`.)*
 
+   *Triage for Phase 5 (2026-12-05): answered by ADR-0012 Rule 2. `sendAttachedBlockNotification` with no accumulated notification (`currentTxNtfn == None`, Q5, QK-0200) returns cleanly instead of panicking; `Open` with a duplicate deployment id (Q23, QK-0216) returns `Invalid` instead of panicking.*
+
 6. **Q3 (short-chain ticket window) and Q2 (account row order versus
    `getreceivedbyaccount` indexing).** Both look like upstream bugs with
    externally visible results. Reproduce, or fix and record the divergence?
 
    *Triage (2026-11-29): not Phase 4; deferred to Phase 5 (notifications and chain processing).*
 
+   *Triage for Phase 5 (2026-12-05): pending owner, OQ7 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0197, QK-0198; recommended: clamp `ForUnspentUnexpiredTickets` start height to `0`, keep `TotalReceivedForAccounts` LE order and fix `getreceivedbyaccount` lookup by `AccountNumber` in Phase 7).*
+
 7. **Q4 (stale accumulation after a failed chain switch).** Reproduce or clear
    on failure?
 
    *Triage (2026-11-29): not Phase 4; deferred to Phase 5 (notifications and chain processing).*
+
+   *Triage for Phase 5 (2026-12-05): pending owner, OQ5 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0199; recommended: discard accumulated notifications when `ChainSwitch`'s DB transaction fails or rolls back).*
 
 8. UNVERIFIED: whether the syncers can call `ChainSwitch` with a chain whose
    last block is already the wallet tip (the way to reach Q5): either two
@@ -2163,11 +2173,15 @@ backend traits exist.
 
    *Triage (2026-11-29): deferred to Phase 5 and the sync specs (Phases 6 and 10), as the question says.*
 
+   *Triage for Phase 5 (2026-12-05): `sendAttachedBlockNotification` is made nil-safe in Phase 5 under item 5 (ADR-0012 Rule 2), so Q5 cannot panic regardless; syncer locking around `EvaluateBestChain` + `ChainSwitch` stays deferred to Phases 6 and 10.*
+
 9. UNVERIFIED: that the block-record bucket is always contiguous from the
    seek height in `ImportCFiltersV2` (Q22). Settled by the `wallet/udb`
    block-record spec.
 
    *Triage (2026-11-29): deferred to Phase 5.*
+
+   *Settled (2026-12-05): `purse-store` enforces a contiguous main chain from height 0 (Phase 2), and `purse-udb::TxStore::import_cfilters_v2` is ported and pinned (Phase 3, [PARITY.md](../PARITY.md)).*
 
 10. UNVERIFIED by execution: every byte-exact string in §5 and §8 was derived
     by reading format strings and the `errors` package, not by running the
@@ -2177,6 +2191,8 @@ backend traits exist.
     *Triage (2026-11-29): Phase 4 settles the strings of `SignTransaction` and `CreateSignature` (and of message signing) by oracle vectors; the rest is Phase 5's.*
 
     *Settled for Phase 4's part (2026-11-30): the oracle runner's signing operations (`wallet.sign_transaction`, `create_signature`, `sign_hashes`, `sign_message`, `verify_message`; ADR-0002, addendum "Signing") compare every error text of these calls that the signing scripts reach, rendered with the daemon's `:: `, with dcr-purse's, equal on simnet, regnet, testnet3 and mainnet and on a watching-only wallet (`crates/purse-udb/tests/data/signscripts`, frozen in `wallet_sign_vectors.txt`): the address manager's (`wallet locked: default`, `wallet locked: account with unique passphrase is locked`, the imported key's `encryption/decryption error: decrypt imported privkey: cryptokey.Decrypt: encryption/decryption error`, `item does not exist: no address with id <hash160>`, `invalid operation: no private key for P2SH address`), each under its operation or unwrapped as Go returns it; `SignTransaction`'s `<hash>:<index> not found`, `no script for address`, the signer's `can't sign unknown transactions` and the script engine's texts; `CreateSignature`'s `attempt to sign single input at index <i> >= <n> outputs` and a script parse error; and `VerifyMessage`'s nine `RecoverCompact` texts (the point-at-infinity text from a signature built from the message hash). Three outcomes differ by decision and are pinned beside Go's: QK-0201's redacted key map; the errors where Go panics (QK-0493; item 11); and QK-0682's `invalid privkey` for an address manager key of zero, where Go signs with it, in `CreateSignature`, `SignHashes` and `SignMessage` an error where Go returns a signature, and in `SignTransaction` the input's error where Go reports the failed check of the input it signed, `false stack entry at end of script execution`, which is also Go's fatal error and is absent from dcr-purse's result (`a_zero_key_is_refused_where_go_signs`; PARITY.md, `purse-wallet` signing, item (6)). The rest of §5 and §8 stays Phase 5's.*
+
+    *Triage for Phase 5 (2026-12-05): settled by Phase 5's Go oracle differentials (slices P2–P8), in the same way Phase 4 settled the signing strings.*
 
 11. UNVERIFIED: the result of `CreateSignature` with `idx >= len(tx.TxIn)` and
     no `SigHashAnyOneCanPay` (§8). Settled by a Go oracle vector; the callers'

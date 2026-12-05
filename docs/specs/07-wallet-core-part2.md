@@ -2277,55 +2277,98 @@ exist.
 
 ## 13. Open questions
 
+*Triage for Phase 5 (2026-12-05; brief §6). Each question below carries a dated note saying whether it is settled, answered, deferred to a named phase, or pending owner; the questions put to the project owner are in [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md).*
+
 1. **`listunspent` tie order (Q-13).** Reproduce Go's `sort.Sort` exactly
    (port the pattern-defeating quicksort of the Go release used for the
    reference build and feed it the same input order), or define a
    deterministic tie-break (for example raw outpoint key order) and accept a
    documented divergence? Needs a decision; exact parity requires reading and
    porting Go's `sort` package, which was not done for this spec.
+
+   *Triage (2026-12-05): pending owner, OQ8 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0175; recommended: deterministic tie-break by raw tx hash ascending under ADR-0012 Rule 3(a), keeping Go's primary order).*
+
 2. **JSON float encoding (§4.4, Q-3).** Confirm with a Go oracle that
    zero-value send entries serialise as `-0` and that sub-`1e-6` amounts use
    exponent form; then decide whether the project-wide serializer reproduces
    both. Affects every amount in this scope.
+
+   *Triage (2026-12-05): deferred to Phase 7 (JSON-RPC serialization, specs 16–18); `purse-wallet` keeps amounts in integer atoms, as in Phase 4.*
+
 3. **Lock-order inversion (Q-16).** Reproduce or fix (snapshot the locked set
    before the read transaction)? The fix is not observable to clients except
    as the absence of a potential hang.
+
+   *Answered by the rules (2026-12-05): fix (ADR-0008, ADR-0012 Rule 1; QK-0178). `ListUnspent` snapshots `locked_outpoints` before opening its read transaction; unobservable to clients.*
+
 4. **`listlockunspent` and `UnminedTransactions` ordering (Q-18, Q-25).** Go
    order is random. Choose a deterministic order for the Rust port (suggest:
    raw `(hash, index)` ascending for locks; raw-hash ascending among
    independent unmined transactions).
+
+   *Settled (2026-12-05) by ADR-0012 Rule 3(a) and already built: `purse-udb` `UnminedTxs` (Phase 3) uses dependency order with internal-byte hash tie-break, and `purse-wallet` `LockedOutpoints` (Phase 4) sorts by internal `(hash, index)` ascending ([PARITY.md](../PARITY.md)).*
+
 5. **Unmined ticket spenders (Q-10, Q-11).** Keep reporting a ticket as
    live/unspent while its vote is unmined, and an unmined revocation as
    `missed`? Bug-compatible is the default; confirm.
+
+   *Answered by the rules (2026-12-05): reproduce Go (ADR-0012 Rule 1; QK-0173). External RPC clients observe ticket statuses and `StakeInfo` counts; no funds are lost.*
+
 6. **Ed25519/Schnorr WIF import (Q-24).** Determine actual upstream behaviour
    with an oracle and decide whether to reproduce or reject.
+
+   *Settled (2026-12-05): already pinned against the Go oracle in Phase 1 (`purse-dcrutil` `Wif`) and Phase 3 (`purse-udb::Manager::import_private_key`, QK-0183), reproducing Go verbatim.*
+
 7. **Treasury transactions as coinbase (Q-5).** Confirm with an oracle on a
    wallet that received a treasury spend that `listtransactions` reports
    `generate`/`immature`; the conclusion here is from reading
    `standalone.IsCoinBaseTx` only.
+
+   *Answered by the rules (2026-12-05): reproduce Go (ADR-0012 Rule 1; QK-0087, QK-0169, QK-0209); confirmed against Go by the Phase 5 `listtransactions` oracle differential.*
+
 8. **bbolt backward-seek semantics (§5.2).** The "start at the greatest
    height below `b`" rule relies on bbolt's `Cursor.Seek` past the last key
    followed by `Prev` returning the last key. The database-layer spec must
    state that guarantee for whatever storage engine the Rust port uses.
+
+   *Settled (2026-12-05): built and conformance-tested against bbolt in Phase 2 (`purse-store`, [PHASE2-EXIT.md](../PHASE2-EXIT.md)) and used by `purse-udb::TxStore::range_blocks` / `range_transactions` in Phase 3.*
+
 9. **Signing and publishing.** The assignment text lists them under this
    spec, but no such function is declared in lines 2394–4428; confirm they
    are covered by parts 1 and 3.
+
+   *Settled (2026-12-05): covered by specs 06, 08 and 10, and built and closed in Phase 4 ([PHASE4-EXIT.md](../PHASE4-EXIT.md)).*
+
 10. **`AccountProperties` for the imported account (Q-32).** gRPC reports one
     external and one internal key for the imported account as a side effect
     of zero-valued indexes; owned by the gRPC/address-manager specs, listed
     here so it is not "fixed" by accident in `accounts`.
+
+    *Settled (2026-12-05): reproduced and pinned in Phase 3 (`purse-udb`, QK-0190); `purse-wallet` passes `AccountProperties` through unchanged.*
+
 11. **`havePrivKey` for imported voting accounts (Q-40).** Confirm what the
     chain-notification caller does with the flag before deciding whether to
     reproduce `HavePrivateKey`'s `account < 0x7FFFFFFF` rule.
+
+    *Triage (2026-12-05): confirmed from `wallet/chainntfns.go:759-765` that `voteOnBlock` skips voting when `!(owned && haveKey)`, while `StakeInfo*` ignores the second return value. `HavePrivateKey` is already pinned in Phase 3 (`purse-udb`); vote construction (`voteOnBlock`) is Phase 9, so Q-40's voting consequence is deferred to Phase 9.*
+
 12. **Go toolchain of the reference build (Q-13, Q-41).** `go.mod` says
     `go 1.26.0`; the sort implementation inspected was go1.27. Pin the
     toolchain used to produce oracle vectors and re-read its `sort` package.
+
+    *Settled (2026-12-05): Reference Go is pinned to `go1.27.4` (`REFERENCE_GO` in `purse-testutil`, [PARITY.md](../PARITY.md)); the sort tie order itself is OQ8.*
+
 13. **Pubkey-address prefixes on non-mainnet networks (§5.21).** Only the
     mainnet `PubKeyAddrID` (`Dk`) was read; the testnet3, simnet and regnet
     values come from the chain-parameters crate and should be covered by the
     oracle vectors of test item 18.
+
+    *Settled (2026-12-05): supplied by `dcroxide-chaincfg` and covered on all four networks by Phase 1/3/4 differentials and Phase 5's `wallet`-level oracle tests.*
+
 14. **Short-chain ticket range (Q-43).** Reproduce the "tip block only"
     behaviour of `ForUnspentUnexpiredTickets` on chains shorter than
     `TicketExpiry + TicketMaturity − 8`, or clamp the start to 0? Decide in
     part 3; the range primitive here must keep the negative-start semantics
     either way because gRPC clients can pass negative heights (Q-33).
+
+    *Triage (2026-12-05): pending owner, OQ7 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0192, QK-0198; recommended: clamp `ForUnspentUnexpiredTickets` to `max(0, ...)` while keeping `GetTickets` negative-start semantics).*

@@ -266,6 +266,13 @@ var RepoTable = Table{
 			Note:       "Go's records of the signing scripts (signscripts/*.json) through the runner's copy of dcrwallet's wallet package, with the covered digests of each checkpoint export and final export",
 		},
 		{
+			Crate: "purse-udb", Files: []string{"phase4_mempool_cases.txt"},
+			Kind: KindGoGenerated, Commands: []string{"oprunner"},
+			Regenerate: "PURSE_UDB_REGEN=1 PURSE_REQUIRE_ORACLE=1 cargo test -p purse-udb --test phase4_scenarios -- --ignored regenerate_phase4_mempool_cases",
+			PinCheck:   "crates/purse-udb/tests/phase4_scenarios.rs `phase4_mempool_cases_match_scenarios`",
+			Note:       "Phase 4 exit scenario corpus (35 simnet scenarios, 27 produced transactions and 8 failed sends across all 10 classes), verified byte-identical between Go oprunner and dcr-purse with pre- and post-scenario exports equal; formatted for tools/mempoolgen and dcroxide-mempool (P11b)",
+		},
+		{
 			Crate: "purse-udb", Files: []string{"wallet_lines.txt"},
 			Kind: KindGoGenerated, Commands: []string{"hdkeychain"},
 			Regenerate: "PURSE_HD_REGEN=1 PURSE_REQUIRE_ORACLE=1 cargo test --release -p purse-udb --test wallet_diff -- --ignored regenerate_wallet_vectors",

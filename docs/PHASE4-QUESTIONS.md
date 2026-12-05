@@ -752,26 +752,21 @@ Built, each with the commit that added it:
 | P6 | the `createtx` core and the sends | `a39114a` |
 | P7 | multisig, consolidation and the redeem helpers; the zero-value record fix | `36bacec`; `49507b6` |
 | P8 | transaction and message signing | `be6c91a` |
-| P9 | `individualSplit`; unsigned split change-row fix (QK-0272) | `f16125e`; built 2026-12-04 |
+| P9 | `individualSplit`; unsigned split change-row fix (QK-0272) | `f16125e`; `7ea297a` |
+| P10 | Phase 4 exit scenario corpus (35 simnet scenarios, 27 produced txs, 8 failed sends) and `phase4_mempool_cases.txt` | built 2026-12-04 |
 | P11a | the dcrd mempool harness and its first verdicts | `3a227a8` |
 | P12a | the signing workloads of `purse-bench`, not measured | `f22b082` |
 
 Remains (as of 2026-12-04):
 
-- P10, the scenario corpus and the exit differential: every class the
-  brief's Phase 4 exit names (plain sends, change and no change, dust
-  edges, the high-fee guard, multisig, sweeps, treasury), with
-  consolidations, individual splits and failed sends, the exports compared
-  before and after each scenario and the transactions byte-identical; and
-  the produced transactions with their previous outputs written out for
-  P11b.
 - P12b, the `createtx` workloads of `purse-bench`, which ADR-0014's Phase 4
   row needs before it can be measured. Nothing depends on it but the run
   of record.
-- P11b, the mempool acceptance run: P10's transactions through dcrd's
+- P11b, the mempool acceptance run: P10's 27 produced transactions
+  (`crates/purse-udb/tests/data/phase4_mempool_cases.txt`) through dcrd's
   harness (`tools/mempoolgen`, at dcrd `46e9df48` and `release-v2.1.7` per
   D12 recorded 2026-12-04) and through `dcroxide-mempool`, which is not
-  wired up yet, every verdict accepted (OQ3 (a)). It needs P10.
+  wired up yet, every verdict accepted (OQ3 (a)).
 - P13: what is left of it is the `purse-txauthor` fuzz soak, after which
   its PARITY.md row can move to pinned. `purse-txrules` is pinned since
   2026-11-29 (OQ12).

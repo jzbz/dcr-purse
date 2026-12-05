@@ -763,12 +763,13 @@ Built, each with the commit that added it:
 
 Remains (as of 2026-12-05):
 
-- GitHub Actions CI run `47481683786` at `ab69c4d` completed green in all 15
-  jobs across Linux x86-64, Linux arm64, macOS, and Windows, and the Phase 4
-  exit record is written ([PHASE4-EXIT.md](PHASE4-EXIT.md)). Closing Phase 4
-  is the project owner's call.
+- None. GitHub Actions CI run `47481683786` at `ab69c4d` completed green in
+  all 15 jobs across Linux x86-64, Linux arm64, macOS, and Windows, the
+  Phase 4 exit record is written ([PHASE4-EXIT.md](PHASE4-EXIT.md)), and
+  Phase 4 was **closed** by the project owner on 2026-12-05 on the exit
+  record's terms.
 
-Owner decisions of 2026-12-04 (and what still waits for the project owner):
+Owner decisions of 2026-12-04 and 2026-12-05:
 
 - **Signing clause workloads (decided 2026-12-04):** `sign.tx_2` and
   `sign.tx_16` are gated at ≤ 1.15× Go under ADR-0014's Phase 4 row; the
@@ -776,14 +777,15 @@ Owner decisions of 2026-12-04 (and what still waits for the project owner):
 - **ADR-0014 Phase 4 run of record (decided 2026-12-04; completed 2026-12-04,
   `da2a7db`):** run on quiet `machine d1`; every gated clause met.
 - **`purse-txauthor` fuzz soak, OQ12 (decided 2026-12-04; completed
-  2026-12-04):** 8.00 CPU-hours (16 workers × 30 min), 5,471,260 executions,
-  0 crashes/timeouts/OOMs; `purse-txauthor` moved to `pinned` in
+  2026-12-04, `ab69c4d`):** 8.00 CPU-hours (16 workers × 30 min), 5,471,260
+  executions, 0 crashes/timeouts/OOMs; `purse-txauthor` moved to `pinned` in
   [PARITY.md](PARITY.md).
 - **D12 acceptance releases (decided 2026-12-04):** `dcrd` and `dcrctl`
   recorded as `release-v2.1.7` in [PARITY.md](PARITY.md), so P11b adds
   `release-v2.1.7` under OQ3 (a); `vspd` and `Decrediton` stay blank until
   the phases that test against them (Phase 9 and Phases 12–13).
-- Closing the phase, on its exit record.
+- **Phase 4 close (decided 2026-12-05):** Phase 4 closed on the terms of
+  [PHASE4-EXIT.md](PHASE4-EXIT.md).
 - Not needed for Phase 4's exit: rejecting `--gaplimit=0` at startup
   (QK-0270, QK-0800), deferred to Phase 8; QK-0800's load of 2^31
   addresses is reproduced until then.

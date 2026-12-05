@@ -31,10 +31,11 @@ that questions arising later in working out ADR-0019 are settled in the
 phase that implements it. Phase 3 was closed on 2026-11-29, on the
 terms of its exit record ([PHASE3-EXIT.md](docs/PHASE3-EXIT.md)), which
 places the items it left open in Phases 4, 5 and 13. Phase 4, transaction
-construction and signing, has all exit clauses met and verified on four
-platforms ([PHASE4-EXIT.md](docs/PHASE4-EXIT.md), CI run `47481683786` at
-`ab69c4d`); closing the phase is the project owner's call. The Phase 4
-questions and slice ledger are in [PHASE4-QUESTIONS.md](docs/PHASE4-QUESTIONS.md).
+construction and signing, was closed on 2026-12-05 on the terms of its exit
+record ([PHASE4-EXIT.md](docs/PHASE4-EXIT.md), CI run `47481683786` at
+`ab69c4d`), carrying the deferred items listed in section 8 to Phases 5 to
+13; the Phase 4 questions and slice ledger are in
+[PHASE4-QUESTIONS.md](docs/PHASE4-QUESTIONS.md).
 
 ## What "drop-in" means
 

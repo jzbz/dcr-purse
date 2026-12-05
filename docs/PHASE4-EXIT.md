@@ -9,8 +9,11 @@ the upstream-test mapping, the benchmark run of record, the fuzz soak, the
 decisions recorded during Phase 4, the local and CI runs cited, and what is
 left to later phases.
 
-*Phase 4 is not closed by this record. Closing Phase 4 is the project
-owner's call, as it was for Phases 1, 2 and 3.*
+*Closed by the project owner on 2026-12-05, on the terms under "Verdict"
+below: every exit clause, ADR-0014's Phase 4 performance row, and Phase 4's
+pinning upkeep (`purse-txrules`, `purse-txauthor`) are held by the tests
+and runs cited, and what section 8 lists as carried stays carried to the
+phases named.*
 
 The code is `crates/purse-txrules`, `crates/purse-txauthor`, and Phase 4's
 slice of `crates/purse-wallet` (over `purse-udb` and `purse-store`), with
@@ -290,6 +293,7 @@ deferred to its named phase):
 | 2026-11-29 | OQ9 (a): Phase 4 ports `individualSplit` only; OQ10: `Lock` cancels armed unlock timeout in Phase 7 (QK-0137; reproduces Go until then); OQ12: `purse-txrules` pinned; `--watchlast` wraparound fixed as Rule 7 case (QK-0138, QK-0248) | `PHASE4-QUESTIONS.md`, `PARITY.md`, `QUIRKS.md` |
 | 2026-12-02 | Zero-value `sendtomultisig` output skipped in credits (QK-0797); `CreateMultisigTx` keeps Go's behaviour for `nrequired`, key count, negative and near-`i64::MAX` amounts while Phase 7 JSON-RPC rejects them (QK-0505, QK-0806, QK-0807, QK-0808); huge consolidation count keeps success (QK-0795); unsigned `individualSplit` writes its change row (QK-0272, built in `7ea297a`); OQ4 (b)'s `--watchlast` effect kept | `PHASE4-QUESTIONS.md`, `PARITY.md`, `QUIRKS.md`, brief Phase 4 & Phase 7 |
 | 2026-12-04 | ADR-0014 Phase 4 signing gate: `sign.tx_2` and `sign.tx_16` ≤ 1.15× Go (other five `sign.*` reported only); benchmark run of record on quiet `machine d1`; `purse-txauthor` fuzz soak before Phase 4 exit; D12 records `dcrd` and `dcrctl` as `release-v2.1.7` (`vspd` and `Decrediton` blank until Phases 9 and 12–13) | `PHASE4-QUESTIONS.md`, ADR-0014, `PARITY.md`, brief Phase 4 |
+| 2026-12-05 | Phase 4 closed on this record's terms | this record (opening note and "Verdict"), brief Phase 4 status, `PHASE4-QUESTIONS.md`, `PARITY.md`, `README.md`, `docs/adr/README.md` |
 
 Every deliberate divergence introduced in Phase 4 is documented under
 "Deliberate divergences from dcrwallet" in [PARITY.md](PARITY.md)
@@ -417,3 +421,11 @@ No Phase 4 question remains pending owner (rejecting `--gaplimit=0` at
 startup is deferred to Phase 8). Closing Phase 4 on these terms — carrying
 the items listed in section 8 to the phases named — is the project owner's
 call.
+
+**Closed (project owner, 2026-12-05).** Phase 4 is closed on these terms:
+each clause of the brief's Phase 4 exit, ADR-0014's Phase 4 performance
+row, and Phase 4's pinning upkeep (`purse-txrules` and `purse-txauthor`
+pinned) is held by the tests and runs named above, in the local run of
+record and in GitHub Actions run `47481683786` at `ab69c4d` (all 15 jobs
+green across Linux x86-64, Linux arm64, macOS, and Windows); and what
+section 8 lists as left or deferred stays carried to the phases named.

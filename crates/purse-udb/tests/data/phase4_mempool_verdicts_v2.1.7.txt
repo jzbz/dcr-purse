@@ -1,0 +1,42 @@
+# dcrd internal/mempool verdicts on the cases of phase4_mempool_cases.txt.
+#
+# Every line is the verdict of dcrd's TxPool at release-v2.1.7 (e07b56553d6d)
+# (internal/mempool's own test harness, run through tools/mempoolgen/run.sh)
+# on the case of the same name: a fresh pool on simnet with
+# MinRelayTxFee 1e4 atoms/kB, AcceptNonStd false, the treasury agenda as the
+# case says, the tip at the case's height, past median time 1767225600,
+# and the case's funding transactions as fake mined outputs;
+# ProcessTransaction(allowOrphan false, allowHighFees as the case says).
+# "funding-invalid": blockchain.CheckTransaction refused the case's funding
+# transaction "funding", so the transaction under test was not judged.
+# tools/mempoolgen/verdicts_export_test.go describes the fields.
+# cases-body-sha256: 049a836c677787f631e8faec51fc45ebce9a62e25e0369d507a756311e0b53b5
+# entries: 27
+# body-sha256: 7eb4cf4563715f1e22ea9c1c8385bf62d15a18d1a8004ca21fa91e845726ac44
+{"name":"plain-send-single-change","hash":"6daf65e8e5d2b25214bcd9a56eb885c9ed3a406b164359a4041052170d1ae476","verdict":"accepted"}
+{"name":"plain-send-multi-input","hash":"7e658fb156941fc78931ed05196ee0391747aa74dff96037b49b196836cdc2df","verdict":"accepted"}
+{"name":"plain-send-multi-output","hash":"0f3a57f222f28d65ae4f7e5317ba32c1b08b092dde51c0ae91f8a5ce178aa419","verdict":"accepted"}
+{"name":"plain-send-null-data","hash":"bfd640d717b73ca876ddeba63893e80dbad304c471ad8da5c72ade0951a894a6","verdict":"accepted"}
+{"name":"plain-send-imported-key","hash":"7a9cab449c1a9ba910e32311857fcad189eb4f4f3a38a2974c784dd12d913002","verdict":"accepted"}
+{"name":"plain-send-locked-skip","hash":"2221d2a9dd2931eb88086fb84e3b595fe323be444552d1eaab0dc9bea953abd2","verdict":"accepted"}
+{"name":"plain-send-higher-fee","hash":"54d8b82e3beefd9adbcb69f5389d3cfa57fd31e3ab9816c7cbc9602058bfca6a","verdict":"accepted"}
+{"name":"no-change-exact","hash":"42f9426615049129179a41e54691bde62c8d224515d43035d3b781b002fd7dc1","verdict":"accepted"}
+{"name":"no-change-dust-absorbed","hash":"f376060a8a1bacea54cdfc062cf21bf52deae52a9a13d8b533fb9e06c1282552","verdict":"accepted"}
+{"name":"dust-edge-output-at-threshold","hash":"858f2331694cabcba430034007607332ad4c1ec5ed1c70d8195889cad5bcb0e1","verdict":"accepted"}
+{"name":"dust-edge-change-at-threshold","hash":"0a6b59d9c0f2ec397349584908de2ed215c044622efb0c97c811998e392da456","verdict":"accepted"}
+{"name":"dust-edge-change-one-below","hash":"428071abb822b0ea01afb334502420d018b6795af22b7130a63b78555d409eb4","verdict":"accepted"}
+{"name":"dust-edge-100k-output-at-threshold","hash":"573b75622025c7432d802a0aac7faf9b5e27e3637cb4b0e03a00c9dd7bc0191d","verdict":"accepted"}
+{"name":"high-fee-below-guard","hash":"61949fa8b9a18cea926e97dd96355c7655a24bbdd6d67e688e651d3d5cd20dbc","verdict":"accepted"}
+{"name":"high-fee-guard-allowed","hash":"c062b89243eadad04871b1d3d4c5f778a9517a2d0c1c94351feeee0188438922","verdict":"accepted"}
+{"name":"multisig-send-1of2","hash":"755f5b908187b3b5f10515afefa0c82e60db2b8b3f95e1e71d84d41d7bcce255","verdict":"accepted"}
+{"name":"multisig-send-2of3","hash":"aae90bc04aa0ec215fdda74c788cf85c49c645d6b781fdc7748a5ed79b08bf47","verdict":"accepted"}
+{"name":"multisig-redeem-1of2","hash":"e7b36df32c48388dc0cb337dbd43c06a3dc453ca453dc43b5d375caba7324037","verdict":"accepted"}
+{"name":"sweep-all-unsigned-then-signed","hash":"67235806dabfc18e2da5199b15dfbcb0376284dd71276d5ab611a63f05ec7340","verdict":"accepted"}
+{"name":"sweep-exact-all-to-recipient","hash":"c698690fbd3bd8213bc817146c0928816d26d802f8842531c55d6220ec0cf51e","verdict":"accepted"}
+{"name":"treasury-add-with-change","hash":"347e6af123e28333dcacb4bda4fddde4f1ceccb09622e7d23c2665738f7f4300","verdict":"accepted"}
+{"name":"treasury-add-no-change","hash":"56a721a1b1b32ed506965722ca79e4556f8b77182cb9ebada049ae4315b66ae9","verdict":"accepted"}
+{"name":"consolidation-default-change","hash":"ede3566ae88e1483ae470684cbb62dd4f6fb3ad2fc24534bc3264a901a5f7986","verdict":"accepted"}
+{"name":"consolidation-to-address-capped","hash":"41ddc9def0a908888b08aa514901fad66d5b2d7fe6691ff691931369d625b565","verdict":"accepted"}
+{"name":"split-signed-with-change","hash":"bae5ac67658b9ab2468a380427a9fff65cd43ae0e5d2c49093269cbdbfd67e8b","verdict":"accepted"}
+{"name":"split-signed-no-change","hash":"7ceaa0c27324f8e02e712adbd81e595669de5181e0a9d74d1e98eda3228eba51","verdict":"accepted"}
+{"name":"split-unsigned-then-signed","hash":"5b8f9b48e4689494b916be6ff6a8ed373378e1f372c160221cf50c5be17777b3","verdict":"accepted"}

@@ -231,7 +231,7 @@ func purseVerdictFor(c *purseCase) (*purseVerdict, error) {
 // purseAbout is the verdict file's description, wrapped at 78 columns.
 const purseAbout = `# dcrd internal/mempool verdicts on the cases of %s.
 #
-# Every line is the verdict of dcrd's TxPool at commit 46e9df48109a
+# Every line is the verdict of dcrd's TxPool at %s
 # (internal/mempool's own test harness, run through tools/mempoolgen/run.sh)
 # on the case of the same name: a fresh pool on simnet with
 # MinRelayTxFee 1e4 atoms/kB, AcceptNonStd false, the treasury agenda as the
@@ -288,8 +288,12 @@ func TestPurseMempoolVerdicts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	rev := os.Getenv("PURSE_MEMPOOL_REV")
+	if rev == "" {
+		rev = "commit 46e9df48109a"
+	}
 	w := bufio.NewWriter(f)
-	fmt.Fprintf(w, purseAbout, filepath.Base(in), int64(purseMedianTime))
+	fmt.Fprintf(w, purseAbout, filepath.Base(in), rev, int64(purseMedianTime))
 	fmt.Fprintf(w, "# cases-body-sha256: %s\n", bodyHash)
 	fmt.Fprintf(w, "# entries: %d\n", len(lines))
 	fmt.Fprintf(w, "# body-sha256: %s\n", verdictHash)

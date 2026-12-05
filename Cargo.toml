@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# cargo-fuzz targets and the decision spikes: workspaces of their own.
-exclude = ["fuzz", "spikes"]
+# cargo-fuzz targets, decision spikes, and the dcroxide-mempool acceptance
+# harness: workspaces of their own.
+exclude = ["fuzz", "spikes", "tools/mempool-dcroxide"]
 
 [workspace.package]
 version = "0.1.0"

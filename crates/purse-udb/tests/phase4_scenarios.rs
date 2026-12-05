@@ -80,6 +80,12 @@ use support::{data_dir, runner, scratch};
 /// The frozen mempool case file for P11b (in `tests/data`).
 const CASES_FILE: &str = "phase4_mempool_cases.txt";
 
+/// Frozen `dcrd` mempool verdicts at `46e9df48109a` (in `tests/data`).
+const VERDICTS_46E9DF48_FILE: &str = "phase4_mempool_verdicts_46e9df48.txt";
+
+/// Frozen `dcrd` mempool verdicts at `release-v2.1.7` (in `tests/data`).
+const VERDICTS_V217_FILE: &str = "phase4_mempool_verdicts_v2.1.7.txt";
+
 /// Fixed Unix timestamp matching `tools/mempoolgen`'s `purseMedianTime`
 /// (2026-01-01T00:00:00Z).
 const CLOCK: i64 = 1_767_225_600;
@@ -1987,5 +1993,145 @@ fn regenerate_phase4_mempool_cases() {
         path.display(),
         cases.len(),
         scenarios().len()
+    );
+}
+
+/// Returns the non-comment, non-empty body lines and their SHA-256 hex digest,
+/// matching `tools/mempoolgen/verdicts_export_test.go`'s `purseBody`.
+fn vector_body(text: &str) -> (Vec<&str>, String) {
+    let mut lines = Vec::new();
+    let mut hasher = Sha256::new();
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        lines.push(line);
+        hasher.update(line.as_bytes());
+        hasher.update(b"\n");
+    }
+    (lines, hex(&hasher.finalize()))
+}
+
+/// Returns the trimmed value of the first comment line starting with `key`.
+fn vector_header<'a>(text: &'a str, key: &str) -> &'a str {
+    text.lines()
+        .find_map(|line| line.strip_prefix(key))
+        .map(str::trim)
+        .unwrap_or_else(|| panic!("missing header {key:?}"))
+}
+
+/// Checks that both frozen `dcrd` mempool verdict files (`46e9df48109a` and
+/// `release-v2.1.7`) match `phase4_mempool_cases.txt` (cases body digest,
+/// entry count, body digest, case order, dcrd transaction hash) and that
+/// every one of the 27 produced transactions is `"accepted"`.
+#[test]
+fn phase4_mempool_verdicts_all_accepted() {
+    let cases_text = std::fs::read_to_string(data_dir().join(CASES_FILE))
+        .unwrap_or_else(|e| panic!("read {CASES_FILE}: {e}"));
+    let (case_lines, cases_hash) = vector_body(&cases_text);
+    assert_eq!(case_lines.len(), 27, "pinned produced transaction count");
+    assert_eq!(
+        vector_header(&cases_text, "# body-sha256:"),
+        cases_hash,
+        "{CASES_FILE}: body-sha256"
+    );
+
+    let cases: Vec<Value> = case_lines
+        .iter()
+        .map(|l| serde_json::from_str(l).expect("case json"))
+        .collect();
+
+    for (verdicts_file, rev_tag) in [
+        (VERDICTS_46E9DF48_FILE, "commit 46e9df48109a"),
+        (VERDICTS_V217_FILE, "release-v2.1.7 (e07b56553d6d)"),
+    ] {
+        let verdicts_text = std::fs::read_to_string(data_dir().join(verdicts_file))
+            .unwrap_or_else(|e| panic!("read {verdicts_file}: {e}"));
+        assert!(
+            verdicts_text.contains(rev_tag),
+            "{verdicts_file}: header must name {rev_tag:?}"
+        );
+        assert_eq!(
+            vector_header(&verdicts_text, "# cases-body-sha256:"),
+            cases_hash,
+            "{verdicts_file}: cases-body-sha256 mismatch"
+        );
+        let (verdict_lines, verdicts_hash) = vector_body(&verdicts_text);
+        assert_eq!(
+            vector_header(&verdicts_text, "# entries:"),
+            verdict_lines.len().to_string(),
+            "{verdicts_file}: entries header"
+        );
+        assert_eq!(
+            vector_header(&verdicts_text, "# body-sha256:"),
+            verdicts_hash,
+            "{verdicts_file}: body-sha256"
+        );
+        assert_eq!(
+            verdict_lines.len(),
+            cases.len(),
+            "{verdicts_file}: one verdict per case"
+        );
+        for (c, vline) in cases.iter().zip(&verdict_lines) {
+            let v: Value = serde_json::from_str(vline).expect("verdict json");
+            assert_eq!(v["name"], c["name"], "{verdicts_file}: order mismatch");
+            let (tx, _) = MsgTx::from_bytes(&unhex(c["tx"].as_str().expect("tx"))).expect("tx");
+            assert_eq!(
+                v["hash"].as_str(),
+                Some(tx.tx_hash().to_string().as_str()),
+                "{verdicts_file}: dcrd hash for {}",
+                c["name"]
+            );
+            assert_eq!(
+                v["verdict"].as_str(),
+                Some("accepted"),
+                "{verdicts_file}: case {} was not accepted: {v}",
+                c["name"]
+            );
+        }
+        eprintln!(
+            "{verdicts_file}: all {} Phase 4 transactions accepted ({rev_tag})",
+            cases.len()
+        );
+    }
+}
+
+fn reproduce_dcrd_verdicts(env_var: &str, verdicts_file: &str, label: &str) {
+    let dcrd = std::env::var_os(env_var).unwrap_or_else(|| {
+        panic!("set {env_var} to a dcrd tree at {label} (tools/mempoolgen/fetch.sh)")
+    });
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(verdicts_file);
+    let status = std::process::Command::new("sh")
+        .arg(root.join("tools/mempoolgen/run.sh"))
+        .arg(dcrd)
+        .arg(data_dir().join(CASES_FILE))
+        .arg(&out)
+        .status()
+        .expect("run tools/mempoolgen/run.sh");
+    assert!(status.success(), "run.sh ({label}): {status}");
+    let fresh = std::fs::read_to_string(&out).expect("read fresh verdicts");
+    let frozen = std::fs::read_to_string(data_dir().join(verdicts_file))
+        .unwrap_or_else(|e| panic!("read {verdicts_file}: {e}"));
+    assert_eq!(
+        fresh, frozen,
+        "run.sh ({label}) verdicts differ from tests/data/{verdicts_file}"
+    );
+    eprintln!("{verdicts_file}: reproduced byte-for-byte by run.sh ({label})");
+}
+
+#[test]
+#[ignore = "needs Go and a dcrd tree at 46e9df48109a in PURSE_MEMPOOL_DCRD"]
+fn phase4_mempool_verdicts_46e9df48_reproduce() {
+    reproduce_dcrd_verdicts("PURSE_MEMPOOL_DCRD", VERDICTS_46E9DF48_FILE, "46e9df48109a");
+}
+
+#[test]
+#[ignore = "needs Go and a dcrd tree at release-v2.1.7 in PURSE_MEMPOOL_DCRD_V217"]
+fn phase4_mempool_verdicts_v2_1_7_reproduce() {
+    reproduce_dcrd_verdicts(
+        "PURSE_MEMPOOL_DCRD_V217",
+        VERDICTS_V217_FILE,
+        "release-v2.1.7",
     );
 }

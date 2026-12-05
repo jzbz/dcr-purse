@@ -31,6 +31,10 @@ jobs:
       # fuzz/ is a workspace of its own; resolving it with --locked fails
       # when its lock has fallen behind its manifest.
       - run: cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
+      # tools/mempool-dcroxide is a workspace of its own (OQ3 (a)); keep it
+      # formatted, lint-clean and lockfile-pinned.
+      - run: cargo fmt --manifest-path tools/mempool-dcroxide/Cargo.toml --all -- --check
+      - run: cargo clippy --all-targets --locked --manifest-path tools/mempool-dcroxide/Cargo.toml -- -D warnings
 
   test:
     name: test (${{ matrix.os }})
@@ -53,6 +57,7 @@ jobs:
           cache-dependency-path: tools/oracle/go.sum
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked --no-fail-fast
+      - run: cargo test --locked --manifest-path tools/mempool-dcroxide/Cargo.toml --no-fail-fast
 
   test-wrapping:
     name: test (overflow checks off, as release ships)
@@ -69,6 +74,7 @@ jobs:
           cache-dependency-path: tools/oracle/go.sum
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked --no-fail-fast
+      - run: cargo test --locked --manifest-path tools/mempool-dcroxide/Cargo.toml --no-fail-fast
 
   oracle:
     name: go vet and go test (tools/oracle)

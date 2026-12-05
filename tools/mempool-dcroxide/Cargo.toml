@@ -1,0 +1,37 @@
+[package]
+name = "purse-mempool-dcroxide"
+description = "In-process dcroxide-mempool acceptance harness for dcr-purse transaction corpora (OQ3 (a))"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.100.0"
+license = "ISC"
+
+# A workspace of its own (excluded by the root manifest, as fuzz/ is):
+# dcroxide-mempool pulls in dcroxide-blockchain, dcroxide-mining and their
+# transitive dependencies, which dcr-purse does not ship (ADR-0006 rule 5,
+# PHASE4-QUESTIONS.md OQ3 (a)).  Every dcroxide crate names the root
+# workspace's pinned rev and moves with it.
+[workspace]
+
+[dependencies]
+dcroxide-blockchain = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
+dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
+dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
+dcroxide-mempool = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
+dcroxide-stake = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa", default-features = false }
+dcroxide-standalone = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
+dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
+dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
+serde_json = "1"
+sha2 = { version = "0.11", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev.package."*"]
+opt-level = 3

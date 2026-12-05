@@ -268,9 +268,21 @@ var RepoTable = Table{
 		{
 			Crate: "purse-udb", Files: []string{"phase4_mempool_cases.txt"},
 			Kind: KindGoGenerated, Commands: []string{"oprunner"},
-			Regenerate: "PURSE_UDB_REGEN=1 PURSE_REQUIRE_ORACLE=1 cargo test -p purse-udb --test phase4_scenarios -- --ignored regenerate_phase4_mempool_cases",
+			Regenerate: "PURSE_UDB_REGEN=1 PURSE_REQUIRE_ORACLE=1 cargo test -p purse-udb --test phase4_scenarios -- --ignored regenerate_phase4_mempool_cases, then regenerate phase4_mempool_verdicts_46e9df48.txt and phase4_mempool_verdicts_v2.1.7.txt",
 			PinCheck:   "crates/purse-udb/tests/phase4_scenarios.rs `phase4_mempool_cases_match_scenarios`",
-			Note:       "Phase 4 exit scenario corpus (35 simnet scenarios, 27 produced transactions and 8 failed sends across all 10 classes), verified byte-identical between Go oprunner and dcr-purse with pre- and post-scenario exports equal; formatted for tools/mempoolgen and dcroxide-mempool (P11b)",
+			Note:       "Phase 4 exit scenario corpus (35 simnet scenarios, 27 produced transactions and 8 failed sends across all 10 classes), verified byte-identical between Go oprunner and dcr-purse with pre- and post-scenario exports equal; judged by tools/mempoolgen and tools/mempool-dcroxide (P11b)",
+		},
+		{
+			Crate: "purse-udb", Files: []string{"phase4_mempool_verdicts_46e9df48.txt"},
+			Kind: KindGoGenerated, Commands: []string{"oprunner"},
+			Regenerate: "tools/mempoolgen/run.sh <dcrd tree at 46e9df48109a> crates/purse-udb/tests/data/phase4_mempool_cases.txt crates/purse-udb/tests/data/phase4_mempool_verdicts_46e9df48.txt, after phase4_mempool_cases.txt",
+			Note:       "dcrd's mempool verdicts at dcrd commit 46e9df48109a on phase4_mempool_cases.txt (27 of 27 accepted), written through tools/mempoolgen rather than by the oracle; listed with oprunner because it moves whenever phase4_mempool_cases.txt does",
+		},
+		{
+			Crate: "purse-udb", Files: []string{"phase4_mempool_verdicts_v2.1.7.txt"},
+			Kind: KindGoGenerated, Commands: []string{"oprunner"},
+			Regenerate: "tools/mempoolgen/run.sh <dcrd tree at release-v2.1.7> crates/purse-udb/tests/data/phase4_mempool_cases.txt crates/purse-udb/tests/data/phase4_mempool_verdicts_v2.1.7.txt, after phase4_mempool_cases.txt",
+			Note:       "dcrd's mempool verdicts at D12 acceptance release release-v2.1.7 (e07b56553d6d, module v1.10.9) on phase4_mempool_cases.txt (27 of 27 accepted), written through tools/mempoolgen rather than by the oracle; listed with oprunner because it moves whenever phase4_mempool_cases.txt does",
 		},
 		{
 			Crate: "purse-udb", Files: []string{"wallet_lines.txt"},

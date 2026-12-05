@@ -28,7 +28,10 @@ dcroxide-txscript.workspace = true
 # already in the graph through purse-wallet.
 dcroxide-chainhash.workspace = true
 dcroxide-wire.workspace = true
+purse-errors.workspace = true
 purse-store = { path = "../purse-store" }
+purse-txauthor.workspace = true
+purse-txrules.workspace = true
 purse-wallet = { path = "../purse-wallet" }
 # HMAC-SHA512 on its own, the same releases purse-hdkeychain derives with;
 # SHA-256 for the digests the two sides cross-check.

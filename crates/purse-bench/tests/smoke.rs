@@ -44,7 +44,7 @@ fn smoke_session_agrees_with_go() {
     let rust_out = report::parse(&rust_run, Side::Rust).expect("parse rust");
     assert!(rust_out.skips.is_empty(), "{:?}", rust_out.skips);
     let rust_names: Vec<&str> = rust_out.results.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(rust_names.len(), 32, "{rust_names:?}");
+    assert_eq!(rust_names.len(), 37, "{rust_names:?}");
     for (name, _) in &go_out.results {
         assert!(rust_names.contains(&name.as_str()), "{name}");
     }
@@ -112,6 +112,37 @@ fn smoke_session_agrees_with_go() {
             .map(String::as_str),
         Some("true")
     );
+
+    // The transaction-creation workloads: same fixture digests, deterministic
+    // byte-identical end-to-end SendOutputs and SendOutputsToTreasury digests,
+    // unsigned summaries, and published transaction shapes.
+    let multi_n = purse_bench::workloads::createtx_multi_inputs(true);
+    let send_multi = format!("createtx.send_{multi_n}");
+    for name in [
+        "createtx.unsigned_1",
+        "createtx.unsigned_all",
+        "createtx.send_1",
+        send_multi.as_str(),
+        "createtx.send_treasury",
+    ] {
+        assert!(rust_names.contains(&name), "missing {name}");
+    }
+    let createtx_checks = [
+        "createtx.addresses_sha256".to_owned(),
+        "createtx.funding_sha256".to_owned(),
+        "createtx.send_exact_sha256".to_owned(),
+        "createtx.send_treasury_exact_sha256".to_owned(),
+        "createtx.unsigned_1_summary".to_owned(),
+        "createtx.unsigned_all_summary".to_owned(),
+        "createtx.send_1_shape".to_owned(),
+        format!("{send_multi}_shape"),
+        "createtx.send_treasury_shape".to_owned(),
+    ];
+    for name in &createtx_checks {
+        let rust = rust_out.checks.get(name);
+        assert!(rust.is_some(), "no CHECK {name} on the Rust side");
+        assert_eq!(rust, go_out.checks.get(name), "{name}");
+    }
 
     if std::env::var_os("PURSE_REQUIRE_ORACLE").is_some() {
         let version = go_out

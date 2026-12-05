@@ -60,10 +60,15 @@
 //! | `kdf.argon2id_t1`, `kdf.argon2id_t4` (once) | an account passphrase's Argon2id at dcrwallet's cost (time 1, 256 MiB), 1 and 4 lanes | — |
 //! | `dcrutil.amount_string` | `Amount`'s string form, amounts of every magnitude | — |
 //! | `mix.roots_20`, `mix.roots_64`, `mix.roots_512` (once) | the mixing root solver at three degrees | — |
-//! | `sign.tx_1`, `sign.tx_2`, `sign.tx_16` | `SignTransaction` of a transaction spending 1, 2 or 16 P2PKH outputs the wallet holds, `SigHashAll`, keys from the address manager and previous scripts from the store | — (Phase 4's signing clause, ≤ 1.15× Go, not judged by the driver) |
+//! | `sign.tx_1`, `sign.tx_2`, `sign.tx_16` | `SignTransaction` of a transaction spending 1, 2 or 16 P2PKH outputs the wallet holds, `SigHashAll`, keys from the address manager and previous scripts from the store | — (Phase 4's signing clause: `sign.tx_2` and `sign.tx_16` gated at ≤ 1.15× Go; `sign.tx_1` reported only) |
 //! | `sign.create_signature` | `CreateSignature` of one input of the two-input transaction | — |
 //! | `sign.hashes_4` | `SignHashes` of four 32-byte hashes | — |
 //! | `sign.message`, `sign.verify_message` | `SignMessage` and `VerifyMessage` of a 44-byte message | — |
+//! | `createtx.unsigned_1` | `NewUnsignedTransaction` (`Default`) selecting 1 input from a 200-UTXO pool, fixed caller change source (no DB write) | — (Phase 4's `createtx` clause, not judged by the driver) |
+//! | `createtx.unsigned_all` | `NewUnsignedTransaction` (`All`) sweeping 16 UTXOs, fixed caller change source (no DB write) | — |
+//! | `createtx.send_1` | end-to-end `SendOutputs` selecting 1 input from 200 UTXOs (selection, change derivation, signing, script validation, durable disk record, publish) | — (Phase 4's `createtx` clause: no slower than Go) |
+//! | `createtx.send_16` | end-to-end `SendOutputs` selecting all 16 inputs from a 16-UTXO wallet (selection, change derivation, 16-input signing and validation, durable disk record, publish) | — (Phase 4's `createtx` clause: no slower than Go) |
+//! | `createtx.send_treasury` | end-to-end `SendOutputsToTreasury` (v3 `OP_TADD` + treasury change) selecting 1 input from 200 UTXOs | — (Phase 4's `createtx` clause: no slower than Go) |
 //!
 //! The base58 workloads (`crypto.base58check_*` and the two `hd.*xpub*`)
 //! take a different string, or the input of a different string, on every
@@ -95,12 +100,29 @@
 //! both sides, so any divergence in what either side signs, or how, fails
 //! the session. The directory is removed at the end.
 //!
+//! The transaction-creation workloads (`createtx.*`, ADR-0014's Phase 4 row,
+//! slice P12b) likewise run `purse-wallet` against dcrwallet's upstream wallet
+//! package on three simnet wallets created from the bytes 0 to 31 in a
+//! temporary directory on disk (redb here, bbolt through the bdb driver there)
+//! with an in-memory no-op `NetworkBackend` and `RelayFee = 1e4` atoms/kB:
+//! a 200-UTXO pool wallet (`createtx.unsigned_1`, `createtx.send_1`,
+//! `createtx.send_treasury`), a 16-UTXO wallet (`createtx.unsigned_all`,
+//! `createtx.send_16`), and a 1-UTXO wallet for deterministic end-to-end
+//! cross-checks (`createtx.send_exact_sha256` for an exact-fee no-change
+//! `SendOutputs` and `createtx.send_treasury_exact_sha256` for
+//! `SendOutputsToTreasury`, whose change position is not randomized, proving
+//! byte-identical end-to-end signed transactions between Go and Rust). Each
+//! `SendOutputs` and `SendOutputsToTreasury` timed call is followed outside
+//! the timed interval by `AbandonTransaction`, so every call sees the exact
+//! same UTXO count and database size regardless of calibration iterations.
+//!
 //! Smoke mode reduces 20,000 addresses to 200, the extended keys the
 //! `hd.*xpub*` workloads cycle through to 256 (the 16,384 addresses of the
 //! base58check workloads are not reduced), scrypt's N to 1024, Argon2id's
-//! memory to 1 MiB, the solver's degrees to 4, 8 and 32, and the signing
+//! memory to 1 MiB, the solver's degrees to 4, 8 and 32, the signing
 //! workloads' 16 inputs (and addresses and funding transactions) to 4
-//! (`sign.tx_4`).
+//! (`sign.tx_4`), and the `createtx.*` pool from 200 to 32 UTXOs and 16
+//! inputs to 4 (`createtx.send_4`).
 //!
 //! # Output
 //!

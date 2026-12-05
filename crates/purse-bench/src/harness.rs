@@ -152,6 +152,57 @@ impl<W: Write> Harness<W> {
         self.report(name, &v, 1);
     }
 
+    /// Times `op()` when each operation mutates state that `teardown(t)` must
+    /// restore outside the timed interval: warms up and calibrates `iters`
+    /// as [`bench`](Self::bench) does (1 op in smoke mode), then runs `reps`
+    /// repetitions of `iters` operations, summing only the elapsed time of
+    /// `op()`.
+    pub fn bench_with_teardown<T>(
+        &mut self,
+        name: &str,
+        mut op: impl FnMut() -> (T, u64),
+        mut teardown: impl FnMut(T),
+    ) {
+        if !self.selected(name) {
+            return;
+        }
+        let mut run_one = |sink: &mut u64| -> f64 {
+            let start = Instant::now();
+            let (st, x) = black_box(op());
+            let dt = start.elapsed().as_nanos() as f64;
+            *sink ^= x;
+            teardown(st);
+            dt
+        };
+        let mut iters = 1u64;
+        if self.cfg.smoke {
+            run_one(&mut self.sink);
+        } else {
+            let mut n = 1u64;
+            let mut t;
+            loop {
+                t = 0.0;
+                for _ in 0..n {
+                    t += run_one(&mut self.sink);
+                }
+                if t >= 25e6 || n >= 1 << 40 {
+                    break;
+                }
+                n *= 2;
+            }
+            iters = ((self.cfg.ms * 1e6) / (t / n as f64)).max(1.0) as u64;
+        }
+        let mut v = Vec::with_capacity(self.cfg.reps);
+        for _ in 0..self.cfg.reps {
+            let mut total = 0.0;
+            for _ in 0..iters {
+                total += run_one(&mut self.sink);
+            }
+            v.push(total / iters as f64);
+        }
+        self.report(name, &v, iters);
+    }
+
     fn report(&mut self, name: &str, v: &[f64], iters: u64) {
         let mut s = v.to_vec();
         s.sort_by(f64::total_cmp);

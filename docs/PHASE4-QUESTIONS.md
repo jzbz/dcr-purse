@@ -755,15 +755,16 @@ Built, each with the commit that added it:
 | P9 | `individualSplit`; unsigned split change-row fix (QK-0272) | `f16125e`; `7ea297a` |
 | P10 | Phase 4 exit scenario corpus (35 simnet scenarios, 27 produced txs, 8 failed sends) and `phase4_mempool_cases.txt` | `ebfb69f` |
 | P11a | the dcrd mempool harness and its first verdicts | `3a227a8` |
-| P11b | mempool acceptance run: all 27 Phase 4 txs accepted by `dcrd 46e9df48109a`, `dcrd release-v2.1.7`, and `dcroxide-mempool` (`tools/mempool-dcroxide`, CI-wired) | built 2026-12-04 |
+| P11b | mempool acceptance run: all 27 Phase 4 txs accepted by `dcrd 46e9df48109a`, `dcrd release-v2.1.7`, and `dcroxide-mempool` (`tools/mempool-dcroxide`, CI-wired) | `1e22aed` |
 | P12a | the signing workloads of `purse-bench`, not measured | `f22b082` |
+| P12b | the `createtx.*` workloads of `purse-bench` and `tools/oracle/cmd/bench`, not measured | built 2026-12-04 |
 
 Remains (as of 2026-12-04):
 
-- P12b, the `createtx` workloads of `purse-bench`, which ADR-0014's Phase 4
-  row needs before it can be measured. Nothing depends on it but the run
-  of record.
-- P13: what is left of it is the `purse-txauthor` fuzz soak, after which
+- The ADR-0014 Phase 4 benchmark run of record (`sign.*` and `createtx.*` on
+  the quiet desktop, `machine d1`, waiting for the owner's go-ahead).
+- P13: what is left of it is the `purse-txauthor` fuzz soak (2–4 hours or
+  overnight on the desktop, waiting for the owner's go-ahead), after which
   its PARITY.md row can move to pinned. `purse-txrules` is pinned since
   2026-11-29 (OQ12).
 - The Phase 4 exit record, as for the phases before it.

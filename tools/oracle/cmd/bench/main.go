@@ -146,6 +146,54 @@ func benchOnce(name string, f func() uint64) {
 	report(name, v, 1)
 }
 
+// benchWithTeardown times op when each operation mutates state that
+// teardown must restore outside the timed interval: warms up and calibrates
+// iters as bench does (1 op in smoke mode), then runs cfg.reps repetitions
+// of iters operations, summing only the elapsed time of op.
+func benchWithTeardown[T any](name string, op func() (T, uint64), teardown func(T)) {
+	if !selected(name) {
+		return
+	}
+	runOne := func() float64 {
+		s := time.Now()
+		st, x := op()
+		dt := float64(time.Since(s).Nanoseconds())
+		sink ^= x
+		teardown(st)
+		return dt
+	}
+	iters := uint64(1)
+	if cfg.smoke {
+		runOne()
+	} else {
+		n := uint64(1)
+		var t float64
+		for {
+			t = 0
+			for i := uint64(0); i < n; i++ {
+				t += runOne()
+			}
+			if t >= 25e6 || n >= 1<<40 {
+				break
+			}
+			n *= 2
+		}
+		iters = uint64(cfg.ms * 1e6 / (t / float64(n)))
+		if iters < 1 {
+			iters = 1
+		}
+	}
+	v := make([]float64, 0, cfg.reps)
+	for r := 0; r < cfg.reps; r++ {
+		var total float64
+		for i := uint64(0); i < iters; i++ {
+			total += runOne()
+		}
+		v = append(v, total/float64(iters))
+	}
+	report(name, v, iters)
+}
+
 func report(name string, v []float64, iters uint64) {
 	s := append([]float64(nil), v...)
 	sort.Float64s(s)
@@ -276,6 +324,7 @@ func main() {
 	amounts()
 	mix()
 	signWorkloads()
+	createtxWorkloads()
 	meta("sink", sink&1)
 }
 

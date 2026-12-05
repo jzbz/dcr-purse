@@ -10,20 +10,30 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
-use dcroxide_txscript::SIG_HASH_ALL;
 use dcroxide_txscript::stdaddr::{self, Address};
-use dcroxide_wire::{MsgTx, OutPoint, TxIn, TxOut};
+use dcroxide_txscript::{OP_TADD, SIG_HASH_ALL};
+use dcroxide_wire::{MsgBlock, MsgTx, OutPoint, TxIn, TxOut};
 use hmac::{Hmac, KeyInit, Mac};
 use purse_dcrutil::Amount;
 use purse_dcrutil::wif::Wif;
+use purse_errors::AnyError;
 use purse_hdkeychain::{ExtendedKey, HARDENED_KEY_START, HdVersions};
 use purse_snacl::{Argon2idParams, CryptoKey, Limits, OsRandom, RandomSourceError, SecretKey};
 use purse_testutil::{SplitMix64, hex};
-use purse_wallet::{Ctx, GapPolicy, PrevScripts, Wallet, verify_message};
+use purse_txauthor::ChangeSource;
+use purse_txrules::fee_for_serialize_size;
+use purse_txrules::txsizes::{
+    P2PKH_PK_SCRIPT_SIZE, REDEEM_P2PKH_SIG_SCRIPT_SIZE, estimate_serialize_size,
+};
+use purse_wallet::{
+    Cancel, Ctx, FilterProof, GapPolicy, MixMessage, NetworkBackend, OutputSelectionAlgorithm,
+    PrevScripts, ProcessRandom, RescanSave, Wallet, verify_message,
+};
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::harness::Harness;
@@ -98,6 +108,7 @@ pub fn run_all<W: Write>(h: &mut Harness<W>) {
     amounts(h);
     mix(h);
     sign(h);
+    createtx(h);
 }
 
 /// SHA-256 over the lines, each followed by a newline, in hex.
@@ -844,6 +855,585 @@ fn sign<W: Write>(bench: &mut Harness<W>) {
         x
     });
     drop(wallet);
+    drop(dir);
+}
+
+const CREATETX_RELAY_FEE: Amount = Amount(10_000);
+const CREATETX_POOL_VALUE: i64 = 1_000_000_000;
+const CREATETX_MULTI_VALUE: i64 = 100_000_000;
+const CREATETX_PAY_AMOUNT: i64 = 100_000;
+const CREATETX_ALL_PAY_AMOUNT: i64 = 50_000_000;
+
+/// The number of unspent outputs in the `createtx.*` UTXO pool (32 in smoke
+/// mode, 200 in measure mode).
+pub fn createtx_pool_size(smoke: bool) -> usize {
+    if smoke { 32 } else { 200 }
+}
+
+/// The input count for `createtx.unsigned_all` and `createtx.send_<N>`
+/// (4 in smoke mode, 16 in measure mode).
+pub fn createtx_multi_inputs(smoke: bool) -> usize {
+    if smoke { 4 } else { 16 }
+}
+
+/// Fixed P2PKH change source so `NewUnsignedTransaction` writes nothing to
+/// the database across calibrated repetitions.
+struct FixedChangeSource {
+    script: Vec<u8>,
+}
+
+impl ChangeSource for FixedChangeSource {
+    fn script(&mut self) -> Result<(Vec<u8>, u16), AnyError> {
+        Ok((self.script.clone(), 0))
+    }
+
+    fn script_size(&self) -> i64 {
+        self.script.len() as i64
+    }
+}
+
+/// Minimal in-memory `NetworkBackend` for `createtx.*`: `publish_transactions`
+/// and `load_tx_filter` succeed without I/O, and `capture` can be enabled
+/// outside timed loops to inspect the published transaction bytes.
+struct BenchBackend {
+    capture: AtomicBool,
+    last: Mutex<Option<MsgTx>>,
+}
+
+impl BenchBackend {
+    fn new(capture: bool) -> Arc<Self> {
+        Arc::new(Self {
+            capture: AtomicBool::new(capture),
+            last: Mutex::new(None),
+        })
+    }
+
+    fn set_capture(&self, on: bool) {
+        self.capture.store(on, Ordering::Relaxed);
+        if !on {
+            *self.last.lock().expect("last") = None;
+        }
+    }
+
+    fn take_last(&self) -> Option<MsgTx> {
+        self.last.lock().expect("last").take()
+    }
+}
+
+impl NetworkBackend for BenchBackend {
+    fn blocks(&self, _ctx: &Ctx, _block_hashes: &[Hash]) -> Result<Vec<MsgBlock>, AnyError> {
+        unreachable!("createtx bench backend: unexpected blocks call")
+    }
+
+    fn cfilters_v2(
+        &self,
+        _ctx: &Ctx,
+        _block_hashes: &[Hash],
+    ) -> Result<Vec<FilterProof>, AnyError> {
+        unreachable!("createtx bench backend: unexpected cfilters_v2 call")
+    }
+
+    fn publish_transactions(&self, _ctx: &Ctx, txs: &[MsgTx]) -> Result<(), AnyError> {
+        if self.capture.load(Ordering::Relaxed)
+            && let Some(last) = txs.last()
+        {
+            *self.last.lock().expect("last") = Some(last.clone());
+        }
+        Ok(())
+    }
+
+    fn publish_mix_messages(&self, _ctx: &Ctx, _msgs: &[MixMessage]) -> Result<(), AnyError> {
+        unreachable!("createtx bench backend: unexpected publish_mix_messages call")
+    }
+
+    fn load_tx_filter(
+        &self,
+        _ctx: &Ctx,
+        _reload: bool,
+        _addrs: &[Address],
+        _outpoints: &[OutPoint],
+    ) -> Result<(), AnyError> {
+        Ok(())
+    }
+
+    fn rescan(
+        &self,
+        _ctx: &Ctx,
+        _blocks: &[Hash],
+        _save: &mut RescanSave<'_>,
+    ) -> Result<(), AnyError> {
+        unreachable!("createtx bench backend: unexpected rescan call")
+    }
+
+    fn stake_difficulty(&self, _ctx: &Ctx) -> Result<Amount, AnyError> {
+        unreachable!("createtx bench backend: unexpected stake_difficulty call")
+    }
+
+    fn synced(&self, _ctx: &Ctx) -> (bool, i32) {
+        (true, 0)
+    }
+
+    fn wrap_context(&self, ctx: &Ctx) -> (Ctx, Cancel) {
+        ctx.with_cancel()
+    }
+}
+
+fn open_createtx_wallet(
+    db_path: &Path,
+    seed: &[u8],
+    params: &Params,
+    backend: Arc<BenchBackend>,
+) -> Wallet {
+    let store = purse_store::Store::create(db_path).expect("create");
+    purse_wallet::create(
+        &store,
+        params,
+        SIGN_PUB_PASS,
+        SIGN_PRIV_PASS,
+        Some(seed),
+        &mut OsRandom,
+        &Limits::DEFAULT,
+    )
+    .expect("create the wallet");
+    let wallet = Wallet::open(
+        Arc::new(store),
+        params.clone(),
+        SIGN_PUB_PASS,
+        purse_wallet::Config {
+            gap_limit: 20,
+            relay_fee: CREATETX_RELAY_FEE,
+            ..purse_wallet::Config::default()
+        },
+        Box::new(OsRandom),
+        Limits::DEFAULT,
+    )
+    .expect("open the wallet");
+    wallet.unlock(SIGN_PRIV_PASS, None).expect("unlock");
+    wallet.set_network_backend(Some(backend));
+    wallet
+}
+
+fn record_createtx_funding(
+    ctx: &Ctx,
+    wallet: &Wallet,
+    rng: &mut SplitMix64,
+    index: u32,
+    value: i64,
+    script: &[u8],
+) -> (Hash, String) {
+    let mut prev = [0u8; 32];
+    rng.fill(&mut prev);
+    let mut tx = MsgTx::default();
+    tx.tx_in.push(TxIn {
+        previous_out_point: OutPoint {
+            hash: Hash(prev),
+            index,
+            tree: 0,
+        },
+        sequence: u32::MAX,
+        value_in: value + CREATETX_RELAY_FEE.0,
+        block_height: 0,
+        block_index: u32::MAX,
+        signature_script: vec![0x51],
+    });
+    tx.tx_out.push(TxOut {
+        value,
+        version: 0,
+        pk_script: script.to_vec(),
+    });
+    wallet.add_transaction(ctx, &tx).expect("record funding tx");
+    let tx_hex = hex(&tx.serialize());
+    (tx.tx_hash(), tx_hex)
+}
+
+/// Transaction-creation workloads (`createtx.*`, ADR-0014 Phase 4 row):
+/// `NewUnsignedTransaction` (default 1-input selection over a 200-UTXO pool
+/// and `OutputSelectionAlgorithm::All` sweeping 16 UTXOs), end-to-end
+/// `SendOutputs` (1 input from 200 UTXOs and 16 inputs from 16 UTXOs), and
+/// end-to-end `SendOutputsToTreasury` (`OP_TADD` v3 with treasury change).
+fn createtx<W: Write>(bench: &mut Harness<W>) {
+    let smoke = bench.config().smoke;
+    let pool_size = createtx_pool_size(smoke);
+    let multi_n = createtx_multi_inputs(smoke);
+    let send_multi_name = format!("createtx.send_{multi_n}");
+    let names = [
+        "createtx.unsigned_1",
+        "createtx.unsigned_all",
+        "createtx.send_1",
+        send_multi_name.as_str(),
+        "createtx.send_treasury",
+    ];
+    if !bench.any_selected(&names) {
+        return;
+    }
+
+    let ctx = Ctx::background();
+    let params = dcroxide_chaincfg::simnet_params();
+    let seed: Vec<u8> = (0..32u8).collect();
+    let dir = TempDir::new("purse-bench-createtx");
+
+    let pool_backend = BenchBackend::new(false);
+    let w_pool = open_createtx_wallet(
+        &dir.path().join("pool.redb"),
+        &seed,
+        &params,
+        Arc::clone(&pool_backend),
+    );
+    let multi_backend = BenchBackend::new(false);
+    let w_multi = open_createtx_wallet(
+        &dir.path().join("multi.redb"),
+        &seed,
+        &params,
+        Arc::clone(&multi_backend),
+    );
+    let exact_backend = BenchBackend::new(true);
+    let w_exact = open_createtx_wallet(
+        &dir.path().join("exact.redb"),
+        &seed,
+        &params,
+        Arc::clone(&exact_backend),
+    );
+
+    let mut all_addrs = Vec::with_capacity(multi_n * 2 + 1);
+    let mut pool_scripts = Vec::with_capacity(multi_n);
+    for _ in 0..multi_n {
+        let a = w_pool
+            .new_external_address(&ctx, 0, GapPolicy::Error)
+            .expect("pool addr")
+            .address()
+            .clone();
+        pool_scripts.push(a.payment_script().1);
+        all_addrs.push(a.encode());
+    }
+    let mut multi_scripts = Vec::with_capacity(multi_n);
+    for _ in 0..multi_n {
+        let a = w_multi
+            .new_external_address(&ctx, 0, GapPolicy::Error)
+            .expect("multi addr")
+            .address()
+            .clone();
+        multi_scripts.push(a.payment_script().1);
+        all_addrs.push(a.encode());
+    }
+    let exact_addr = w_exact
+        .new_external_address(&ctx, 0, GapPolicy::Error)
+        .expect("exact addr")
+        .address()
+        .clone();
+    let exact_script = exact_addr.payment_script().1;
+    all_addrs.push(exact_addr.encode());
+
+    let mut rng = SplitMix64(0x6372_6561);
+    let payee = rng.bytes(20);
+    let fixed_change = rng.bytes(20);
+    let payee_script = p2pkh_script(&payee, &params);
+    let mut change_src = FixedChangeSource {
+        script: p2pkh_script(&fixed_change, &params),
+    };
+
+    let mut funding_hex = Vec::with_capacity(pool_size + multi_n + 1);
+    for i in 0..pool_size {
+        let (_, h) = record_createtx_funding(
+            &ctx,
+            &w_pool,
+            &mut rng,
+            i as u32,
+            CREATETX_POOL_VALUE,
+            &pool_scripts[i % multi_n],
+        );
+        funding_hex.push(h);
+    }
+    for (i, script) in multi_scripts.iter().enumerate() {
+        let (_, h) = record_createtx_funding(
+            &ctx,
+            &w_multi,
+            &mut rng,
+            i as u32,
+            CREATETX_MULTI_VALUE,
+            script,
+        );
+        funding_hex.push(h);
+    }
+    let (_, h_exact) = record_createtx_funding(
+        &ctx,
+        &w_exact,
+        &mut rng,
+        0,
+        CREATETX_MULTI_VALUE,
+        &exact_script,
+    );
+    funding_hex.push(h_exact);
+
+    bench.check("createtx.addresses_sha256", sha256_lines(&all_addrs));
+    bench.check("createtx.funding_sha256", sha256_lines(&funding_hex));
+
+    // Deterministic end-to-end cross-checks on the 1-UTXO wallet:
+    // (1) SendOutputs with exact fee (no change);
+    // (2) SendOutputsToTreasury (1 UTXO, no change shuffle).
+    let exact_template = [TxOut {
+        value: 1,
+        version: 0,
+        pk_script: payee_script.clone(),
+    }];
+    let exact_fee = fee_for_serialize_size(
+        CREATETX_RELAY_FEE,
+        estimate_serialize_size(
+            &[REDEEM_P2PKH_SIG_SCRIPT_SIZE],
+            &exact_template,
+            P2PKH_PK_SCRIPT_SIZE,
+        ),
+    );
+    let exact_pay_outs = [TxOut {
+        value: CREATETX_MULTI_VALUE - exact_fee.0,
+        version: 0,
+        pk_script: payee_script.clone(),
+    }];
+    let exact_hash = w_exact
+        .send_outputs(&ctx, &exact_pay_outs, 0, 0, 0)
+        .expect("exact SendOutputs");
+    let exact_tx = exact_backend
+        .take_last()
+        .expect("exact SendOutputs published");
+    assert_eq!(exact_tx.tx_hash(), exact_hash);
+    bench.check(
+        "createtx.send_exact_sha256",
+        hex(&Sha256::digest(exact_tx.serialize())),
+    );
+    w_exact
+        .abandon_transaction(&exact_hash)
+        .expect("abandon exact tx");
+
+    let tadd_outs = [TxOut {
+        value: CREATETX_PAY_AMOUNT,
+        version: 0,
+        pk_script: vec![OP_TADD],
+    }];
+    let exact_tadd_hash = w_exact
+        .send_outputs_to_treasury(&ctx, &tadd_outs, 0, 0, 0)
+        .expect("exact SendOutputsToTreasury");
+    let exact_tadd_tx = exact_backend
+        .take_last()
+        .expect("exact SendOutputsToTreasury published");
+    assert_eq!(exact_tadd_tx.tx_hash(), exact_tadd_hash);
+    bench.check(
+        "createtx.send_treasury_exact_sha256",
+        hex(&Sha256::digest(exact_tadd_tx.serialize())),
+    );
+
+    // 1. createtx.unsigned_1: NewUnsignedTransaction (Default) over pool_size UTXOs.
+    let pay_outs = [TxOut {
+        value: CREATETX_PAY_AMOUNT,
+        version: 0,
+        pk_script: payee_script.clone(),
+    }];
+    let atx1 = w_pool
+        .new_unsigned_transaction(
+            &pay_outs,
+            CREATETX_RELAY_FEE,
+            0,
+            0,
+            OutputSelectionAlgorithm::Default,
+            Some(&mut change_src),
+            None,
+            &mut ProcessRandom,
+        )
+        .expect("unsigned_1");
+    assert_eq!(atx1.tx.tx_in.len(), 1);
+    assert_eq!(atx1.tx.tx_out.len(), 2);
+    let chg1 = atx1.tx.tx_out[atx1.change_index as usize].value;
+    bench.check(
+        "createtx.unsigned_1_summary",
+        format!(
+            "in={},out={},total_in={},change={chg1}",
+            atx1.tx.tx_in.len(),
+            atx1.tx.tx_out.len(),
+            atx1.total_input.0,
+        ),
+    );
+    bench.bench("createtx.unsigned_1", |k| {
+        let mut x = 0u64;
+        for _ in 0..k {
+            let a = w_pool
+                .new_unsigned_transaction(
+                    &pay_outs,
+                    CREATETX_RELAY_FEE,
+                    0,
+                    0,
+                    OutputSelectionAlgorithm::Default,
+                    Some(&mut change_src),
+                    None,
+                    &mut ProcessRandom,
+                )
+                .expect("unsigned_1");
+            x ^= (a.total_input.0 as u64) ^ (a.tx.tx_out.len() as u64);
+        }
+        x
+    });
+
+    // 2. createtx.unsigned_all: NewUnsignedTransaction (All) sweeping multi_n UTXOs.
+    let all_outs = [TxOut {
+        value: CREATETX_ALL_PAY_AMOUNT,
+        version: 0,
+        pk_script: payee_script.clone(),
+    }];
+    let atx_all = w_multi
+        .new_unsigned_transaction(
+            &all_outs,
+            CREATETX_RELAY_FEE,
+            0,
+            0,
+            OutputSelectionAlgorithm::All,
+            Some(&mut change_src),
+            None,
+            &mut ProcessRandom,
+        )
+        .expect("unsigned_all");
+    assert_eq!(atx_all.tx.tx_in.len(), multi_n);
+    assert_eq!(atx_all.tx.tx_out.len(), 2);
+    let chg_all = atx_all.tx.tx_out[atx_all.change_index as usize].value;
+    bench.check(
+        "createtx.unsigned_all_summary",
+        format!(
+            "in={},out={},total_in={},change={chg_all}",
+            atx_all.tx.tx_in.len(),
+            atx_all.tx.tx_out.len(),
+            atx_all.total_input.0,
+        ),
+    );
+    bench.bench("createtx.unsigned_all", |k| {
+        let mut x = 0u64;
+        for _ in 0..k {
+            let a = w_multi
+                .new_unsigned_transaction(
+                    &all_outs,
+                    CREATETX_RELAY_FEE,
+                    0,
+                    0,
+                    OutputSelectionAlgorithm::All,
+                    Some(&mut change_src),
+                    None,
+                    &mut ProcessRandom,
+                )
+                .expect("unsigned_all");
+            x ^= (a.total_input.0 as u64) ^ (a.tx.tx_in.len() as u64);
+        }
+        x
+    });
+
+    // 3. createtx.send_1: full end-to-end SendOutputs (1 input from pool_size UTXOs).
+    pool_backend.set_capture(true);
+    let h1 = w_pool
+        .send_outputs(&ctx, &pay_outs, 0, 0, 0)
+        .expect("send_1");
+    let tx1 = pool_backend.take_last().expect("send_1 published");
+    assert_eq!(tx1.tx_in.len(), 1);
+    assert_eq!(tx1.tx_out.len(), 2);
+    bench.check(
+        "createtx.send_1_shape",
+        format!(
+            "v{}:in={},out={}",
+            tx1.version,
+            tx1.tx_in.len(),
+            tx1.tx_out.len()
+        ),
+    );
+    w_pool.abandon_transaction(&h1).expect("abandon send_1");
+    pool_backend.set_capture(false);
+
+    bench.bench_with_teardown(
+        "createtx.send_1",
+        || {
+            let h = w_pool
+                .send_outputs(&ctx, &pay_outs, 0, 0, 0)
+                .expect("send_1");
+            let x = u64::from(h.0[0]);
+            (h, x)
+        },
+        |h| w_pool.abandon_transaction(&h).expect("abandon send_1"),
+    );
+
+    // 4. createtx.send_16 (send_4 in smoke): full end-to-end SendOutputs using all multi_n inputs.
+    let multi_pay = ((multi_n - 1) as i64) * CREATETX_MULTI_VALUE + CREATETX_ALL_PAY_AMOUNT;
+    let multi_pay_outs = [TxOut {
+        value: multi_pay,
+        version: 0,
+        pk_script: payee_script,
+    }];
+    multi_backend.set_capture(true);
+    let hm = w_multi
+        .send_outputs(&ctx, &multi_pay_outs, 0, 0, 0)
+        .expect("send_multi");
+    let txm = multi_backend.take_last().expect("send_multi published");
+    assert_eq!(txm.tx_in.len(), multi_n);
+    assert_eq!(txm.tx_out.len(), 2);
+    bench.check(
+        &format!("{send_multi_name}_shape"),
+        format!(
+            "v{}:in={},out={}",
+            txm.version,
+            txm.tx_in.len(),
+            txm.tx_out.len()
+        ),
+    );
+    w_multi
+        .abandon_transaction(&hm)
+        .expect("abandon send_multi");
+    multi_backend.set_capture(false);
+
+    bench.bench_with_teardown(
+        &send_multi_name,
+        || {
+            let h = w_multi
+                .send_outputs(&ctx, &multi_pay_outs, 0, 0, 0)
+                .expect("send_multi");
+            let x = u64::from(h.0[0]);
+            (h, x)
+        },
+        |h| w_multi.abandon_transaction(&h).expect("abandon send_multi"),
+    );
+
+    // 5. createtx.send_treasury: full end-to-end SendOutputsToTreasury (v3 OP_TADD + change).
+    pool_backend.set_capture(true);
+    let ht = w_pool
+        .send_outputs_to_treasury(&ctx, &tadd_outs, 0, 0, 0)
+        .expect("send_treasury");
+    let txt = pool_backend.take_last().expect("send_treasury published");
+    assert_eq!(txt.version, 3);
+    assert_eq!(txt.tx_in.len(), 1);
+    assert_eq!(txt.tx_out.len(), 2);
+    bench.check(
+        "createtx.send_treasury_shape",
+        format!(
+            "v{}:in={},out={}",
+            txt.version,
+            txt.tx_in.len(),
+            txt.tx_out.len()
+        ),
+    );
+    w_pool
+        .abandon_transaction(&ht)
+        .expect("abandon send_treasury");
+    pool_backend.set_capture(false);
+
+    bench.bench_with_teardown(
+        "createtx.send_treasury",
+        || {
+            let h = w_pool
+                .send_outputs_to_treasury(&ctx, &tadd_outs, 0, 0, 0)
+                .expect("send_treasury");
+            let x = u64::from(h.0[0]);
+            (h, x)
+        },
+        |h| {
+            w_pool
+                .abandon_transaction(&h)
+                .expect("abandon send_treasury")
+        },
+    );
+
+    drop(w_exact);
+    drop(w_multi);
+    drop(w_pool);
     drop(dir);
 }
 

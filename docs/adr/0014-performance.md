@@ -316,7 +316,19 @@ At 40,002 addresses, R3, R6 and R7 are estimated to take the rescan from
   owner: the signing clause gates `sign.tx_2` and `sign.tx_16` at
   ≤1.15× Go, and the other five `sign.*` workloads are reported only; the
   Phase 4 run of record runs on the quiet desktop (machine d1) after
-  `createtx` workloads (P12b) land, on the owner's go-ahead.*
+  `createtx` workloads (P12b) land, on the owner's go-ahead.* *2026-12-04,
+  later (slice P12b): the `createtx.*` workloads now exist in `purse-bench`
+  and `tools/oracle/cmd/bench`: `createtx.unsigned_1`
+  (`NewUnsignedTransaction` over 200 UTXOs), `createtx.unsigned_all`
+  (`NewUnsignedTransaction` sweeping 16 UTXOs), `createtx.send_1` (end-to-end
+  `SendOutputs`, 1 input from 200 UTXOs), `createtx.send_16` (end-to-end
+  `SendOutputs`, 16 inputs), and `createtx.send_treasury` (end-to-end
+  `SendOutputsToTreasury`, v3 `OP_TADD` with treasury change), with untimed
+  `AbandonTransaction` teardown after each timed send and deterministic
+  byte-identical end-to-end `CHECK` digests on both `SendOutputs` and
+  `SendOutputsToTreasury` (`crates/purse-bench/src/lib.rs`, "Workloads").
+  They ran only as smoke and full-size parity checks; no figure is recorded,
+  and the Phase 4 run of record still waits for the owner's go-ahead.*
 
   *2026-11-20: the row for Phases 2 and 3 measured for `purse-store` as
   built against dcrwallet's udb on one generated wallet, on the shared

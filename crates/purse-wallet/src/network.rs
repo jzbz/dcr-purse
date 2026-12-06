@@ -127,6 +127,23 @@ pub trait NetworkBackend: Send + Sync {
     fn deployments_querier(&self) -> Option<&dyn DeploymentsQuerier> {
         None
     }
+
+    /// The backend as a trusted exists-address-index querier, when it is one
+    /// (Go's type assertion to `usedAddressesQuerier`, `wallet/discovery.go:29`).
+    /// `None` by default (SPV / cfilter discovery).
+    fn used_addresses_querier(&self) -> Option<&dyn UsedAddressesQuerier> {
+        None
+    }
+}
+
+/// Go's `usedAddressesQuerier` (`wallet/discovery.go:29-31`): a trusted
+/// network backend (such as dcrd RPC) that answers which addresses have been
+/// used on the chain via the exists-address index.
+pub trait UsedAddressesQuerier: Send + Sync {
+    /// Go's `UsedAddresses(ctx, addrs) (bitset.Bytes, error)`: returns a
+    /// boolean per address in `addrs` indicating whether it has been seen on
+    /// the chain.
+    fn used_addresses(&self, ctx: &Ctx, addrs: &[Address]) -> Result<Vec<bool>, AnyError>;
 }
 
 /// dcrd's `AgendaInfo` (`rpc/jsonrpc/types`), as a deployments querier

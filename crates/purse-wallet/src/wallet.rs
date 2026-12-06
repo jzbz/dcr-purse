@@ -54,6 +54,9 @@ pub struct Config {
     /// `WatchLast`: how many of each branch's last addresses the network
     /// filter watches (`--watchlast`).
     pub watch_last: u32,
+    /// `DisableCoinTypeUpgrades`: when `true`, discovery never automatically
+    /// upgrades a wallet from the legacy coin type to the SLIP0044 coin type.
+    pub disable_coin_type_upgrades: bool,
 }
 
 /// One locked outpoint as Go's `LockedOutpoints` reports it (dcrd's
@@ -126,6 +129,7 @@ pub struct Wallet {
     account_gap_limit: i64,
     watch_last: u32,
     allow_high_fees: bool,
+    disable_coin_type_upgrades: bool,
     initial_height: i32,
     /// Go's `relayFee` under `relayFeeMu`.
     relay_fee: AtomicI64,
@@ -401,6 +405,7 @@ impl Wallet {
             account_gap_limit: cfg.account_gap_limit,
             watch_last: cfg.watch_last,
             allow_high_fees: cfg.allow_high_fees,
+            disable_coin_type_upgrades: cfg.disable_coin_type_upgrades,
             initial_height,
             relay_fee: AtomicI64::new(cfg.relay_fee.0),
             network_backend: Mutex::new(None),
@@ -411,6 +416,12 @@ impl Wallet {
             address_buffers: Mutex::new(buffers),
             stake_settings: Mutex::new(stake_settings),
         })
+    }
+
+    /// `DisableCoinTypeUpgrades` from the configuration passed to
+    /// [`Wallet::open`].
+    pub fn disable_coin_type_upgrades(&self) -> bool {
+        self.disable_coin_type_upgrades
     }
 
     /// The wallet's store.

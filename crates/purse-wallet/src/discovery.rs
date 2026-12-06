@@ -1,0 +1,1149 @@
+// Copyright (c) 2015-2026 The Decred developers
+// Copyright (c) 2026 The dcr-purse developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+//! Account and address discovery (`wallet/discovery.go`).
+//!
+//! Implements both discovery variants of [`Wallet::discover_active_addresses`]:
+//! - Trusted exists-address-index discovery (`existsAddrIndexFinder`) when the
+//!   [`NetworkBackend`] provides a [`UsedAddressesQuerier`].
+//! - Committed-filter (SPV) discovery (`find_last_used_account_cfilters` and
+//!   `AddrFinder`) when it does not, loading filters via
+//!   [`Wallet::load_main_chain_cfilters`] (which enforces OQ10 (b) / QK-0751
+//!   main-chain membership and fetches missing below-birthday filters on demand
+//!   per ADR-0019 FB2).
+//!
+//! Phase 5 decided rulings applied here:
+//! - **OQ2 (b) (QK-0229, ADR-0012 Rule 7):** Cfilter account discovery runs a
+//!   true binary search (`lo = mid + 1` on used segments, `hi = mid - 1` on
+//!   unused segments) instead of Go's broken halving probe that misses used
+//!   accounts ≥ 20 (for example accounts 30–31 at default gap limit 10).
+//! - **OQ3 (b) (QK-0230, ADR-0012 Rule 7):** `cache_missing_commitments` uses
+//!   `continue` rather than returning early when a 500-block chunk is already
+//!   cached, so matching blocks beyond the first 500 are still fetched.
+//! - **OQ4 (a) (QK-0232 / QK-0258, Rule 1):** Newly discovered accounts insert
+//!   address buffers with `last_used = 0, cursor = 0`, matching Go's zero
+//!   `addressBuffer` initialization.
+//! - **OQ10 (b) (QK-0751):** Discovery validates that `start_block` is in the
+//!   main chain before walking committed filters.
+//! - **OQ12 item 4 (QK-0249, Rule 1):** Reproduces `Kind::Exist` if an
+//!   existing account already bears the name `account-<n>`.
+//! - **Lock order (QK-0255):** Updating `address_buffers` after
+//!   `mark_used_child_index` takes the store write transaction before
+//!   `address_buffers` (fixing Go's reversed mutex order at
+//!   `wallet/discovery.go:895-938`).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use dcroxide_chainhash::Hash;
+use dcroxide_stake::TxType;
+use dcroxide_wire::MsgBlock;
+use purse_errors::{AnyError, Kind, Op, e, errorf};
+use purse_hdkeychain::{ExtendedKey, HARDENED_KEY_START};
+use purse_udb::addrmgr::{
+    ChainParams, EXTERNAL_BRANCH, IMPORTED_ADDR_ACCOUNT, INTERNAL_BRANCH,
+    coin_types as udb_coin_types,
+};
+
+use crate::addresses::{
+    AccountData, AddressBuffer, BranchCursor, derive_branches, derive_child_addresses,
+};
+use crate::ctx::Ctx;
+use crate::network::{NetworkBackend, UsedAddressesQuerier};
+use crate::rescan::MainChainFilter;
+use crate::wallet::Wallet;
+
+/// Go's `wire.MaxBlocksPerMsg` (`wallet/discovery.go:70`, `:318`).
+const MAX_BLOCKS_PER_MSG: usize = 500;
+
+/// Go's `filterBlocks` batch size (`wallet/discovery.go:395`).
+const FILTER_BLOCKS_BATCH: usize = 2000;
+
+/// Go's `SyncAccountToAddrIndex` chunk size during discovery persistence
+/// (`wallet/discovery.go:854`).
+const SYNC_ADDR_CHUNK: u32 = 256;
+
+/// Map from block hash to the set of exact output scripts committed by that
+/// block (Go's `blockCommitmentCache`, `wallet/discovery.go:35`).
+type BlockCommitmentCache = HashMap<Hash, HashSet<Vec<u8>>>;
+
+fn wrap(op: Op) -> impl Fn(AnyError) -> AnyError {
+    move |err| e!(op.clone(), err).into()
+}
+
+/// Go's `blockCommitments` (`wallet/discovery.go:37-67`): extracts the exact
+/// set of output scripts committed by a block's regular and stake transactions
+/// (stripping the 1-byte stake opcode from stake outputs) to eliminate GCS
+/// false positives.
+pub(crate) fn block_commitments(block: &MsgBlock) -> HashSet<Vec<u8>> {
+    let mut c = HashSet::new();
+    for tx in &block.transactions {
+        for out in &tx.tx_out {
+            c.insert(out.pk_script.clone());
+        }
+    }
+    for tx in &block.stransactions {
+        match dcroxide_stake::determine_tx_type(tx) {
+            TxType::SStx => {
+                // Iterate change outputs at even indices starting at 2.
+                for out in tx.tx_out.iter().skip(2).step_by(2) {
+                    if out.value != 0 && out.pk_script.len() > 1 {
+                        c.insert(out.pk_script[1..].to_vec());
+                    }
+                }
+            }
+            TxType::SSGen => {
+                for out in tx.tx_out.iter().skip(2) {
+                    if out.pk_script.len() > 1 {
+                        c.insert(out.pk_script[1..].to_vec());
+                    }
+                }
+            }
+            TxType::SSRtx => {
+                for out in &tx.tx_out {
+                    if out.pk_script.len() > 1 {
+                        c.insert(out.pk_script[1..].to_vec());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    c
+}
+
+/// Go's `cacheMissingCommitments` (`wallet/discovery.go:69-94`), with **OQ3 (b)
+/// (QK-0230)** fixed: skips an already-cached 500-block chunk with `continue`
+/// rather than returning early so blocks in later chunks are still fetched.
+pub(crate) fn cache_missing_commitments(
+    ctx: &Ctx,
+    n: &dyn NetworkBackend,
+    cache: &mut BlockCommitmentCache,
+    include: &[Hash],
+) -> Result<(), AnyError> {
+    for chunk in include.chunks(MAX_BLOCKS_PER_MSG) {
+        if let Some(err) = ctx.err() {
+            return Err(err);
+        }
+        let fetch_blocks: Vec<Hash> = chunk
+            .iter()
+            .copied()
+            .filter(|h| !cache.contains_key(h))
+            .collect();
+        if fetch_blocks.is_empty() {
+            // OQ3 (b) / QK-0230: continue to later chunks instead of Go's
+            // premature `return nil`.
+            continue;
+        }
+        let blocks = n.blocks(ctx, &fetch_blocks)?;
+        if blocks.len() != fetch_blocks.len() {
+            return Err(e!(
+                Kind::Protocol,
+                errorf!(
+                    "backend returned {} blocks for {} requested hashes",
+                    blocks.len(),
+                    fetch_blocks.len()
+                )
+            )
+            .into());
+        }
+        for (h, b) in fetch_blocks.into_iter().zip(&blocks) {
+            cache.insert(h, block_commitments(b));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct AccountUsage {
+    account: u32,
+    ext_key: ExtendedKey,
+    int_key: ExtendedKey,
+    ext_last_used: u32,
+    int_last_used: u32,
+    ext_lo: u32,
+    ext_hi: u32,
+    int_lo: u32,
+    int_hi: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ScriptPath {
+    usage_index: usize,
+    branch: u32,
+    index: u32,
+}
+
+struct AddrFinder {
+    gap_limit: u32,
+    segments: u32,
+    usage: Vec<AccountUsage>,
+    commitments: BlockCommitmentCache,
+}
+
+impl Wallet {
+    fn new_addr_finder(
+        &self,
+        gap_limit: u32,
+        initial_cache: BlockCommitmentCache,
+    ) -> Result<AddrFinder, AnyError> {
+        if gap_limit == 0 {
+            return Err(e!(Kind::Invalid, "gap limit must be positive").into());
+        }
+        let segments = HARDENED_KEY_START
+            .checked_div(gap_limit)
+            .ok_or_else(|| AnyError::from(e!(Kind::Invalid, "gap limit must be positive")))?;
+        if segments == 0 {
+            return Err(e!(Kind::Invalid, "gap limit exceeds hardened key space").into());
+        }
+
+        let usage = self.store().view(|tx| -> Result<_, AnyError> {
+            let mut r = tx;
+            let last_acct = self.manager().last_account(&mut r)?;
+            let last_imported = self.manager().last_imported_account(&mut r)?;
+            let mut out = Vec::new();
+            let mut add_usage = |acct: u32| -> Result<(), AnyError> {
+                let ext_key = self.manager().account_branch_extended_pub_key(
+                    &mut r,
+                    acct,
+                    EXTERNAL_BRANCH,
+                )?;
+                let int_key = self.manager().account_branch_extended_pub_key(
+                    &mut r,
+                    acct,
+                    INTERNAL_BRANCH,
+                )?;
+                let props = self.manager().account_properties(&mut r, acct)?;
+                let ext_lo = if props.last_used_external_index != u32::MAX {
+                    props
+                        .last_used_external_index
+                        .checked_div(gap_limit)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let int_lo = if props.last_used_internal_index != u32::MAX {
+                    props
+                        .last_used_internal_index
+                        .checked_div(gap_limit)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                out.push(AccountUsage {
+                    account: acct,
+                    ext_key,
+                    int_key,
+                    ext_last_used: props.last_used_external_index,
+                    int_last_used: props.last_used_internal_index,
+                    ext_lo,
+                    ext_hi: segments.saturating_sub(1),
+                    int_lo,
+                    int_hi: segments.saturating_sub(1),
+                });
+                Ok(())
+            };
+            for acct in 0..=last_acct {
+                add_usage(acct)?;
+            }
+            for acct in IMPORTED_ADDR_ACCOUNT.saturating_add(1)..=last_imported {
+                add_usage(acct)?;
+            }
+            Ok(out)
+        })?;
+
+        Ok(AddrFinder {
+            gap_limit,
+            segments,
+            usage,
+            commitments: initial_cache,
+        })
+    }
+
+    /// Go's `filterBlocks` (`wallet/discovery.go:363-416`): scans all
+    /// main-chain cfilters from `start_block` to tip, returning every block
+    /// hash whose v2 committed filter matches any script in `data`.
+    ///
+    /// Uses [`Wallet::load_main_chain_cfilters`], which validates main-chain
+    /// membership (OQ10 (b) / QK-0751) and fetches missing below-birthday
+    /// filters on demand (ADR-0019 FB2).
+    fn filter_blocks(
+        &self,
+        ctx: &Ctx,
+        n: &dyn NetworkBackend,
+        start_block: &Hash,
+        data: &[Vec<u8>],
+    ) -> Result<Vec<Hash>, AnyError> {
+        if data.is_empty() {
+            return Ok(Vec::new());
+        }
+        let data_refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+        let mut matches = Vec::new();
+        let mut start_hash = *start_block;
+        let mut inclusive = true;
+
+        loop {
+            if let Some(err) = ctx.err() {
+                return Err(err);
+            }
+            let filters =
+                self.load_main_chain_cfilters(ctx, n, &start_hash, inclusive, FILTER_BLOCKS_BATCH)?;
+            if filters.is_empty() {
+                break;
+            }
+            let last_hash = filters[filters.len().saturating_sub(1)].block_hash;
+            match_filters_into(&filters, &data_refs, &mut matches);
+            start_hash = last_hash;
+            inclusive = false;
+        }
+        Ok(matches)
+    }
+
+    /// Go's `findLastUsedAccount` (cfilter variant, `wallet/discovery.go:418-535`)
+    /// with **OQ2 (b) (QK-0229)** fixed: after the linear scan of `[0, 2 *
+    /// acct_gap_limit)`, runs a true binary search (`lo = mid + 1` on used
+    /// segments, `hi = mid - 1` on unused segments) instead of Go's broken
+    /// halving probe.
+    fn find_last_used_account_cfilters(
+        &self,
+        ctx: &Ctx,
+        n: &dyn NetworkBackend,
+        block_cache: &mut BlockCommitmentCache,
+        coin_type_xpriv: &ExtendedKey,
+        gap_limit: u32,
+        start_block: &Hash,
+    ) -> Result<u32, AnyError> {
+        let acct_gap_limit = u32::try_from(self.account_gap_limit())
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| {
+                AnyError::from(e!(Kind::Invalid, "account gap limit must be positive"))
+            })?;
+
+        let mut last_used_in_range = |begin: u32, end: u32| -> Result<Option<u32>, AnyError> {
+            let capped_end = if end >= HARDENED_KEY_START {
+                HARDENED_KEY_START.saturating_sub(1)
+            } else {
+                end
+            };
+            let mut addr_scripts: Vec<Vec<u8>> = Vec::new();
+            let mut addr_script_accts: HashMap<Vec<u8>, u32> = HashMap::new();
+
+            for acct in begin..capped_end {
+                if let Some(err) = ctx.err() {
+                    return Err(err);
+                }
+                let mut xpriv = coin_type_xpriv
+                    .child(HARDENED_KEY_START.wrapping_add(acct))
+                    .map_err(AnyError::foreign)?;
+                let xpub = xpriv.neuter();
+                let branches = derive_branches(&xpub).map_err(AnyError::foreign);
+                xpriv.zero();
+                let (ext_key, int_key) = branches?;
+
+                let ext_addrs = derive_child_addresses(&ext_key, 0, gap_limit, self.chain_params())
+                    .map_err(AnyError::foreign)?;
+                for a in ext_addrs {
+                    let (_, script) = a.payment_script();
+                    addr_script_accts.insert(script.clone(), acct);
+                    addr_scripts.push(script);
+                }
+                let int_addrs = derive_child_addresses(&int_key, 0, gap_limit, self.chain_params())
+                    .map_err(AnyError::foreign)?;
+                for a in int_addrs {
+                    let (_, script) = a.payment_script();
+                    addr_script_accts.insert(script.clone(), acct);
+                    addr_scripts.push(script);
+                }
+            }
+
+            let search_blocks = self.filter_blocks(ctx, n, start_block, &addr_scripts)?;
+            cache_missing_commitments(ctx, n, block_cache, &search_blocks)?;
+
+            let mut found: Option<u32> = None;
+            for b in &search_blocks {
+                if let Some(commitments) = block_cache.get(b) {
+                    for script in &addr_scripts {
+                        if commitments.contains(script)
+                            && let Some(&acct) = addr_script_accts.get(script)
+                        {
+                            found = Some(found.map_or(acct, |cur| cur.max(acct)));
+                        }
+                    }
+                }
+            }
+            Ok(found)
+        };
+
+        // Linear scan over the first two segments [0, 2 * acct_gap_limit).
+        let first_two_end = acct_gap_limit.saturating_mul(2);
+        let mut last_used = last_used_in_range(0, first_two_end)?.unwrap_or(0);
+        if last_used < acct_gap_limit {
+            return Ok(last_used);
+        }
+
+        // OQ2 (b) / QK-0229: true binary search starting at the third segment.
+        let mut lo: u32 = 2;
+        let mut hi: u32 = HARDENED_KEY_START.checked_div(acct_gap_limit).unwrap_or(0);
+        while lo <= hi {
+            let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+            let begin = mid.saturating_mul(acct_gap_limit);
+            let end = begin.saturating_add(acct_gap_limit);
+            if let Some(last) = last_used_in_range(begin, end)? {
+                if last > last_used {
+                    last_used = last;
+                }
+                lo = mid.saturating_add(1);
+            } else {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid.saturating_sub(1);
+            }
+        }
+        Ok(last_used)
+    }
+
+    /// Go's `existsAddrIndexFinder.findLastUsedAccount`
+    /// (`wallet/discovery.go:545-597`).
+    fn find_last_used_account_exists(
+        &self,
+        ctx: &Ctx,
+        rpc: &dyn UsedAddressesQuerier,
+        coin_type_xpriv: &ExtendedKey,
+    ) -> Result<u32, AnyError> {
+        let scan_len = u32::try_from(self.account_gap_limit())
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| {
+                AnyError::from(e!(Kind::Invalid, "account gap limit must be positive"))
+            })?;
+
+        let mut last_used: u32 = 0;
+        let mut lo: u32 = 0;
+        let mut hi: u32 = HARDENED_KEY_START.checked_div(scan_len).unwrap_or(0);
+
+        while lo <= hi {
+            if let Some(err) = ctx.err() {
+                return Err(err);
+            }
+            let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+            let mut found_in_seg: Option<u32> = None;
+
+            for i in (0..scan_len).rev() {
+                let account = mid.saturating_mul(scan_len).saturating_add(i);
+                if account >= HARDENED_KEY_START {
+                    continue;
+                }
+                let mut xpriv = coin_type_xpriv
+                    .child(HARDENED_KEY_START.wrapping_add(account))
+                    .map_err(AnyError::foreign)?;
+                let xpub = xpriv.neuter();
+                xpriv.zero();
+                if self.exists_account_used(ctx, rpc, &xpub)? {
+                    found_in_seg = Some(account);
+                    break;
+                }
+            }
+
+            if let Some(acct) = found_in_seg {
+                last_used = acct;
+                lo = mid.saturating_add(1);
+            } else {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid.saturating_sub(1);
+            }
+        }
+        Ok(last_used)
+    }
+
+    fn exists_account_used(
+        &self,
+        ctx: &Ctx,
+        rpc: &dyn UsedAddressesQuerier,
+        xpub: &ExtendedKey,
+    ) -> Result<bool, AnyError> {
+        let (ext_key, int_key) = derive_branches(xpub).map_err(AnyError::foreign)?;
+        if self.exists_branch_used(ctx, rpc, &ext_key)? {
+            return Ok(true);
+        }
+        self.exists_branch_used(ctx, rpc, &int_key)
+    }
+
+    fn exists_branch_used(
+        &self,
+        ctx: &Ctx,
+        rpc: &dyn UsedAddressesQuerier,
+        branch_xpub: &ExtendedKey,
+    ) -> Result<bool, AnyError> {
+        let addrs = derive_child_addresses(branch_xpub, 0, self.gap_limit(), self.chain_params())
+            .map_err(AnyError::foreign)?;
+        if addrs.is_empty() {
+            return Ok(false);
+        }
+        let bits = rpc.used_addresses(ctx, &addrs)?;
+        Ok(bits.into_iter().any(|b| b))
+    }
+
+    /// Go's `existsAddrIndexFinder.findLastUsedAddress`
+    /// (`wallet/discovery.go:646-677`).
+    fn exists_find_last_used_address(
+        &self,
+        ctx: &Ctx,
+        rpc: &dyn UsedAddressesQuerier,
+        xpub: &ExtendedKey,
+        gap_limit: u32,
+    ) -> Result<u32, AnyError> {
+        let mut last_used = u32::MAX;
+        let segments = HARDENED_KEY_START
+            .checked_div(gap_limit)
+            .ok_or_else(|| AnyError::from(e!(Kind::Invalid, "gap limit must be positive")))?;
+        let mut lo: u32 = 0;
+        let mut hi: u32 = segments.saturating_sub(1);
+
+        while lo <= hi {
+            if let Some(err) = ctx.err() {
+                return Err(err);
+            }
+            let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+            let begin = mid.saturating_mul(gap_limit);
+            let addrs = derive_child_addresses(xpub, begin, gap_limit, self.chain_params())
+                .map_err(AnyError::foreign)?;
+            let exists_bits = rpc.used_addresses(ctx, &addrs)?;
+            let mut hit = None;
+            for i in (0..addrs.len()).rev() {
+                if exists_bits.get(i).copied().unwrap_or(false) {
+                    let i_u32 = u32::try_from(i).unwrap_or(u32::MAX);
+                    hit = Some(begin.wrapping_add(i_u32));
+                    break;
+                }
+            }
+            if let Some(idx) = hit {
+                last_used = idx;
+                lo = mid.saturating_add(1);
+            } else {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid.saturating_sub(1);
+            }
+        }
+        Ok(last_used)
+    }
+
+    /// Go's `existsAddrIndexFinder.find` (`wallet/discovery.go:679-705`).
+    fn find_addrs_exists(
+        &self,
+        ctx: &Ctx,
+        rpc: &dyn UsedAddressesQuerier,
+        finder: &mut AddrFinder,
+    ) -> Result<(), AnyError> {
+        for u in &mut finder.usage {
+            u.ext_last_used =
+                self.exists_find_last_used_address(ctx, rpc, &u.ext_key, finder.gap_limit)?;
+            u.int_last_used =
+                self.exists_find_last_used_address(ctx, rpc, &u.int_key, finder.gap_limit)?;
+        }
+        Ok(())
+    }
+
+    /// Go's `addrFinder.find` (`wallet/discovery.go:185-359`): synchronized
+    /// binary search over all accounts' branches using main-chain cfilters
+    /// loaded via [`Wallet::load_main_chain_cfilters`] (OQ10 (b) + ADR-0019
+    /// FB2).
+    fn find_addrs_cfilters(
+        &self,
+        ctx: &Ctx,
+        n: &dyn NetworkBackend,
+        start_block: &Hash,
+        finder: &mut AddrFinder,
+    ) -> Result<(), AnyError> {
+        // Compute total main-chain blocks from start_block to tip (and validate
+        // main-chain membership via load_main_chain_cfilters).
+        let span_len: usize = self.store().view(|tx| -> Result<usize, AnyError> {
+            let mut r = tx;
+            let raw_hdr = self
+                .tx_store()
+                .get_block_header(&mut r, &purse_store::Hash32(start_block.0))?;
+            let start_h = purse_udb::txstore::extract_block_header_height(&raw_hdr);
+            let (_, tip_h) = self.tx_store().main_chain_tip(&mut r)?;
+            let count = tip_h.saturating_sub(start_h).saturating_add(1);
+            Ok(usize::try_from(count).unwrap_or(0))
+        })?;
+        let fs = self.load_main_chain_cfilters(ctx, n, start_block, true, span_len)?;
+
+        loop {
+            if let Some(err) = ctx.err() {
+                return Err(err);
+            }
+
+            let mut data: Vec<Vec<u8>> = Vec::new();
+            let mut scr_paths: HashMap<Vec<u8>, ScriptPath> = HashMap::new();
+
+            for (usage_idx, u) in finder.usage.iter().enumerate() {
+                let mut add_branch = |branch_pub: &ExtendedKey,
+                                      branch: u32,
+                                      lo: u32,
+                                      hi: u32|
+                 -> Result<(), AnyError> {
+                    if lo > hi || hi >= finder.segments {
+                        return Ok(());
+                    }
+                    let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+                    let begin = mid.saturating_mul(finder.gap_limit);
+                    let addrs = derive_child_addresses(
+                        branch_pub,
+                        begin,
+                        finder.gap_limit,
+                        self.chain_params(),
+                    )
+                    .map_err(AnyError::foreign)?;
+                    for (i, addr) in addrs.into_iter().enumerate() {
+                        let (_, scr) = addr.payment_script();
+                        let i_u32 = u32::try_from(i).unwrap_or(u32::MAX);
+                        scr_paths.insert(
+                            scr.clone(),
+                            ScriptPath {
+                                usage_index: usage_idx,
+                                branch,
+                                index: begin.wrapping_add(i_u32),
+                            },
+                        );
+                        data.push(scr);
+                    }
+                    Ok(())
+                };
+
+                add_branch(&u.ext_key, EXTERNAL_BRANCH, u.ext_lo, u.ext_hi)?;
+                add_branch(&u.int_key, INTERNAL_BRANCH, u.int_lo, u.int_hi)?;
+            }
+
+            if data.is_empty() {
+                return Ok(());
+            }
+
+            // Match against all filters not already cached, then fetch and
+            // cache newly matched blocks in chunks of MAX_BLOCKS_PER_MSG.
+            let data_refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+            let mut to_fetch = Vec::new();
+            match_uncached_filters_into(&fs, &finder.commitments, &data_refs, &mut to_fetch);
+            cache_missing_commitments(ctx, n, &mut finder.commitments, &to_fetch)?;
+
+            // Check cached commitments against this iteration's scripts.
+            for commitments in finder.commitments.values() {
+                for scr in &data {
+                    if !commitments.contains(scr) {
+                        continue;
+                    }
+                    if let Some(&path) = scr_paths.get(scr) {
+                        let u = &mut finder.usage[path.usage_index];
+                        match path.branch {
+                            EXTERNAL_BRANCH
+                                if u.ext_last_used == u32::MAX || path.index > u.ext_last_used =>
+                            {
+                                u.ext_last_used = path.index;
+                            }
+                            INTERNAL_BRANCH
+                                if u.int_last_used == u32::MAX || path.index > u.int_last_used =>
+                            {
+                                u.int_last_used = path.index;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            // Advance binary search bounds for next iteration.
+            for u in &mut finder.usage {
+                if u.ext_lo <= u.ext_hi && u.ext_hi < finder.segments {
+                    let mid = u
+                        .ext_lo
+                        .saturating_add(u.ext_hi.saturating_sub(u.ext_lo) / 2);
+                    let begin = mid.saturating_mul(finder.gap_limit);
+                    let end = begin.saturating_add(finder.gap_limit);
+                    if u.ext_last_used != u32::MAX
+                        && u.ext_last_used >= begin
+                        && u.ext_last_used < end
+                    {
+                        u.ext_lo = mid.saturating_add(1);
+                    } else {
+                        u.ext_hi = mid.wrapping_sub(1);
+                    }
+                }
+                if u.int_lo <= u.int_hi && u.int_hi < finder.segments {
+                    let mid = u
+                        .int_lo
+                        .saturating_add(u.int_hi.saturating_sub(u.int_lo) / 2);
+                    let begin = mid.saturating_mul(finder.gap_limit);
+                    let end = begin.saturating_add(finder.gap_limit);
+                    if u.int_last_used != u32::MAX
+                        && u.int_last_used >= begin
+                        && u.int_last_used < end
+                    {
+                        u.int_lo = mid.saturating_add(1);
+                    } else {
+                        u.int_hi = mid.wrapping_sub(1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Go's `DiscoverActiveAddresses` (`wallet/discovery.go:716-979`):
+    /// discovers used accounts (when `discover_accts` is true) and used
+    /// addresses on external/internal branches from `start_block`, syncing
+    /// address rows through `last_used + gap_limit` and updating address
+    /// buffers without resetting cursors backwards.
+    ///
+    /// If the wallet is on the legacy coin type, no usage is found, and
+    /// `disable_coin_type_upgrades` is `false`, upgrades to SLIP0044 and runs
+    /// discovery a second time.
+    ///
+    /// # Errors
+    ///
+    /// Wrapped in `wallet.DiscoverActiveAddresses`.
+    pub fn discover_active_addresses(
+        &self,
+        ctx: &Ctx,
+        n: &dyn NetworkBackend,
+        start_block: &Hash,
+        discover_accts: bool,
+        gap_limit: u32,
+    ) -> Result<(), AnyError> {
+        const OP: Op = Op::new("wallet.DiscoverActiveAddresses");
+        let (_, slip0044_coin_type) = udb_coin_types(&ChainParams::from(self.chain_params()));
+
+        let (coin_type_known, is_slip0044_coin_type) = self
+            .store()
+            .view(|tx| -> Result<(bool, bool), AnyError> {
+                let mut r = tx;
+                match self.manager().coin_type(&mut r) {
+                    Ok(ct) => Ok((true, ct == slip0044_coin_type)),
+                    Err(err) if err.is_kind(Kind::WatchingOnly) => Ok((false, false)),
+                    Err(err) => Err(err),
+                }
+            })
+            .map_err(wrap(OP))?;
+
+        let mut block_addresses = BlockCommitmentCache::new();
+
+        // 1. Account discovery (seed restore).
+        if discover_accts {
+            let mut coin_type_priv_key = self
+                .store()
+                .view(|tx| -> Result<ExtendedKey, AnyError> {
+                    let mut r = tx;
+                    self.manager().coin_type_priv_key(&mut r)
+                })
+                .map_err(wrap(OP))?;
+
+            let last_used_res = if let Some(rpc) = n.used_addresses_querier() {
+                self.find_last_used_account_exists(ctx, rpc, &coin_type_priv_key)
+            } else {
+                self.find_last_used_account_cfilters(
+                    ctx,
+                    n,
+                    &mut block_addresses,
+                    &coin_type_priv_key,
+                    gap_limit,
+                    start_block,
+                )
+            };
+            coin_type_priv_key.zero();
+            let last_used = last_used_res.map_err(wrap(OP))?;
+
+            if last_used != 0 {
+                let (last_recorded, acct_xpubs) = self
+                    .store()
+                    .update(
+                        |tx| -> Result<(u32, BTreeMap<u32, ExtendedKey>), AnyError> {
+                            let last_recorded = self.manager().last_account(tx)?;
+                            let mut xpubs = BTreeMap::new();
+                            for acct_num in last_recorded.saturating_add(1)..=last_used {
+                                let name = format!("account-{acct_num}");
+                                let created = self.manager().new_account(tx, name.as_bytes())?;
+                                let xpub = self.manager().account_extended_pub_key(tx, created)?;
+                                xpubs.insert(created, xpub);
+                            }
+                            Ok((last_recorded, xpubs))
+                        },
+                    )
+                    .map_err(wrap(OP))?;
+
+                // OQ4 (a) / QK-0232 / QK-0258: reproduce Go's zero-initialized
+                // addressBuffer (`last_used = 0, cursor = 0`) on newly
+                // discovered accounts.
+                let mut bufs = self.buffers();
+                for acct in last_recorded.saturating_add(1)..=last_used {
+                    if let std::collections::hash_map::Entry::Vacant(entry) = bufs.entry(acct)
+                        && let Some(xpub) = acct_xpubs.get(&acct)
+                    {
+                        let (ext_key, int_key) =
+                            derive_branches(xpub).map_err(|err| e!(OP, AnyError::foreign(err)))?;
+                        entry.insert(AccountData {
+                            ext: AddressBuffer {
+                                branch_xpub: ext_key,
+                                state: BranchCursor {
+                                    last_used: 0,
+                                    cursor: 0,
+                                    last_watched: 0,
+                                },
+                            },
+                            int: AddressBuffer {
+                                branch_xpub: int_key,
+                                state: BranchCursor {
+                                    last_used: 0,
+                                    cursor: 0,
+                                    last_watched: 0,
+                                },
+                            },
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Address discovery within every known account.
+        let mut finder = self
+            .new_addr_finder(gap_limit, block_addresses)
+            .map_err(wrap(OP))?;
+        let prior_last_used: Vec<(u32, u32)> = finder
+            .usage
+            .iter()
+            .map(|u| (u.ext_last_used, u.int_last_used))
+            .collect();
+
+        if let Some(rpc) = n.used_addresses_querier() {
+            self.find_addrs_exists(ctx, rpc, &mut finder)
+                .map_err(wrap(OP))?;
+        } else {
+            self.find_addrs_cfilters(ctx, n, start_block, &mut finder)
+                .map_err(wrap(OP))?;
+        }
+
+        // 3. Persist discovered addresses + gap_limit buffer in 256-child chunks
+        //    and update last_used / cursor without moving cursors backwards.
+        for (i, u) in finder.usage.iter().enumerate() {
+            let acct = u.account;
+            let (prev_ext, prev_int) = prior_last_used[i];
+
+            sync_branch_chunks(
+                ctx,
+                self,
+                acct,
+                EXTERNAL_BRANCH,
+                prev_ext,
+                u.ext_last_used.wrapping_add(gap_limit),
+            )
+            .map_err(wrap(OP))?;
+
+            sync_branch_chunks(
+                ctx,
+                self,
+                acct,
+                INTERNAL_BRANCH,
+                prev_int,
+                u.int_last_used.wrapping_add(gap_limit),
+            )
+            .map_err(wrap(OP))?;
+
+            // Lock order (QK-0255): store write transaction BEFORE
+            // address_buffers mutex.
+            self.store()
+                .update(|dbtx| -> Result<(), AnyError> {
+                    if u.ext_last_used < HARDENED_KEY_START {
+                        self.manager().mark_used_child_index(
+                            dbtx,
+                            acct,
+                            EXTERNAL_BRANCH,
+                            u.ext_last_used,
+                        )?;
+                    }
+                    if u.int_last_used < HARDENED_KEY_START {
+                        self.manager().mark_used_child_index(
+                            dbtx,
+                            acct,
+                            INTERNAL_BRANCH,
+                            u.int_last_used,
+                        )?;
+                    }
+                    let props = self.manager().account_properties(dbtx, acct)?;
+
+                    let mut bufs = self.buffers();
+                    if let Some(acct_data) = bufs.get_mut(&acct) {
+                        advance_buffer_after_discovery(
+                            &mut acct_data.ext.state,
+                            props.last_used_external_index,
+                        );
+                        advance_buffer_after_discovery(
+                            &mut acct_data.int.state,
+                            props.last_used_internal_index,
+                        );
+                    }
+                    Ok(())
+                })
+                .map_err(wrap(OP))?;
+        }
+
+        // 4. Legacy -> SLIP0044 automatic coin type upgrade when unused.
+        if !coin_type_known || is_slip0044_coin_type {
+            return Ok(());
+        }
+        if self.disable_coin_type_upgrades()
+            || finder.usage.len() != 1
+            || finder.usage[0].ext_last_used != u32::MAX
+            || finder.usage[0].int_last_used != u32::MAX
+        {
+            return Ok(());
+        }
+
+        // Go logs an upgrade error (e.g. wallet locked) and continues on the
+        // legacy coin type without failing DiscoverActiveAddresses.
+        if self.upgrade_to_slip0044_coin_type().is_err() {
+            return Ok(());
+        }
+
+        // Perform address discovery a second time using the upgraded coin type.
+        self.discover_active_addresses(ctx, n, start_block, discover_accts, gap_limit)
+    }
+}
+
+/// Matches a slice of `MainChainFilter`s against `data_refs` (parallelizing on
+/// large batches via `std::thread::scope`) and appends matching block hashes
+/// in block order.
+fn match_filters_into(filters: &[MainChainFilter], data_refs: &[&[u8]], out: &mut Vec<Hash>) {
+    if filters.len() < 128 {
+        for cf in filters {
+            if cf.filter.n() > 0 && cf.filter.matches_any(cf.key, data_refs) {
+                out.push(cf.block_hash);
+            }
+        }
+        return;
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(filters.len());
+    let chunk_size = filters.len().div_ceil(workers);
+    let partial: Vec<Vec<Hash>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in filters.chunks(chunk_size) {
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                for cf in chunk {
+                    if cf.filter.n() > 0 && cf.filter.matches_any(cf.key, data_refs) {
+                        local.push(cf.block_hash);
+                    }
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    for local in partial {
+        out.extend(local);
+    }
+}
+
+/// Same as [`match_filters_into`], skipping blocks already in `cache`.
+fn match_uncached_filters_into(
+    filters: &[MainChainFilter],
+    cache: &BlockCommitmentCache,
+    data_refs: &[&[u8]],
+    out: &mut Vec<Hash>,
+) {
+    if filters.len() < 128 {
+        for cf in filters {
+            if cf.filter.n() > 0
+                && !cache.contains_key(&cf.block_hash)
+                && cf.filter.matches_any(cf.key, data_refs)
+            {
+                out.push(cf.block_hash);
+            }
+        }
+        return;
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(filters.len());
+    let chunk_size = filters.len().div_ceil(workers);
+    let partial: Vec<Vec<Hash>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in filters.chunks(chunk_size) {
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                for cf in chunk {
+                    if cf.filter.n() > 0
+                        && !cache.contains_key(&cf.block_hash)
+                        && cf.filter.matches_any(cf.key, data_refs)
+                    {
+                        local.push(cf.block_hash);
+                    }
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    for local in partial {
+        out.extend(local);
+    }
+}
+
+/// Go's chunked `SyncAccountToAddrIndex` loop (`wallet/discovery.go:854-891`)
+/// preserving Go's exact `uint32` wrapping arithmetic when `start == u32::MAX`.
+fn sync_branch_chunks(
+    ctx: &Ctx,
+    w: &Wallet,
+    acct: u32,
+    branch: u32,
+    start: u32,
+    max_idx: u32,
+) -> Result<(), AnyError> {
+    let mut j = start;
+    loop {
+        if let Some(err) = ctx.err() {
+            return Err(err);
+        }
+        let next = j.wrapping_add(SYNC_ADDR_CHUNK);
+        let to = next.min(max_idx);
+        w.store().update(|dbtx| -> Result<(), AnyError> {
+            w.manager()
+                .sync_account_to_addr_index(dbtx, acct, to, branch)
+        })?;
+        if to == max_idx {
+            break;
+        }
+        j = next;
+    }
+    Ok(())
+}
+
+/// Go's cursor-preserving update (`wallet/discovery.go:920-935`, tested by
+/// upstream `TestDiscoveryCursorPos`).
+fn advance_buffer_after_discovery(buf: &mut BranchCursor, props_last_used: u32) {
+    if props_last_used.wrapping_add(1) > buf.last_used.wrapping_add(1) {
+        buf.cursor = buf
+            .cursor
+            .wrapping_add(buf.last_used.wrapping_sub(props_last_used));
+        if buf.cursor > (u32::MAX >> 1) {
+            buf.cursor = 0;
+        }
+        buf.last_used = props_last_used;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use dcroxide_chaincfg::simnet_params;
+    use purse_errors::Op;
+    use purse_snacl::Limits;
+    use purse_store::Store;
+
+    use crate::addresses::{DEFAULT_ACCOUNT_GAP_LIMIT, DEFAULT_GAP_LIMIT, derive_child_address};
+    use crate::ctx::Ctx;
+    use crate::network::OfflineNetworkBackend;
+    use crate::select::ProcessRandom;
+    use crate::wallet::{Config, Wallet, create};
+
+    /// Exact port of upstream `TestDiscoveryCursorPos`
+    /// (`wallet/discovery_test.go:16-101`).
+    #[test]
+    fn test_discovery_cursor_pos() {
+        let params = simnet_params();
+        let dir = std::env::current_exe()
+            .expect("exe")
+            .parent()
+            .expect("dir")
+            .join("test_discovery_cursor_pos");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store = Arc::new(Store::create(&dir.join("wallet.redb")).expect("store"));
+
+        let seed = [0x42u8; 32];
+        let mut rng = ProcessRandom;
+        let limits = Limits::default();
+        create(
+            &store,
+            &params,
+            b"public",
+            b"private",
+            Some(&seed),
+            &mut rng,
+            &limits,
+        )
+        .expect("create");
+
+        let cfg = Config {
+            gap_limit: DEFAULT_GAP_LIMIT,
+            account_gap_limit: DEFAULT_ACCOUNT_GAP_LIMIT,
+            disable_coin_type_upgrades: true,
+            ..Config::default()
+        };
+        let w = Wallet::open(
+            store,
+            params.clone(),
+            b"public",
+            cfg,
+            Box::new(ProcessRandom),
+            limits,
+        )
+        .expect("open");
+        let ctx = Ctx::background();
+
+        // Advance cursor within gap limit without recording returned addresses
+        // in the database.
+        let xpub = {
+            let mut bufs = w.buffers();
+            let ext = &mut bufs.get_mut(&0).expect("acct 0").ext;
+            ext.state.cursor = 9;
+            ext.branch_xpub.clone()
+        };
+
+        // Perform address discovery; wallet only holds genesis block.
+        let network = OfflineNetworkBackend;
+        w.discover_active_addresses(&ctx, &network, &params.genesis_hash, false, w.gap_limit())
+            .expect("discover 1");
+
+        let [ext_state, _] = w.address_buffer_state(0).expect("state 1");
+        assert_eq!(ext_state.last_used, u32::MAX, "lastUsed was reset");
+        assert_eq!(ext_state.cursor, 9, "cursor was reset");
+
+        // Mark address 4 as used and 0..=9 as returned, then run discovery
+        // again. Cursor must drop by 5 (from 9 to 4) while last_used advances
+        // from u32::MAX to 4 so the next issued address is still index 10.
+        let addr4 = derive_child_address(&xpub, 4, &params).expect("addr4");
+        let empty_op = Op::new("");
+        w.store()
+            .update(|dbtx| -> Result<(), purse_errors::AnyError> {
+                w.manager().mark_returned_child_index(dbtx, 0, 0, 9)?;
+                let maddr4 = w.manager().address(dbtx, &addr4)?;
+                w.mark_used_address(&empty_op, dbtx, &maddr4)
+            })
+            .expect("mark used");
+
+        w.discover_active_addresses(&ctx, &network, &params.genesis_hash, false, w.gap_limit())
+            .expect("discover 2");
+
+        let [ext_state, _] = w.address_buffer_state(0).expect("state 2");
+        assert_eq!(ext_state.last_used, 4, "lastUsed mismatch");
+        assert_eq!(ext_state.cursor, 4, "cursor mismatch");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

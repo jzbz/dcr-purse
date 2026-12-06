@@ -311,6 +311,7 @@ func main() {
 		"wallet.p2.accounts":                dispatch("wallet.p2.accounts"),
 		"wallet.p4.notifications":           dispatch("wallet.p4.notifications"),
 		"wallet.p5.chain_switch":            dispatch("wallet.p5.chain_switch"),
+		"wallet.p6.rescan_discovery":        dispatch("wallet.p6.rescan_discovery"),
 	})
 }
 
@@ -1769,6 +1770,9 @@ func handle(ctx context.Context, cmd string, raw json.RawMessage) (any, error) {
 				"rescan_point": rp3Str,
 			},
 		}, nil
+
+	case "wallet.p6.rescan_discovery":
+		return handleP6RescanDiscovery(ctx, raw)
 
 	default:
 		return nil, fmt.Errorf("unknown command %q", cmd)

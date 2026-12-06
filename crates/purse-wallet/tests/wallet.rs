@@ -196,12 +196,14 @@ fn open_keeps_the_configuration() {
         relay_fee: Amount(12_345),
         allow_high_fees: true,
         watch_last: 4,
+        disable_coin_type_upgrades: true,
     };
     let w = test_wallet(dcroxide_chaincfg::regnet_params(), cfg, Some(&[9u8; 32]));
     assert_eq!(w.gap_limit(), 33);
     assert_eq!(w.account_gap_limit(), 7);
     assert_eq!(w.watch_last(), 4);
     assert!(w.allows_high_fees());
+    assert!(w.disable_coin_type_upgrades());
     assert_eq!(w.relay_fee(), Amount(12_345));
     assert_eq!(w.chain_params().name, "regnet");
     // A new wallet's tip is the genesis block.

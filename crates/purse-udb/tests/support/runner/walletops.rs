@@ -330,6 +330,7 @@ impl Runner {
                     .ok_or_else(|| fault(format!("{}: allow_high_fees must be a boolean", a.op)))?,
             },
             watch_last: opt_u32("watch_last")?.unwrap_or(0),
+            disable_coin_type_upgrades: false,
         };
         let recording = match a.has("backend").then(|| a.str("backend")).transpose()? {
             None | Some("none") => false,

@@ -474,6 +474,7 @@ mod chain_read;
 mod consolidate;
 mod createtx;
 mod ctx;
+mod discovery;
 mod lock;
 pub mod maturity;
 mod message;
@@ -483,6 +484,7 @@ mod notifications;
 mod notify;
 mod policies;
 mod queries;
+mod rescan;
 mod scripted;
 mod secrets;
 mod select;
@@ -516,7 +518,7 @@ pub use multisig::{
 };
 pub use network::{
     AgendaInfo, DeploymentsQuerier, ERR_OFFLINE_NETWORK_BACKEND, FilterProof, MixMessage,
-    NetworkBackend, OfflineNetworkBackend, RescanSave,
+    NetworkBackend, OfflineNetworkBackend, RescanSave, UsedAddressesQuerier,
 };
 pub use notifications::{
     AccountBalance, AccountNotification, AccountNotificationsClient, ConfirmationBatch,
@@ -534,6 +536,7 @@ pub use queries::{
     ListTransactionsTxType, TransactionSummary, TransactionSummaryInput, TransactionSummaryOutput,
     TransactionType, is_either_coinbase_tx, tx_transaction_type,
 };
+pub use rescan::{MainChainFilter, RescanFilter, RescanProgress};
 pub use scripted::{FilterLoad, NOT_SCRIPTED_TEXT, ScriptedBackend, ScriptedError};
 pub use secrets::SecretsSource;
 pub use select::{Input, ProcessRandom, prng_source};

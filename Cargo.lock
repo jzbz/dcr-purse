@@ -1053,6 +1053,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "purse-rpcsync"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "dcroxide-chaincfg",
+ "dcroxide-chainhash",
+ "dcroxide-gcs",
+ "dcroxide-stake",
+ "dcroxide-txscript",
+ "dcroxide-wire",
+ "purse-chain",
+ "purse-ctx",
+ "purse-dcrd-client",
+ "purse-dcrutil",
+ "purse-errors",
+ "purse-store",
+ "purse-udb",
+ "purse-wallet",
+ "purse-wsrpc",
+ "redb",
+ "serde_json",
+]
+
+[[package]]
 name = "purse-seed"
 version = "0.1.0"
 dependencies = [

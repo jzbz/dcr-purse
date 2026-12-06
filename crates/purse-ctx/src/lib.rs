@@ -151,6 +151,27 @@ impl Ctx {
         )
     }
 
+    /// Like [`Ctx::with_cancel`], except the returned child context is
+    /// cancelled when *either* `self` *or* `other` is cancelled (or when the
+    /// returned [`Cancel`] handle is invoked/dropped). Uses weak child links
+    /// with zero background threads (used by `NetworkBackend::wrap_context`).
+    #[must_use]
+    pub fn with_cancel_on(&self, other: &Ctx) -> (Ctx, Cancel) {
+        let (child, cancel) = self.with_cancel();
+        if let (Some(child_node), Some(other_node)) = (&child.node, &other.node) {
+            let mut st = other_node.lock();
+            if let Some(err) = &st.err {
+                let err = err.clone();
+                drop(st);
+                child_node.cancel(&err);
+            } else {
+                st.children.retain(|w| w.strong_count() > 0);
+                st.children.push(Arc::downgrade(child_node));
+            }
+        }
+        (child, cancel)
+    }
+
     /// Go's `ctx.Err()`: `None` while the context is live, else the error
     /// it was cancelled with ([`CANCELED`]).
     #[must_use]
@@ -278,5 +299,23 @@ mod tests {
         let (a, _cancel_a) = Ctx::background().with_cancel();
         Cancel::noop().cancel();
         assert!(!a.is_done());
+    }
+
+    #[test]
+    fn with_cancel_on_cancels_from_either_parent() {
+        let (p1, c1) = Ctx::background().with_cancel();
+        let (p2, c2) = Ctx::background().with_cancel();
+        let (child, _cc) = p1.with_cancel_on(&p2);
+        assert!(!child.is_done());
+        c2.cancel();
+        assert!(child.is_done());
+        assert!(!p1.is_done());
+        c1.cancel();
+
+        let (p3, _c3) = Ctx::background().with_cancel();
+        let (already, c_already) = Ctx::background().with_cancel();
+        c_already.cancel();
+        let (child2, _cc2) = p3.with_cancel_on(&already);
+        assert!(child2.is_done());
     }
 }

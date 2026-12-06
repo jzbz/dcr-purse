@@ -41,6 +41,7 @@ use dcroxide_gcs::FilterV2;
 use dcroxide_gcs::blockcf2::{self, PrevScripter};
 use dcroxide_standalone::{BigInt, calc_work};
 use dcroxide_wire::{BlockHeader, MsgTx, OutPoint};
+use purse_chain::difficulty::ValidationFailure;
 use purse_chain::{
     BlockNode, DCP0001, MainChainSource, SidechainForest, cfilter_v2_header_commitment,
     checkpoint_hash,
@@ -126,6 +127,39 @@ fn chain_total_work(chain: &[BlockNode]) -> BigInt {
 }
 
 impl Wallet {
+    /// Go's `ValidateHeaderChainDifficulties` (`wallet/difficulty.go:845`):
+    /// validates proof-of-work and proof-of-stake difficulties for every block
+    /// in `chain[start_idx..]` against the wallet's main chain and
+    /// [`DifficultyValidator`](purse_chain::DifficultyValidator).
+    pub fn validate_header_chain_difficulties(
+        &self,
+        chain: &[BlockNode],
+        start_idx: usize,
+    ) -> Result<(), ValidationFailure> {
+        let mut inner_err: Option<ValidationFailure> = None;
+        let view_res: Result<(), AnyError> = self.store().view(|tx| {
+            let mut r = tx;
+            let src = StoreHeaderSource::new(self.tx_store(), &mut r);
+            if let Err(vf) = self
+                .difficulty_validator()
+                .validate_header_chain_difficulties(&src, chain, start_idx)
+            {
+                inner_err = Some(vf);
+            }
+            Ok(())
+        });
+        if let Some(vf) = inner_err {
+            return Err(vf);
+        }
+        if let Err(err) = view_res {
+            return Err(ValidationFailure {
+                invalid_from: None,
+                err,
+            });
+        }
+        Ok(())
+    }
+
     /// Go's `EvaluateBestChain` (`wallet/sidechains.go:417-465`): returns the
     /// best chain in `forest` with strictly more work than the current main
     /// chain (empty if no sidechain beats the current tip).

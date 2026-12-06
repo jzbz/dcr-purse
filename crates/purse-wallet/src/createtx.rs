@@ -1042,6 +1042,27 @@ impl Wallet {
         Ok(())
     }
 
+    /// Go's `PublishUnminedTransactions` (`wallet/wallet.go:5172-5183`):
+    /// rebroadcasts all unmined published transactions in dependency order
+    /// through `n`.
+    ///
+    /// # Errors
+    ///
+    /// Wrapped in `wallet.PublishUnminedTransactions`.
+    pub fn publish_unmined_transactions(
+        &self,
+        ctx: &Ctx,
+        n: &dyn NetworkBackend,
+    ) -> Result<(), AnyError> {
+        const OP: Op = Op::new("wallet.PublishUnminedTransactions");
+        let unmined = self
+            .unmined_transactions()
+            .map_err(|err| AnyError::from(e!(OP, err)))?;
+        n.publish_transactions(ctx, &unmined)
+            .map_err(|err| AnyError::from(e!(OP, err)))?;
+        Ok(())
+    }
+
     /// Go's `SetPublished` (`wallet/wallet.go:5635-5649`): in one write
     /// transaction, removes (`published`) or sets the unpublished mark of
     /// `hash`, whether or not the wallet records the transaction, as the

@@ -1,0 +1,34 @@
+[package]
+name = "purse-rpcsync"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "dcrd JSON-RPC websocket chain synchronizer (dcrwallet chain package) for dcr-purse"
+
+[lints]
+workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+dcroxide-chainhash.workspace = true
+dcroxide-gcs.workspace = true
+dcroxide-stake.workspace = true
+dcroxide-txscript.workspace = true
+dcroxide-wire.workspace = true
+purse-chain = { path = "../purse-chain" }
+purse-ctx.workspace = true
+purse-dcrd-client = { path = "../purse-dcrd-client" }
+purse-dcrutil.workspace = true
+purse-errors.workspace = true
+purse-store = { path = "../purse-store" }
+purse-wallet = { path = "../purse-wallet" }
+purse-wsrpc.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+
+[dev-dependencies]
+dcroxide-chaincfg.workspace = true
+purse-udb = { path = "../purse-udb" }
+redb.workspace = true

@@ -20,9 +20,10 @@ use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 
 use crate::frame::{
-    CLOSE_NORMAL, PONG_WRITE_WAIT, SocketCloser, TransportReader, TransportWriter, WRITE_WAIT,
-    WsEvent, format_close_error, handshake, read_ws_event, write_close_frame, write_ping_frame,
-    write_pong_frame, write_text_message,
+    CLOSE_NORMAL, PONG_WRITE_WAIT, SocketCloser, TransportReader, TransportWriter,
+    WRITE_FRAGMENT_SIZE, WRITE_WAIT, WsEvent, append_small_text_frame, format_close_error,
+    handshake, read_ws_event, write_close_frame, write_ping_frame, write_pong_frame,
+    write_text_message,
 };
 use crate::jsonrpc::{ERR_UNKNOWN_RESPONSE_ID, IncomingFrame, decode_incoming, encode_request};
 use crate::tls::{TlsOptions, build_client_config};
@@ -532,14 +533,52 @@ fn writer_loop(
             }
             recv(req_rx) -> msg => match msg {
                 Ok(req) => {
-                    let res = write_text_message(&mut writer, &req.payload, |w| {
-                        while let Ok(cmd) = ctrl_rx.try_recv() {
-                            if handle_ctrl(cmd, w)? {
-                                return Ok(true);
+                    let res = if req.payload.len() <= WRITE_FRAGMENT_SIZE {
+                        let mut batch = Vec::with_capacity(64 * 1024);
+                        let mut r = append_small_text_frame(&mut writer, &req.payload, &mut batch);
+                        let mut oversized: Option<WriteReq> = None;
+                        while r.is_ok() && batch.len() < 48 * 1024 && ctrl_rx.is_empty() {
+                            match req_rx.try_recv() {
+                                Ok(next) if next.payload.len() <= WRITE_FRAGMENT_SIZE => {
+                                    r = append_small_text_frame(
+                                        &mut writer,
+                                        &next.payload,
+                                        &mut batch,
+                                    );
+                                }
+                                Ok(next) => {
+                                    oversized = Some(next);
+                                    break;
+                                }
+                                Err(_) => break,
                             }
                         }
-                        Ok(false)
-                    });
+                        if r.is_ok() {
+                            r = writer.write_all_timeout(&batch, WRITE_WAIT);
+                        }
+                        if r.is_ok()
+                            && let Some(big) = oversized
+                        {
+                            r = write_text_message(&mut writer, &big.payload, |w| {
+                                while let Ok(cmd) = ctrl_rx.try_recv() {
+                                    if handle_ctrl(cmd, w)? {
+                                        return Ok(true);
+                                    }
+                                }
+                                Ok(false)
+                            });
+                        }
+                        r
+                    } else {
+                        write_text_message(&mut writer, &req.payload, |w| {
+                            while let Ok(cmd) = ctrl_rx.try_recv() {
+                                if handle_ctrl(cmd, w)? {
+                                    return Ok(true);
+                                }
+                            }
+                            Ok(false)
+                        })
+                    };
                     if let Err(err) = res {
                         inner.set_err(AnyError::new(err.to_string()));
                         return;

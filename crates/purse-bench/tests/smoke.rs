@@ -44,7 +44,7 @@ fn smoke_session_agrees_with_go() {
     let rust_out = report::parse(&rust_run, Side::Rust).expect("parse rust");
     assert!(rust_out.skips.is_empty(), "{:?}", rust_out.skips);
     let rust_names: Vec<&str> = rust_out.results.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(rust_names.len(), 40, "{rust_names:?}");
+    assert_eq!(rust_names.len(), 42, "{rust_names:?}");
     for (name, _) in &go_out.results {
         assert!(rust_names.contains(&name.as_str()), "{name}");
     }
@@ -139,6 +139,15 @@ fn smoke_session_agrees_with_go() {
         "createtx.send_treasury_shape".to_owned(),
     ];
     for name in &createtx_checks {
+        let rust = rust_out.checks.get(name);
+        assert!(rust.is_some(), "no CHECK {name} on the Rust side");
+        assert_eq!(rust, go_out.checks.get(name), "{name}");
+    }
+
+    for name in ["rpcsync.sync", "rpcsync.rescan"] {
+        assert!(rust_names.contains(&name), "missing {name}");
+    }
+    for name in ["rpcsync.sync_state", "rpcsync.rescan_state"] {
         let rust = rust_out.checks.get(name);
         assert!(rust.is_some(), "no CHECK {name} on the Rust side");
         assert_eq!(rust, go_out.checks.get(name), "{name}");

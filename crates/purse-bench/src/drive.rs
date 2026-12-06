@@ -166,6 +166,21 @@ pub fn drive(opts: &DriveOptions) -> Result<Outcome, String> {
     );
     let _ = writeln!(notes, "load average at start: {}", loadavg());
 
+    let rpcsync_selected =
+        opts.cfg.only.is_empty()
+            || opts.cfg.only.iter().any(|s| {
+                "rpcsync.sync".contains(s.as_str()) || "rpcsync.rescan".contains(s.as_str())
+            });
+    let mock_rpc = if rpcsync_selected && std::env::var_os("PURSE_BENCH_RPC_ADDR").is_none() {
+        Some(crate::rpcsync::MockRpcServer::start(opts.cfg.smoke))
+    } else {
+        None
+    };
+    let extra_env: Vec<(String, String)> = mock_rpc
+        .as_ref()
+        .map(crate::rpcsync::MockRpcServer::env_vars)
+        .unwrap_or_default();
+
     let mut runs: Vec<(Side, RunOutput)> = Vec::new();
     for run in 1..=opts.runs {
         let order = if run % 2 == 1 {
@@ -174,10 +189,11 @@ pub fn drive(opts: &DriveOptions) -> Result<Outcome, String> {
             [Side::Go, Side::Rust]
         };
         for side in order {
-            let output = run_one(opts, &go_bin, side, run)?;
+            let output = run_one(opts, &go_bin, side, run, &extra_env)?;
             runs.push((side, output));
         }
     }
+    drop(mock_rpc);
     let _ = writeln!(notes, "load average at end: {}", loadavg());
     let _ = writeln!(notes, "finished (UTC): {}", utc_now());
 
@@ -261,6 +277,7 @@ fn run_one(
     go_bin: &Path,
     side: Side,
     run: usize,
+    extra_env: &[(String, String)],
 ) -> Result<RunOutput, String> {
     let (bin, args): (&Path, Vec<String>) = match side {
         Side::Rust => {
@@ -304,6 +321,9 @@ fn run_one(
         None => Command::new(bin),
     };
     cmd.args(&args);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     eprintln!("purse-bench: run {run} of {}: {}", opts.runs, side.as_str());
     let mut text = format!(
         "# side {} run {run} of {}\n# start (UTC) {} load {}\n",

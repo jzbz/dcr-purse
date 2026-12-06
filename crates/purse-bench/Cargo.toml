@@ -28,16 +28,23 @@ dcroxide-txscript.workspace = true
 # already in the graph through purse-wallet.
 dcroxide-chainhash.workspace = true
 dcroxide-gcs.workspace = true
+dcroxide-standalone.workspace = true
 dcroxide-wire.workspace = true
+purse-ctx = { path = "../purse-ctx" }
+purse-dcrd-client = { path = "../purse-dcrd-client" }
 purse-errors.workspace = true
+purse-rpcsync = { path = "../purse-rpcsync" }
 purse-store = { path = "../purse-store" }
 purse-txauthor.workspace = true
 purse-txrules.workspace = true
 purse-udb = { path = "../purse-udb" }
 purse-wallet = { path = "../purse-wallet" }
 # HMAC-SHA512 on its own, the same releases purse-hdkeychain derives with;
-# SHA-256 for the digests the two sides cross-check.
+# SHA-256 for the digests the two sides cross-check; SHA-1 + serde_json for
+# the shared loopback mock dcrd server used when PURSE_BENCH_RPC_ADDR is unset.
 hmac = { version = "0.13", default-features = false }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha1.workspace = true
 sha2 = { version = "0.11", default-features = false }
 # SplitMix64 (the generator both sides draw inputs from), the oracle
 # directory, the reference Go release.

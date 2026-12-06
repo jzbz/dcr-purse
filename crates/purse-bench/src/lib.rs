@@ -72,6 +72,8 @@
 //! | `restore.discovery` (once) | `DiscoverActiveAddresses` from genesis across 50,000 blocks / 200 wallet transactions across 3 SLIP0044 accounts (legacy→SLIP0044 auto-upgrade + cfilter discovery) | — (Phase 5's restore clause: no slower than Go) |
 //! | `restore.rescan` (once) | `Rescan` from genesis over those 50,000 blocks using an in-memory SPV-style cfilter backend | — (Phase 5's restore clause: no slower than Go) |
 //! | `restore.discovery_rescan` (once) | `DiscoverActiveAddresses` followed by `Rescan` from genesis (local work only; emits `restore_peak_rss_anon_kib` and `restore_vm_hwm_kib` on Linux) | — (Phase 5's restore clause: ≥ 3× faster than Go, peak anonymous RSS no higher than Go) |
+//! | `rpcsync.sync` (once) | end-to-end RPC-mode `Syncer::run` (headers, pipelined `getcfilterv2`, difficulty/commitment validation, `ChainSwitch`, `existsaddresses` discovery, `loadtxfilter`, RPC `rescan`) against a live `dcrd` node (`PURSE_BENCH_RPC_ADDR`) or shared loopback mock `dcrd` server (10,000 blocks / 100 txs; 128 blocks / 16 txs in smoke mode) | — (Phase 6's RPC-mode sync clause: no slower than Go) |
+//! | `rpcsync.rescan` (once) | RPC-mode `Wallet::rescan_from_height` on an already-synced wallet over the live WebSocket `rescan` RPC (emits `rpcsync_peak_rss_anon_kib` and `rpcsync_vm_hwm_kib` on Linux) | — (Phase 6's RPC-mode rescan clause: no slower than Go) |
 //!
 //! The base58 workloads (`crypto.base58check_*` and the two `hd.*xpub*`)
 //! take a different string, or the input of a different string, on every
@@ -159,4 +161,5 @@ pub mod drive;
 pub mod harness;
 pub mod report;
 pub mod restore;
+pub mod rpcsync;
 pub mod workloads;

@@ -110,6 +110,7 @@ pub fn run_all<W: Write>(h: &mut Harness<W>) {
     sign(h);
     createtx(h);
     crate::restore::run(h);
+    crate::rpcsync::run_rpcsync(h);
 }
 
 /// SHA-256 over the lines, each followed by a newline, in hex.

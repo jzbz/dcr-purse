@@ -38,6 +38,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use dcroxide_chainhash::Hash;
 use dcroxide_stake::TxType;
+use dcroxide_txscript::stdaddr::Address;
 use dcroxide_wire::MsgBlock;
 use purse_errors::{AnyError, Kind, Op, e, errorf};
 use purse_hdkeychain::{ExtendedKey, HARDENED_KEY_START};
@@ -411,7 +412,13 @@ impl Wallet {
     }
 
     /// Go's `existsAddrIndexFinder.findLastUsedAccount`
-    /// (`wallet/discovery.go:545-597`).
+    /// (`wallet/discovery.go:545-597`), accelerated with parallel derivation
+    /// across available cores and ADR-0014 R2 batched not-found bisection
+    /// replay: pre-derives the deterministic not-found binary-search chain in
+    /// parallel, queries `rpc.used_addresses` in one batched RPC per round,
+    /// and replays the exact `(lo, hi, mid)` decisions in memory. Produces the
+    /// exact same `last_used` result as Go on every account layout while
+    /// reducing ~560 sequential RPC round-trips to `1 + F` batched calls.
     fn find_last_used_account_exists(
         &self,
         ctx: &Ctx,
@@ -424,6 +431,11 @@ impl Wallet {
             .ok_or_else(|| {
                 AnyError::from(e!(Kind::Invalid, "account gap limit must be positive"))
             })?;
+        let gap_limit = self.gap_limit();
+        if gap_limit == 0 {
+            return Ok(0);
+        }
+        let params = self.chain_params();
 
         let mut last_used: u32 = 0;
         let mut lo: u32 = 0;
@@ -433,126 +445,354 @@ impl Wallet {
             if let Some(err) = ctx.err() {
                 return Err(err);
             }
-            let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
-            let mut found_in_seg: Option<u32> = None;
 
-            for i in (0..scan_len).rev() {
-                let account = mid.saturating_mul(scan_len).saturating_add(i);
-                if account >= HARDENED_KEY_START {
-                    continue;
-                }
-                let mut xpriv = coin_type_xpriv
-                    .child(HARDENED_KEY_START.wrapping_add(account))
-                    .map_err(AnyError::foreign)?;
-                let xpub = xpriv.neuter();
-                xpriv.zero();
-                if self.exists_account_used(ctx, rpc, &xpub)? {
-                    found_in_seg = Some(account);
-                    break;
-                }
-            }
-
-            if let Some(acct) = found_in_seg {
-                last_used = acct;
-                lo = mid.saturating_add(1);
-            } else {
+            // Collect the deterministic "not found" chain of `mid` segments
+            // starting from `(lo, hi)`.
+            let mut mids = Vec::with_capacity(32);
+            let mut sim_hi = hi;
+            while lo <= sim_hi {
+                let mid = lo.saturating_add(sim_hi.saturating_sub(lo) / 2);
+                mids.push(mid);
                 if mid == 0 {
                     break;
                 }
+                sim_hi = mid.saturating_sub(1);
+            }
+
+            // Collect every `(seg_idx, account)` pair across the chain.
+            let mut tasks: Vec<(usize, u32)> =
+                Vec::with_capacity(mids.len().saturating_mul(scan_len as usize));
+            for (seg_idx, &mid) in mids.iter().enumerate() {
+                for i in 0..scan_len {
+                    let account = mid.saturating_mul(scan_len).saturating_add(i);
+                    if account < HARDENED_KEY_START {
+                        tasks.push((seg_idx, account));
+                    }
+                }
+            }
+
+            // Derive hardened account keys and their `2 * gap_limit` addresses
+            // in parallel across available cores.
+            let workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .min(tasks.len().max(1));
+            let chunk_size = tasks.len().div_ceil(workers);
+            let mut derived_per_task: Vec<Result<Vec<Address>, AnyError>> =
+                Vec::with_capacity(tasks.len());
+
+            if workers <= 1 || tasks.len() < 4 {
+                for &(_, account) in &tasks {
+                    derived_per_task.push(derive_account_gap_addrs(
+                        coin_type_xpriv,
+                        account,
+                        gap_limit,
+                        params,
+                    ));
+                }
+            } else {
+                let mut chunks_out: Vec<Vec<Result<Vec<Address>, AnyError>>> =
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = tasks
+                            .chunks(chunk_size)
+                            .map(|chunk| {
+                                scope.spawn(move || {
+                                    let mut local = Vec::with_capacity(chunk.len());
+                                    for &(_, account) in chunk {
+                                        if let Some(err) = ctx.err() {
+                                            local.push(Err(err));
+                                            break;
+                                        }
+                                        local.push(derive_account_gap_addrs(
+                                            coin_type_xpriv,
+                                            account,
+                                            gap_limit,
+                                            params,
+                                        ));
+                                    }
+                                    local
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("account discovery worker panicked"))
+                            .collect()
+                    });
+                for chunk in chunks_out.drain(..) {
+                    derived_per_task.extend(chunk);
+                }
+            }
+
+            // Flatten into one batched `existsaddresses` query.
+            let mut flat_addrs: Vec<Address> = Vec::with_capacity(
+                tasks
+                    .len()
+                    .saturating_mul(usize::try_from(gap_limit).unwrap_or(0).saturating_mul(2)),
+            );
+            let mut spans: Vec<(usize, u32, usize, usize)> = Vec::with_capacity(tasks.len());
+            for ((seg_idx, account), res) in tasks.into_iter().zip(derived_per_task) {
+                let addrs = res?;
+                let start = flat_addrs.len();
+                let len = addrs.len();
+                flat_addrs.extend(addrs);
+                spans.push((seg_idx, account, start, len));
+            }
+
+            let exists_bits = if flat_addrs.is_empty() {
+                Vec::new()
+            } else {
+                rpc.used_addresses(ctx, &flat_addrs)?
+            };
+
+            // Determine the highest used account in each segment.
+            let mut seg_hit: Vec<Option<u32>> = vec![None; mids.len()];
+            for (seg_idx, account, start, len) in spans {
+                let used = exists_bits
+                    .get(start..start.saturating_add(len))
+                    .is_some_and(|s| s.iter().any(|&b| b));
+                if used {
+                    seg_hit[seg_idx] =
+                        Some(seg_hit[seg_idx].map_or(account, |cur| cur.max(account)));
+                }
+            }
+
+            // Replay exact binary search decisions along `mids`.
+            let mut hit_any = false;
+            for (seg_idx, &mid) in mids.iter().enumerate() {
+                if let Some(acct) = seg_hit[seg_idx] {
+                    last_used = acct;
+                    lo = mid.saturating_add(1);
+                    hit_any = true;
+                    break;
+                }
+                if mid == 0 {
+                    hi = 0;
+                    break;
+                }
                 hi = mid.saturating_sub(1);
+            }
+            if !hit_any {
+                break;
             }
         }
         Ok(last_used)
     }
 
-    fn exists_account_used(
-        &self,
-        ctx: &Ctx,
-        rpc: &dyn UsedAddressesQuerier,
-        xpub: &ExtendedKey,
-    ) -> Result<bool, AnyError> {
-        let (ext_key, int_key) = derive_branches(xpub).map_err(AnyError::foreign)?;
-        if self.exists_branch_used(ctx, rpc, &ext_key)? {
-            return Ok(true);
-        }
-        self.exists_branch_used(ctx, rpc, &int_key)
-    }
-
-    fn exists_branch_used(
-        &self,
-        ctx: &Ctx,
-        rpc: &dyn UsedAddressesQuerier,
-        branch_xpub: &ExtendedKey,
-    ) -> Result<bool, AnyError> {
-        let addrs = derive_child_addresses(branch_xpub, 0, self.gap_limit(), self.chain_params())
-            .map_err(AnyError::foreign)?;
-        if addrs.is_empty() {
-            return Ok(false);
-        }
-        let bits = rpc.used_addresses(ctx, &addrs)?;
-        Ok(bits.into_iter().any(|b| b))
-    }
-
-    /// Go's `existsAddrIndexFinder.findLastUsedAddress`
-    /// (`wallet/discovery.go:646-677`).
-    fn exists_find_last_used_address(
-        &self,
-        ctx: &Ctx,
-        rpc: &dyn UsedAddressesQuerier,
-        xpub: &ExtendedKey,
-        gap_limit: u32,
-    ) -> Result<u32, AnyError> {
-        let mut last_used = u32::MAX;
-        let segments = HARDENED_KEY_START
-            .checked_div(gap_limit)
-            .ok_or_else(|| AnyError::from(e!(Kind::Invalid, "gap limit must be positive")))?;
-        let mut lo: u32 = 0;
-        let mut hi: u32 = segments.saturating_sub(1);
-
-        while lo <= hi {
-            if let Some(err) = ctx.err() {
-                return Err(err);
-            }
-            let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
-            let begin = mid.saturating_mul(gap_limit);
-            let addrs = derive_child_addresses(xpub, begin, gap_limit, self.chain_params())
-                .map_err(AnyError::foreign)?;
-            let exists_bits = rpc.used_addresses(ctx, &addrs)?;
-            let mut hit = None;
-            for i in (0..addrs.len()).rev() {
-                if exists_bits.get(i).copied().unwrap_or(false) {
-                    let i_u32 = u32::try_from(i).unwrap_or(u32::MAX);
-                    hit = Some(begin.wrapping_add(i_u32));
-                    break;
-                }
-            }
-            if let Some(idx) = hit {
-                last_used = idx;
-                lo = mid.saturating_add(1);
-            } else {
-                if mid == 0 {
-                    break;
-                }
-                hi = mid.saturating_sub(1);
-            }
-        }
-        Ok(last_used)
-    }
-
-    /// Go's `existsAddrIndexFinder.find` (`wallet/discovery.go:679-705`).
+    /// Go's `existsAddrIndexFinder.find` (`wallet/discovery.go:679-705`),
+    /// accelerated with parallel derivation and ADR-0014 R2 batched not-found
+    /// bisection replay across all accounts and branches simultaneously.
     fn find_addrs_exists(
         &self,
         ctx: &Ctx,
         rpc: &dyn UsedAddressesQuerier,
         finder: &mut AddrFinder,
     ) -> Result<(), AnyError> {
-        for u in &mut finder.usage {
-            u.ext_last_used =
-                self.exists_find_last_used_address(ctx, rpc, &u.ext_key, finder.gap_limit)?;
-            u.int_last_used =
-                self.exists_find_last_used_address(ctx, rpc, &u.int_key, finder.gap_limit)?;
+        let gap = finder.gap_limit;
+        if gap == 0 {
+            return Err(AnyError::from(e!(
+                Kind::Invalid,
+                "gap limit must be positive"
+            )));
         }
-        Ok(())
+        let segments = HARDENED_KEY_START
+            .checked_div(gap)
+            .ok_or_else(|| AnyError::from(e!(Kind::Invalid, "gap limit must be positive")))?;
+        if segments == 0 {
+            return Ok(());
+        }
+        let params = self.chain_params();
+
+        struct BranchState {
+            usage_idx: usize,
+            is_ext: bool,
+            lo: u32,
+            hi: u32,
+            done: bool,
+        }
+
+        let mut states: Vec<BranchState> = Vec::with_capacity(finder.usage.len().saturating_mul(2));
+        for (idx, u) in finder.usage.iter_mut().enumerate() {
+            u.ext_last_used = u32::MAX;
+            u.int_last_used = u32::MAX;
+            states.push(BranchState {
+                usage_idx: idx,
+                is_ext: true,
+                lo: 0,
+                hi: segments.saturating_sub(1),
+                done: false,
+            });
+            states.push(BranchState {
+                usage_idx: idx,
+                is_ext: false,
+                lo: 0,
+                hi: segments.saturating_sub(1),
+                done: false,
+            });
+        }
+
+        loop {
+            if let Some(err) = ctx.err() {
+                return Err(err);
+            }
+
+            // Build the deterministic not-found bisection chain for every
+            // still-active branch.
+            let mut chains: Vec<(usize, Vec<u32>)> = Vec::new();
+            for (st_idx, st) in states.iter().enumerate() {
+                if st.done || st.lo > st.hi {
+                    continue;
+                }
+                let mut mids = Vec::with_capacity(32);
+                let mut sim_hi = st.hi;
+                while st.lo <= sim_hi {
+                    let mid = st.lo.saturating_add(sim_hi.saturating_sub(st.lo) / 2);
+                    mids.push(mid);
+                    if mid == 0 {
+                        break;
+                    }
+                    sim_hi = mid.saturating_sub(1);
+                }
+                chains.push((st_idx, mids));
+            }
+            if chains.is_empty() {
+                return Ok(());
+            }
+
+            // Flatten `(chain_idx, step_idx, st_idx, mid)` derivation tasks.
+            let mut tasks: Vec<(usize, usize, usize, u32)> = Vec::new();
+            for (c_idx, (st_idx, mids)) in chains.iter().enumerate() {
+                for (s_idx, &mid) in mids.iter().enumerate() {
+                    tasks.push((c_idx, s_idx, *st_idx, mid));
+                }
+            }
+
+            let workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .min(tasks.len().max(1));
+            let chunk_size = tasks.len().div_ceil(workers);
+            let usage_ref = &finder.usage;
+            let states_ref = &states;
+
+            let mut derived_per_task: Vec<Result<Vec<Address>, AnyError>> =
+                Vec::with_capacity(tasks.len());
+            if workers <= 1 || tasks.len() < 4 {
+                for &(_, _, st_idx, mid) in &tasks {
+                    let st = &states_ref[st_idx];
+                    let xpub = if st.is_ext {
+                        &usage_ref[st.usage_idx].ext_key
+                    } else {
+                        &usage_ref[st.usage_idx].int_key
+                    };
+                    let begin = mid.saturating_mul(gap);
+                    derived_per_task.push(
+                        derive_child_addresses(xpub, begin, gap, params).map_err(AnyError::foreign),
+                    );
+                }
+            } else {
+                let mut chunks_out: Vec<Vec<Result<Vec<Address>, AnyError>>> =
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = tasks
+                            .chunks(chunk_size)
+                            .map(|chunk| {
+                                scope.spawn(move || {
+                                    let mut local = Vec::with_capacity(chunk.len());
+                                    for &(_, _, st_idx, mid) in chunk {
+                                        if let Some(err) = ctx.err() {
+                                            local.push(Err(err));
+                                            break;
+                                        }
+                                        let st = &states_ref[st_idx];
+                                        let xpub = if st.is_ext {
+                                            &usage_ref[st.usage_idx].ext_key
+                                        } else {
+                                            &usage_ref[st.usage_idx].int_key
+                                        };
+                                        let begin = mid.saturating_mul(gap);
+                                        local.push(
+                                            derive_child_addresses(xpub, begin, gap, params)
+                                                .map_err(AnyError::foreign),
+                                        );
+                                    }
+                                    local
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("address discovery worker panicked"))
+                            .collect()
+                    });
+                for chunk in chunks_out.drain(..) {
+                    derived_per_task.extend(chunk);
+                }
+            }
+
+            let mut flat_addrs: Vec<Address> = Vec::with_capacity(
+                tasks
+                    .len()
+                    .saturating_mul(usize::try_from(gap).unwrap_or(0)),
+            );
+            let mut spans: Vec<(usize, usize, u32, usize, usize)> = Vec::with_capacity(tasks.len());
+            for ((c_idx, s_idx, _, mid), res) in tasks.into_iter().zip(derived_per_task) {
+                let addrs = res?;
+                let start = flat_addrs.len();
+                let len = addrs.len();
+                flat_addrs.extend(addrs);
+                spans.push((c_idx, s_idx, mid, start, len));
+            }
+
+            let exists_bits = if flat_addrs.is_empty() {
+                Vec::new()
+            } else {
+                rpc.used_addresses(ctx, &flat_addrs)?
+            };
+
+            let mut step_hits: Vec<Vec<Option<u32>>> = chains
+                .iter()
+                .map(|(_, mids)| vec![None; mids.len()])
+                .collect();
+            for (c_idx, s_idx, mid, start, len) in spans {
+                let begin = mid.saturating_mul(gap);
+                if let Some(slice) = exists_bits.get(start..start.saturating_add(len)) {
+                    for i in (0..slice.len()).rev() {
+                        if slice[i] {
+                            let i_u32 = u32::try_from(i).unwrap_or(u32::MAX);
+                            step_hits[c_idx][s_idx] = Some(begin.wrapping_add(i_u32));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Replay exact binary search decisions per branch.
+            for (c_idx, (st_idx, mids)) in chains.into_iter().enumerate() {
+                let st = &mut states[st_idx];
+                let mut hit_any = false;
+                for (s_idx, mid) in mids.into_iter().enumerate() {
+                    if let Some(idx) = step_hits[c_idx][s_idx] {
+                        let u = &mut finder.usage[st.usage_idx];
+                        if st.is_ext {
+                            u.ext_last_used = idx;
+                        } else {
+                            u.int_last_used = idx;
+                        }
+                        st.lo = mid.saturating_add(1);
+                        hit_any = true;
+                        break;
+                    }
+                    if mid == 0 {
+                        st.done = true;
+                        break;
+                    }
+                    st.hi = mid.saturating_sub(1);
+                }
+                if !hit_any {
+                    st.done = true;
+                }
+            }
+        }
     }
 
     /// Go's `addrFinder.find` (`wallet/discovery.go:185-359`): synchronized
@@ -956,6 +1196,29 @@ impl Wallet {
             block_addresses,
         )
     }
+}
+
+/// Derives the first `gap_limit` external and `gap_limit` internal addresses
+/// for BIP0044 `account` from `coin_type_xpriv`, zeroizing the hardened account
+/// extended private key immediately after neutering.
+fn derive_account_gap_addrs(
+    coin_type_xpriv: &ExtendedKey,
+    account: u32,
+    gap_limit: u32,
+    params: &dcroxide_chaincfg::Params,
+) -> Result<Vec<Address>, AnyError> {
+    let mut xpriv = coin_type_xpriv
+        .child(HARDENED_KEY_START.wrapping_add(account))
+        .map_err(AnyError::foreign)?;
+    let xpub = xpriv.neuter();
+    xpriv.zero();
+    let (ext_key, int_key) = derive_branches(&xpub).map_err(AnyError::foreign)?;
+    let mut out =
+        derive_child_addresses(&ext_key, 0, gap_limit, params).map_err(AnyError::foreign)?;
+    let int_addrs =
+        derive_child_addresses(&int_key, 0, gap_limit, params).map_err(AnyError::foreign)?;
+    out.extend(int_addrs);
+    Ok(out)
 }
 
 /// Matches a slice of `MainChainFilter`s against `data_refs` (parallelizing on

@@ -128,6 +128,29 @@ impl Wallet {
             .map_err(wrap(OP))
     }
 
+    /// Batched variant of [`Wallet::block_in_main_chain`]: checks every hash in
+    /// `hashes` inside a single read transaction, returning a parallel `Vec<bool>`
+    /// of `have_block` flags. Used by `purse-rpcsync` to avoid opening one read
+    /// transaction per header during 2,000-header catch-up batches.
+    ///
+    /// # Errors
+    ///
+    /// Wrapped in `wallet.BlockInMainChain`.
+    pub fn blocks_in_main_chain(&self, hashes: &[Hash]) -> Result<Vec<bool>, AnyError> {
+        const OP: Op = Op::new("wallet.BlockInMainChain");
+        self.store()
+            .view(|tx| -> Result<_, AnyError> {
+                let mut r = tx;
+                let mut out = Vec::with_capacity(hashes.len());
+                for h in hashes {
+                    let (have, _) = self.tx_store().block_in_main_chain(&mut r, &Hash32(h.0))?;
+                    out.push(have);
+                }
+                Ok(out)
+            })
+            .map_err(wrap(OP))
+    }
+
     /// Go's `BlockHeader` (`wallet/wallet.go:821-829`): returns the decoded
     /// block header for `block_hash`.
     ///

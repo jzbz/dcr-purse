@@ -773,21 +773,24 @@ impl Syncer {
             }
 
             let last_header = headers[headers.len().saturating_sub(1)];
+            let node_hashes: Vec<Hash> = nodes.iter().map(|n| n.hash).collect();
+            let in_main = self
+                .wallet
+                .blocks_in_main_chain(&node_hashes)
+                .unwrap_or_else(|_| vec![false; nodes.len()]);
             let mut added: i32 = 0;
-            for node in nodes {
-                let (have_block, _) = self
-                    .wallet
-                    .block_in_main_chain(&node.hash)
-                    .unwrap_or((false, false));
-                if have_block {
-                    continue;
-                }
+            {
                 let mut sc = self
                     .sidechains
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                if sc.add_block_node(node) {
-                    added = added.saturating_add(1);
+                for (node, have_block) in nodes.into_iter().zip(in_main) {
+                    if have_block {
+                        continue;
+                    }
+                    if sc.add_block_node(node) {
+                        added = added.saturating_add(1);
+                    }
                 }
             }
 

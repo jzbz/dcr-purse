@@ -6,7 +6,6 @@
 //! masked/fragmented frame writer, reassembling frame reader, and full-duplex
 //! plain TCP / `rustls` split streams).
 
-use std::collections::VecDeque;
 use std::io::{self, Cursor, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -83,6 +82,99 @@ pub fn format_close_error(code: u16, reason: &str) -> String {
     s
 }
 
+/// Flat byte buffer with read cursor (`copy_from_slice` instead of byte-by-byte
+/// `VecDeque::pop_front`) for buffered plain TCP and decrypted TLS reads.
+pub(crate) struct ReadBuf {
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl ReadBuf {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+            pos: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pos >= self.buf.len()
+    }
+
+    fn prepend(&mut self, prefix: &[u8]) {
+        if prefix.is_empty() {
+            return;
+        }
+        let rem = &self.buf[self.pos..];
+        let mut combined = Vec::with_capacity(prefix.len().saturating_add(rem.len()));
+        combined.extend_from_slice(prefix);
+        combined.extend_from_slice(rem);
+        self.buf = combined;
+        self.pos = 0;
+    }
+
+    fn extend(&mut self, data: &[u8]) {
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= 32 * 1024 {
+            let rem = self.buf.len().saturating_sub(self.pos);
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(rem);
+            self.pos = 0;
+        }
+        self.buf.extend_from_slice(data);
+    }
+
+    fn take_into(&mut self, out: &mut [u8]) -> usize {
+        let avail = self.buf.len().saturating_sub(self.pos);
+        let take = out.len().min(avail);
+        if take > 0 {
+            let end = self.pos.saturating_add(take);
+            out[..take].copy_from_slice(&self.buf[self.pos..end]);
+            self.pos = end;
+            if self.pos == self.buf.len() {
+                self.buf.clear();
+                self.pos = 0;
+            }
+        }
+        take
+    }
+}
+
+/// Cryptographic random mask pool: refills 4 KiB per `getrandom` call so
+/// pipelined RFC 6455 frames still use fresh OS-random 4-byte masks with
+/// 1,024× fewer syscalls.
+struct MaskPool {
+    buf: [u8; 4096],
+    pos: usize,
+}
+
+impl MaskPool {
+    fn new() -> Self {
+        Self {
+            buf: [0u8; 4096],
+            pos: 4096,
+        }
+    }
+
+    fn next_mask(&mut self) -> io::Result<[u8; 4]> {
+        if self.pos.saturating_add(4) > self.buf.len() {
+            getrandom::fill(&mut self.buf).map_err(|err| io::Error::other(err.to_string()))?;
+            self.pos = 0;
+        }
+        let p = self.pos;
+        let m = [
+            self.buf[p],
+            self.buf[p.saturating_add(1)],
+            self.buf[p.saturating_add(2)],
+            self.buf[p.saturating_add(3)],
+        ];
+        self.pos = p.saturating_add(4);
+        Ok(m)
+    }
+}
+
 /// Shared lock-ordered TLS state for full-duplex blocking reads and writes.
 ///
 /// Lock order invariant: `write_tcp` is ALWAYS acquired before `conn`, and
@@ -91,7 +183,7 @@ pub fn format_close_error(code: u16, reason: &str) -> String {
 /// sequence numbers on the wire.
 pub(crate) struct TlsShared {
     conn: Mutex<ClientConnection>,
-    write_tcp: Mutex<TcpStream>,
+    write_state: Mutex<(TcpStream, Option<Duration>, Vec<u8>)>,
 }
 
 impl TlsShared {
@@ -99,52 +191,58 @@ impl TlsShared {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_write_tcp(&self) -> std::sync::MutexGuard<'_, TcpStream> {
-        self.write_tcp
+    fn lock_write_state(
+        &self,
+    ) -> std::sync::MutexGuard<'_, (TcpStream, Option<Duration>, Vec<u8>)> {
+        self.write_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Encrypts `plain` (if non-empty) and flushes all pending TLS output
-    /// records to the socket under `write_tcp` -> `conn` lock order.
+    /// records to the socket under `write_state` -> `conn` lock order.
     fn write_plain(&self, plain: &[u8], timeout: Duration) -> io::Result<()> {
-        let mut tcp = self.lock_write_tcp();
-        let mut cipher = Vec::new();
+        let mut st = self.lock_write_state();
+        let (tcp, last_timeout, cipher) = &mut *st;
+        cipher.clear();
         {
             let mut conn = self.lock_conn();
             if !plain.is_empty() {
                 conn.writer().write_all(plain)?;
             }
             while conn.wants_write() {
-                conn.write_tls(&mut cipher)?;
+                conn.write_tls(cipher)?;
             }
         }
         if !cipher.is_empty() {
-            tcp.set_write_timeout(Some(timeout))?;
-            tcp.write_all(&cipher)?;
-            tcp.flush()?;
+            if *last_timeout != Some(timeout) {
+                tcp.set_write_timeout(Some(timeout))?;
+                *last_timeout = Some(timeout);
+            }
+            tcp.write_all(cipher)?;
         }
         Ok(())
     }
 
     /// Flushes any TLS protocol records produced during `process_new_packets`
-    /// (e.g., handshake replies or alerts) under `write_tcp` -> `conn` order.
+    /// (e.g., handshake replies or alerts) under `write_state` -> `conn` order.
     fn flush_tls_writes(&self, timeout: Duration) -> io::Result<()> {
         self.write_plain(&[], timeout)
     }
 }
 
-/// Reader half of a plain TCP or TLS stream, with a pre-buffered prefix
-/// (preserving bytes received right after the HTTP/1.1 Upgrade response).
+/// Reader half of a plain TCP or TLS stream, with buffered reads and
+/// pre-buffered prefix preservation.
 pub(crate) enum TransportReader {
     Plain {
         tcp: TcpStream,
-        prefix: VecDeque<u8>,
+        buf: ReadBuf,
+        raw_buf: Vec<u8>,
     },
     Tls {
         shared: Arc<TlsShared>,
         read_tcp: TcpStream,
-        plain: VecDeque<u8>,
+        plain: ReadBuf,
         raw_buf: Vec<u8>,
         eof: bool,
     },
@@ -179,15 +277,28 @@ impl Read for TransportReader {
             return Ok(0);
         }
         match self {
-            Self::Plain { tcp, prefix } => {
-                if !prefix.is_empty() {
-                    let take = out.len().min(prefix.len());
-                    for slot in &mut out[..take] {
-                        *slot = prefix.pop_front().expect("checked non-empty");
-                    }
-                    return Ok(take);
+            Self::Plain { tcp, buf, raw_buf } => {
+                if !buf.is_empty() {
+                    return Ok(buf.take_into(out));
                 }
-                tcp.read(out)
+                if out.len() >= raw_buf.len() {
+                    return tcp.read(out);
+                }
+                loop {
+                    match tcp.read(raw_buf) {
+                        Ok(0) => return Ok(0),
+                        Ok(n) => {
+                            let take = out.len().min(n);
+                            out[..take].copy_from_slice(&raw_buf[..take]);
+                            if take < n {
+                                buf.extend(&raw_buf[take..n]);
+                            }
+                            return Ok(take);
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
             }
             Self::Tls {
                 shared,
@@ -197,11 +308,7 @@ impl Read for TransportReader {
                 eof,
             } => {
                 if !plain.is_empty() {
-                    let take = out.len().min(plain.len());
-                    for slot in &mut out[..take] {
-                        *slot = plain.pop_front().expect("checked non-empty");
-                    }
-                    return Ok(take);
+                    return Ok(plain.take_into(out));
                 }
                 if *eof {
                     return Ok(0);
@@ -218,7 +325,7 @@ impl Read for TransportReader {
                         Err(err) => return Err(err),
                     };
 
-                    let mut tmp = [0u8; 8192];
+                    let mut tmp = [0u8; 16 * 1024];
                     let (tls_res, needs_write): (io::Result<()>, bool) = {
                         let mut conn = shared.lock_conn();
                         let mut cursor = Cursor::new(&raw_buf[..n]);
@@ -274,11 +381,7 @@ impl Read for TransportReader {
                     tls_res?;
 
                     if !plain.is_empty() {
-                        let take = out.len().min(plain.len());
-                        for slot in &mut out[..take] {
-                            *slot = plain.pop_front().expect("checked non-empty");
-                        }
-                        return Ok(take);
+                        return Ok(plain.take_into(out));
                     }
                     if *eof {
                         return Ok(0);
@@ -290,20 +393,36 @@ impl Read for TransportReader {
 }
 
 /// Writer half of a plain TCP or TLS stream.
-pub(crate) enum TransportWriter {
-    Plain { tcp: TcpStream },
-    Tls { shared: Arc<TlsShared> },
+pub(crate) struct TransportWriter {
+    inner: TransportWriterInner,
+    masks: MaskPool,
+}
+
+enum TransportWriterInner {
+    Plain {
+        tcp: TcpStream,
+        last_timeout: Option<Duration>,
+    },
+    Tls {
+        shared: Arc<TlsShared>,
+    },
 }
 
 impl TransportWriter {
+    pub(crate) fn next_mask(&mut self) -> io::Result<[u8; 4]> {
+        self.masks.next_mask()
+    }
+
     pub(crate) fn write_all_timeout(&mut self, data: &[u8], timeout: Duration) -> io::Result<()> {
-        match self {
-            Self::Plain { tcp } => {
-                tcp.set_write_timeout(Some(timeout))?;
-                tcp.write_all(data)?;
-                tcp.flush()
+        match &mut self.inner {
+            TransportWriterInner::Plain { tcp, last_timeout } => {
+                if *last_timeout != Some(timeout) {
+                    tcp.set_write_timeout(Some(timeout))?;
+                    *last_timeout = Some(timeout);
+                }
+                tcp.write_all(data)
             }
-            Self::Tls { shared } => shared.write_plain(data, timeout),
+            TransportWriterInner::Tls { shared } => shared.write_plain(data, timeout),
         }
     }
 }
@@ -354,24 +473,34 @@ pub(crate) fn handshake(
         }
         let shared = Arc::new(TlsShared {
             conn: Mutex::new(conn),
-            write_tcp: Mutex::new(write_tcp),
+            write_state: Mutex::new((write_tcp, None, Vec::with_capacity(64 * 1024))),
         });
         let reader = TransportReader::Tls {
             shared: Arc::clone(&shared),
             read_tcp: tcp,
-            plain: VecDeque::new(),
-            raw_buf: vec![0u8; 16 * 1024],
+            plain: ReadBuf::new(64 * 1024),
+            raw_buf: vec![0u8; 64 * 1024],
             eof: false,
         };
-        let writer = TransportWriter::Tls { shared };
+        let writer = TransportWriter {
+            inner: TransportWriterInner::Tls { shared },
+            masks: MaskPool::new(),
+        };
         (reader, writer)
     } else {
         (
             TransportReader::Plain {
                 tcp,
-                prefix: VecDeque::new(),
+                buf: ReadBuf::new(64 * 1024),
+                raw_buf: vec![0u8; 64 * 1024],
             },
-            TransportWriter::Plain { tcp: write_tcp },
+            TransportWriter {
+                inner: TransportWriterInner::Plain {
+                    tcp: write_tcp,
+                    last_timeout: None,
+                },
+                masks: MaskPool::new(),
+            },
         )
     };
 
@@ -427,16 +556,8 @@ pub(crate) fn handshake(
     // Preserve any pipelined WebSocket bytes arriving in the same TCP read.
     if !trailing.is_empty() {
         match &mut reader {
-            TransportReader::Plain { prefix, .. } => {
-                for &b in trailing.iter().rev() {
-                    prefix.push_front(b);
-                }
-            }
-            TransportReader::Tls { plain, .. } => {
-                for &b in trailing.iter().rev() {
-                    plain.push_front(b);
-                }
-            }
+            TransportReader::Plain { buf, .. } => buf.prepend(trailing),
+            TransportReader::Tls { plain, .. } => plain.prepend(trailing),
         }
     }
 
@@ -537,12 +658,6 @@ pub(crate) fn encode_client_frame(
     }
 }
 
-fn random_mask() -> io::Result<[u8; 4]> {
-    let mut mask = [0u8; 4];
-    getrandom::fill(&mut mask).map_err(|err| io::Error::other(err.to_string()))?;
-    Ok(mask)
-}
-
 /// Writes one masked client control frame (Ping, Pong, or Close; payload ≤ 125 bytes).
 pub(crate) fn write_control_frame(
     writer: &mut TransportWriter,
@@ -552,7 +667,8 @@ pub(crate) fn write_control_frame(
 ) -> io::Result<()> {
     let capped = &payload[..payload.len().min(125)];
     let mut buf = Vec::with_capacity(capped.len().saturating_add(14));
-    encode_client_frame(true, opcode, capped, random_mask()?, &mut buf);
+    let mask = writer.next_mask()?;
+    encode_client_frame(true, opcode, capped, mask, &mut buf);
     writer.write_all_timeout(&buf, timeout)
 }
 
@@ -579,6 +695,20 @@ pub(crate) fn write_pong_frame(
     write_control_frame(writer, OP_PONG, payload, timeout)
 }
 
+/// Encodes a single-fragment (`<= WRITE_FRAGMENT_SIZE`) masked text message
+/// directly into `out`, allowing `write_loop` to coalesce pipelined requests
+/// into one socket write / TLS record.
+pub(crate) fn append_small_text_frame(
+    writer: &mut TransportWriter,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    debug_assert!(payload.len() <= WRITE_FRAGMENT_SIZE);
+    let mask = writer.next_mask()?;
+    encode_client_frame(true, OP_TEXT, payload, mask, out);
+    Ok(())
+}
+
 /// Writes a client text message fragmented at `WRITE_FRAGMENT_SIZE` (4096 B),
 /// invoking `drain_control` between fragments so control frames (pongs/pings/
 /// close) are never starved by a large request (Spec 15 §13.18).
@@ -592,7 +722,8 @@ where
 {
     let mut frame_buf = Vec::with_capacity(WRITE_FRAGMENT_SIZE.saturating_add(16));
     if payload.len() <= WRITE_FRAGMENT_SIZE {
-        encode_client_frame(true, OP_TEXT, payload, random_mask()?, &mut frame_buf);
+        let mask = writer.next_mask()?;
+        encode_client_frame(true, OP_TEXT, payload, mask, &mut frame_buf);
         return writer.write_all_timeout(&frame_buf, WRITE_WAIT);
     }
 
@@ -602,7 +733,8 @@ where
         let fin = idx == last_idx;
         let opcode = if idx == 0 { OP_TEXT } else { OP_CONT };
         frame_buf.clear();
-        encode_client_frame(fin, opcode, chunk, random_mask()?, &mut frame_buf);
+        let mask = writer.next_mask()?;
+        encode_client_frame(fin, opcode, chunk, mask, &mut frame_buf);
         writer.write_all_timeout(&frame_buf, WRITE_WAIT)?;
         if !fin && drain_control(writer)? {
             return Err(io::Error::new(

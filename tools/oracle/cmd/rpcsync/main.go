@@ -147,7 +147,8 @@ func handleOpen(raw json.RawMessage) (any, error) {
 
 	if req.BirthHeight > 0 {
 		bs := &udb.BirthdayState{
-			Height: req.BirthHeight,
+			Height:        req.BirthHeight,
+			SetFromHeight: true,
 		}
 		if err := w.SetBirthState(context.Background(), bs); err != nil {
 			_ = db.Close()

@@ -1402,9 +1402,8 @@ fn live_blockconnected_reorg_and_unknown_parent_get_missing_headers() {
         json!([encode_hex_lower(&blk6b.header.serialize()), null]),
     );
     wait_until(Duration::from_secs(5), || {
-        wallet.main_chain_tip() == (blk6b.hash, 6)
+        wallet.main_chain_tip() == (blk6b.hash, 6) && logger.contains("Reorganize from")
     });
-    assert!(logger.contains("Reorganize from"));
     // Balance at confirms=1 must now be 9 DCR (tx5 was rolled back to unmined
     // since it does not double-spend tx5b; tx5b is confirmed on the new main chain).
     let bal_reorg = wallet.account_balance(DEFAULT_ACCOUNT_NUM, 1).unwrap();

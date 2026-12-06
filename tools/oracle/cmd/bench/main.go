@@ -326,6 +326,7 @@ func main() {
 	signWorkloads()
 	createtxWorkloads()
 	restoreWorkloads()
+	rpcsyncWorkloads()
 	meta("sink", sink&1)
 }
 

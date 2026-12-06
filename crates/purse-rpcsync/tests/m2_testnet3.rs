@@ -33,7 +33,7 @@
     reason = "test heights, counts, and coin amounts"
 )]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -261,35 +261,59 @@ fn rust_wait_synced(w: &Wallet, timeout: Duration) {
     }
 }
 
-/// Filters `[cfilters]` records to blocks at or above `birth_height` (ADR-0019
-/// FB6 projection when comparing a Rust post-genesis birthday export against
-/// Go `dcrwallet`, which retains below-birthday cfilters).
+/// Projects `[cfilters]` to real `cfilter` records at genesis (`height == 0`)
+/// or at/above `birth_height` (ADR-0019 FB6 projection: Rust records
+/// `cfmissing` below a post-genesis birthday while Go retains all cfilters).
 fn project_cfilters_from_height(
     cfilters: &purse_export_check::Section,
-    headers: &purse_export_check::Section,
     birth_height: u32,
 ) -> Vec<Vec<String>> {
-    let mut below = HashSet::new();
-    if birth_height > 0 {
-        for rec in &headers.records {
-            let ty = &headers.types[rec.ty];
-            if let (Some(hi), Some(hsi)) = (ty.field_index("height"), ty.field_index("hash"))
-                && let Ok(ht) = rec.values[hi].parse::<u32>()
-                && ht < birth_height
-            {
-                below.insert(rec.values[hsi].as_str());
-            }
-        }
-    }
     let mut out: Vec<Vec<String>> = cfilters
         .records
         .iter()
         .filter(|rec| {
             let ty = &cfilters.types[rec.ty];
-            let hash_idx = ty.field_index("block").or_else(|| ty.field_index("hash"));
-            hash_idx.is_none_or(|i| !below.contains(rec.values[i].as_str()))
+            if ty.name != "cfilter" {
+                return false;
+            }
+            if birth_height == 0 {
+                return true;
+            }
+            ty.field_index("height")
+                .and_then(|i| rec.values[i].parse::<u32>().ok())
+                .is_none_or(|ht| ht == 0 || ht >= birth_height)
         })
         .map(|rec| rec.values.clone())
+        .collect();
+    out.sort();
+    out
+}
+
+/// Projects a `purse-export 2` section by dropping named fields on matching
+/// record types (e.g. wall-clock `received:i@` timestamps on `[txs]`, or
+/// OQ4 (b) / QK-0253 `extret`/`intret` on `[derived]` `acctprops`).
+fn project_section_drop_fields(
+    sec: &purse_export_check::Section,
+    drop: &[(&str, &str)],
+) -> Vec<(String, Vec<(String, String)>)> {
+    let mut out: Vec<(String, Vec<(String, String)>)> = sec
+        .records
+        .iter()
+        .map(|rec| {
+            let ty = &sec.types[rec.ty];
+            let fields = ty
+                .fields
+                .iter()
+                .zip(rec.values.iter())
+                .filter(|(f, _)| {
+                    !drop
+                        .iter()
+                        .any(|(tn, fnm)| *tn == ty.name && *fnm == f.name)
+                })
+                .map(|(f, v)| (f.name.clone(), v.clone()))
+                .collect();
+            (ty.name.clone(), fields)
+        })
         .collect();
     out.sort();
     out
@@ -583,11 +607,24 @@ fn m2_testnet3_account_by_account_with_go() {
         .expect("live testnet3 existsaddresses");
     assert_eq!(used.len(), rust_parsed_addrs.len());
 
-    // 6. Run a live RPC-mode rescan on Rust from max(birth_height, final_target - 2000).
+    // 6. Run a live RPC-mode rescan on Rust from max(birth_height, final_target - 2000),
+    //    then re-converge tip in case a new live testnet3 block arrived mid-rescan.
     let rescan_start = (final_target - 2_000).max(i32::try_from(birth_height).unwrap_or(0));
     rust_w
         .rescan_from_height(&Ctx::background(), nb.as_ref(), rescan_start)
         .expect("rust live testnet3 RPC rescan");
+    let (_, rust_ht_post) = rust_w.main_chain_tip();
+    let go_ht_post = go_snapshot(&mut oracle, go_id, 1).tip_height;
+    let post_target = rust_ht_post.max(go_ht_post);
+    let (go_ht_post, go_hash_post) = go_wait_tip(&mut oracle, go_id, post_target, 180);
+    let (rust_ht_post, rust_hash_post) =
+        rust_wait_tip(&rust_w, go_ht_post, Duration::from_secs(180));
+    assert_eq!(rust_ht_post, go_ht_post, "post-rescan tip height mismatch");
+    assert_eq!(
+        rust_hash_post.to_string(),
+        go_hash_post,
+        "post-rescan tip hash mismatch"
+    );
     let r_after = rust_snapshot(&rust_w, 1);
     let g_after = go_snapshot(&mut oracle, go_id, 1);
     assert_snapshots_equal("testnet3/after-rescan", &r_after, &g_after);
@@ -644,11 +681,11 @@ fn m2_testnet3_account_by_account_with_go() {
         "testnet3 [headers] content mismatch"
     );
 
-    // Cfilters must match byte-for-byte under ADR-0019 FB6 projection (>= birth_height).
+    // Cfilters must match byte-for-byte under ADR-0019 FB6 projection (genesis + >= birth_height).
     let r_cf = r_exp.section("cfilters").expect("rust [cfilters]");
     let g_cf = g_exp.section("cfilters").expect("go [cfilters]");
-    let g_cf_proj = project_cfilters_from_height(g_cf, g_headers, birth_height);
-    let r_cf_proj = project_cfilters_from_height(r_cf, r_headers, 0);
+    let g_cf_proj = project_cfilters_from_height(g_cf, birth_height);
+    let r_cf_proj = project_cfilters_from_height(r_cf, birth_height);
     assert_eq!(
         r_cf_proj.len(),
         g_cf_proj.len(),
@@ -661,25 +698,50 @@ fn m2_testnet3_account_by_account_with_go() {
         "testnet3 [cfilters] content mismatch after ADR-0019 FB6 projection"
     );
 
-    // Transaction store sections must match identically.
-    for sec in ["blocks", "txs", "credits", "debits", "derived"] {
+    // Exact row-for-row match on blocks, credits, and debits.
+    for sec in ["blocks", "credits", "debits"] {
         assert_eq!(
             r_exp.section(sec).map(|s| &s.records),
             g_exp.section(sec).map(|s| &s.records),
             "testnet3 export section [{sec}] mismatch"
         );
     }
+    // [txs] must match identically modulo the wall-clock `received:i@` timestamp.
+    assert_eq!(
+        project_section_drop_fields(
+            r_exp.section("txs").expect("rust [txs]"),
+            &[("tx", "received"), ("utx", "received")],
+        ),
+        project_section_drop_fields(
+            g_exp.section("txs").expect("go [txs]"),
+            &[("tx", "received"), ("utx", "received")],
+        ),
+        "testnet3 export section [txs] mismatch"
+    );
+    // [derived] must match identically modulo OQ4 (b) / QK-0253 `extret`/`intret`
+    // (Rust persists last-returned indices on address issuance; Go does not).
+    assert_eq!(
+        project_section_drop_fields(
+            r_exp.section("derived").expect("rust [derived]"),
+            &[("acctprops", "extret"), ("acctprops", "intret")],
+        ),
+        project_section_drop_fields(
+            g_exp.section("derived").expect("go [derived]"),
+            &[("acctprops", "extret"), ("acctprops", "intret")],
+        ),
+        "testnet3 export section [derived] mismatch"
+    );
 
     eprintln!(
-        "[m2-testnet3] PASSED: tip={final_target} ({go_hash}), headers={}, cfilters(rust={} vs go={} projected={}), accounts={:?}, rust={:.2}s vs go={:.2}s",
+        "[m2-testnet3] PASSED: tip={rust_ht_post} ({go_hash_post}), headers={}, cfilters(real={}, total={}), txs={}, balances={:?}, rust={:.2}s vs go={:.2}s",
         r_headers.records.len(),
+        r_cf_proj.len(),
         r_cf.records.len(),
-        g_cf.records.len(),
-        g_cf_proj.len(),
+        r_after.transactions.len(),
         r_after
             .balances
             .iter()
-            .map(|b| b.account)
+            .map(|b| (b.account, b.total, b.spendable, b.immature_coinbase))
             .collect::<Vec<_>>(),
         rust_elapsed.as_secs_f64(),
         go_elapsed.as_secs_f64(),

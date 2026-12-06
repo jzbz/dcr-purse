@@ -1648,3 +1648,117 @@ applied because this is the first dedicated-machine run for `restore.*`.
 Raw: `s1/` (`run-1-rust.txt` to `run-5-go.txt`, `table.md`, `purse-bench-go`),
 `state.txt` (before/after load averages, `top` snapshots, CPU governor, and
 Rust binary SHA-256).
+
+---
+
+### 2026-12-06 — Phase 6 RPC-mode sync and rescan (`rpcsync.sync`, `rpcsync.rescan`) on the dedicated machine
+
+Run of record for ADR-0014 §4's Phase 6 row (`RPC-mode sync and rescan` no
+slower than Go; `open to RPC ready` belongs to Phase 8's daemon assembly),
+made on the project owner's go-ahead while the desktop was quiet, together
+with a live 2.06M-block testnet3 session against a synced `dcroxide` node.
+
+- **Machine:** `machine d1` — AMD Ryzen 9 7950X3D (16 cores, 32 threads),
+  96 GB RAM, Linux 7.3.7-2-cachyos x86-64. Quiet on the owner's word.
+  Frequency governor: `powersave` (read, not changed). Pinned with
+  `taskset -c 12-15` (four cores of one die; their SMT siblings not
+  reserved).
+  - *Session 1 (10,000-block from-genesis run of record):* `top` before
+    showed 98.5% idle (one-minute load average 1.70; five- and
+    fifteen-minute 1.86 and 2.71); `top` after showed 99.1% idle (load
+    average 1.83, 1.88, 2.71). 2026-12-06, 10:57:52 to 10:58:02 UTC.
+  - *Session 2 (live testnet3 against synced `dcroxide` pinned to
+    `taskset -c 0-7`):* `top` before showed 99.2% idle (load average 1.25,
+    1.63, 2.54); load average stayed between 1.14 and 1.79 across all six
+    processes (1.60, 1.50, 1.90 at end). 2026-12-06, 10:59:33 to 11:15:16
+    UTC.
+- **Commits:** dcr-purse `7342c97` (plus one uncommitted test-only edit to
+  `crates/purse-rpcsync/tests/m2_testnet3.rs`, not compiled into
+  `purse-bench`), containing Phase 6 slices P1–P6a (`purse-wsrpc`,
+  `purse-dcrd-client`, `purse-rpcsync`, parallel derivation and ADR-0014 R2
+  batched not-found bisection in exists-address discovery, batched
+  `blocks_in_main_chain`, buffered `purse-wsrpc` frame I/O and coalesced
+  pipelined writes, and `rpcsync.*` workloads); dcroxide `1587ca1`; redb
+  5.0.0; Rust 1.100.0 (`rustc 1.100.0 (0ef1bc386 2026-11-09)`), workspace
+  release profile (`purse-bench` built before both timed sessions, binary
+  SHA-256 `0bbe1ff76493b3c68621998167eb6ea9ca55e75f7568824a53bb1b8e4bfd4591`).
+  Go: dcrwallet `54b85b33`
+  (`decred.org/dcrwallet/v5@v5.0.1-0.20261105142009-54b85b336077`) over bbolt
+  (`bdb` driver), built with Go 1.27.4 (`go1.27.4-X:nodwarf5`), no build tags.
+- **Workloads:** `rpcsync.sync` and `rpcsync.rescan` in
+  `crates/purse-bench/src/rpcsync.rs` and `tools/oracle/cmd/bench/rpcsync.go`,
+  both sampling Linux `/proc/self/status` `RssAnon` and `VmHWM` every 2 ms:
+  - *Session 1 (apples-to-apples from-genesis run of record):* shared
+    loopback RFC 6455 mock `dcrd` serving a deterministic 10,000-block simnet
+    chain with 100 wallet transactions spread across 3 SLIP0044 accounts from
+    genesis (`birth_height = 0`, `rescan_from = 0`), so neither side skips
+    any committed filter. Five alternating runs per side (10 processes), one
+    untimed warm-up plus one measured repetition per workload per process
+    (wallet creation, database copy, and rescan pre-connect outside the
+    timer). Both `CHECK` outputs (`rpcsync.sync_state` and
+    `rpcsync.rescan_state`) were equal in every run of both sides.
+  - *Session 2 (live 2.06M-block testnet3 against real `dcroxide 1587ca1` over
+    P-521 TLS `wss://`):* synced testnet3 `dcroxide` node pinned to cores
+    `0-7`, `birth_height = 2,036,844`, `rescan_from = 2,036,844`, funded seed
+    holding one mature mined coinbase transaction (`1,123` atoms spendable),
+    three alternating runs per side (6 processes, one untimed warm-up plus
+    one measured repetition each). Note: because the node retained cached
+    peers, live testnet3 advanced from height `2,061,845` to `2,061,855`
+    across the 15-minute session, causing `purse-bench drive`'s exact
+    tip-hash cross-check to report the tip drift after all six processes
+    exited 0; every process on both sides produced the identical wallet
+    balance and transaction count digest (`1123:1123:1`), and medians and
+    ranges below were computed directly from the six `run-*.txt` files.
+- **Commands:**
+
+  ```text
+  cargo build --release -p purse-bench --locked
+  target/release/purse-bench drive --runs 5 --reps 1 \
+      --cpus 12-15 --only rpcsync. --out <session1 directory>
+  PURSE_BENCH_RPC_ADDR=127.0.0.1:19109 PURSE_BENCH_RPC_NETWORK=testnet3 \
+      PURSE_BENCH_RPC_BIRTH_HEIGHT=2036844 PURSE_BENCH_RPC_RESCAN_FROM=2036844 \
+      PURSE_BENCH_RPC_CA=<rpc.cert> PURSE_BENCH_RPC_SEED_HEX=<funded seed> \
+      target/release/purse-bench drive --runs 3 --reps 1 \
+      --cpus 12-15 --only rpcsync. --out <session2 directory>
+  ```
+
+#### Session 1 — 10,000-block from-genesis run of record (5 runs per side, `birth_height = 0`)
+
+| workload / metric | Go median (range), 5 processes | Rust median (range), 5 processes | Rust/Go | Phase 6 criterion | verdict |
+|---|---|---|---|---|---|
+| `rpcsync.sync` | 525.31 ms (521.50–528.38 ms) | 347.91 ms (344.19–357.40 ms) | **0.662** | ≤ 1.00 | **met** (1.51× faster) |
+| `rpcsync.rescan` | 21.46 ms (20.90–21.80 ms) | 16.28 ms (15.90–17.47 ms) | **0.759** | ≤ 1.00 | **met** (1.32× faster) |
+| `rpcsync_peak_rss_anon_kib` *(reported)* | 31,096 KiB (29,852–35,452 KiB) | 13,928 KiB (13,280–14,784 KiB) | 0.448 | reported only | — |
+| `rpcsync_vm_hwm_kib` *(reported)* | 49,920 KiB (46,448–54,460 KiB) | 22,100 KiB (21,432–22,880 KiB) | 0.443 | reported only | — |
+
+#### Session 2 — Live testnet3 against synced `dcroxide` (3 runs per side, ~2.06M blocks, `birth_height = rescan_from = 2,036,844`)
+
+| workload / metric | Go median (range), 3 processes | Rust median (range), 3 processes | Rust/Go | notes |
+|---|---|---|---|---|
+| `rpcsync.sync` | 104.40 s (101.61–104.88 s) | 36.03 s (35.95–37.47 s) | **0.345** | 2.90× faster (Rust skips below-birthday cfilters per ADR-0019 FB1/FB6; Go fetches all 2.06M) |
+| `rpcsync.rescan` | 425.14 ms (424.20–429.18 ms) | 431.13 ms (430.70–441.49 ms) | 1.014 | ~98% server-side `dcroxide` `rescan` RPC across ~25,005 blocks (6 ms spread) |
+| `rpcsync_peak_rss_anon_kib` *(reported)* | 2,511,136 KiB (2,506,560–2,523,864 KiB) | 940,752 KiB (706,232–944,056 KiB) | 0.375 | 62.5% lower peak anonymous RSS |
+| `rpcsync_vm_hwm_kib` *(reported)* | 2,524,460 KiB (2,520,264–2,537,324 KiB) | 949,784 KiB (715,248–953,044 KiB) | 0.376 | — |
+
+**Phase 6's row: met on every Phase 6 clause.** On the apples-to-apples
+from-genesis run of record (Session 1), ranges across all five processes are
+tight (under 4% on Rust, under 2% on Go) and never overlap: `rpcsync.sync`
+is **0.662× Go (1.51× faster)** and `rpcsync.rescan` is **0.759× Go (1.32×
+faster)**, while using less than half of Go's peak anonymous RSS (0.448×).
+On live 2.06M-block testnet3 over P-521 TLS `wss://` (Session 2), Rust's
+full RPC-mode sync completes in **36.03 s vs Go's 104.40 s (0.345× / 2.90×
+faster)** at **0.375× Go's peak anonymous RSS** (941 MiB vs 2.51 GiB), while
+the 25,000-block live `rescan` RPC is server-bound at ~425–431 ms on both
+clients.
+
+**What this entry does not show.** `open to RPC ready` (belongs to Phase 8
+once the daemon binary exists); mainnet RPC-mode sync; live testnet3 with
+`birth_height = 0` (where neither side skips cfilters across 2M blocks);
+multi-session pooling; other machines, processors, architectures (ARM),
+operating systems (macOS, Windows), and file systems. No 15%-warn or
+25%-fail regression gate was applied because this is the first
+dedicated-machine run for `rpcsync.*`.
+
+Raw: `s1/` (`run-1-rust.txt` to `run-5-go.txt`, `table.md`, `purse-bench-go`),
+`state-s1.txt`, `testnet3/` (`run-1-rust.txt` to `run-3-go.txt`), and
+`state-testnet3.txt`.

@@ -73,6 +73,13 @@
   `restore.rescan` 0.162× / 6.16× faster, `restore.discovery_rescan` 0.223× /
   4.49× faster against ≥3×, peak anonymous RSS 0.961×): the addendum
   "Phase 5's run of record".*
+  *2026-12-06: Phase 6's dedicated-machine run of record was made on the
+  quiet desktop (`machine d1`) on the project owner's go-ahead, meeting
+  Phase 6's RPC-mode sync and rescan clause (`rpcsync.sync` 0.662× / 1.51×
+  faster, `rpcsync.rescan` 0.759× / 1.32× faster on 10,000 blocks from
+  genesis; live 2.06M-block testnet3 `rpcsync.sync` 0.345× / 2.90× faster at
+  0.375× peak anonymous RSS; `open to RPC ready` remains for Phase 8): the
+  addendum "Phase 6's run of record".*
 - **Date:** 2026-11-19
 
 ## Context
@@ -1111,4 +1118,45 @@ processes on the 50,000-block / 200-transaction / 3-account scripted chain:
 
 No 15%-warn or 25%-fail regression gate was applied because this is the
 first dedicated-machine run over `restore.*`; this entry is their reference
+baseline. This addendum records a measurement; it decides nothing.
+
+## Addendum (2026-12-06) — Phase 6's run of record
+
+The dedicated-machine run of record for ADR-0014 §4's Phase 6 clause
+(`RPC-mode sync and rescan` no slower than Go; `open to RPC ready` stays for
+Phase 8's daemon assembly) was made on `machine d1` while quiet on the
+project owner's go-ahead, at commit `7342c97` (`dcroxide 1587ca1`,
+`redb 5.0.0`, Rust 1.100.0 release profile; one uncommitted test-only edit
+to `crates/purse-rpcsync/tests/m2_testnet3.rs`, not compiled into
+`purse-bench`) against `dcrwallet 54b85b33` over bbolt (`Go 1.27.4`), pinned
+to `taskset -c 12-15`. Full figures, load averages, `top` snapshots, and
+binary SHA-256 are in `docs/bench-ledger.md` ("2026-12-06 — Phase 6 RPC-mode
+sync and rescan (`rpcsync.sync`, `rpcsync.rescan`) on the dedicated
+machine").
+
+- **Session 1 (apples-to-apples 10,000-block from-genesis run of record,
+  5 alternating runs per side over shared loopback RFC 6455 mock `dcrd`,
+  `birth_height = rescan_from = 0`, all 2 `CHECK` outputs equal across all
+  10 processes):**
+  - `rpcsync.sync` (≤ 1.00× Go): **0.662×** (347.91 ms vs 525.31 ms,
+    **1.51× faster**).
+  - `rpcsync.rescan` (≤ 1.00× Go): **0.759×** (16.28 ms vs 21.46 ms,
+    **1.32× faster**).
+  - Peak memory *(reported)*: `rpcsync_peak_rss_anon_kib` 0.448× (13,928 KiB
+    vs 31,096 KiB); `rpcsync_vm_hwm_kib` 0.443× (22,100 KiB vs 49,920 KiB).
+- **Session 2 (live 2.06M-block testnet3 over P-521 TLS `wss://` against
+  synced `dcroxide 1587ca1` pinned to `taskset -c 0-7`, 3 alternating runs
+  per side, `birth_height = rescan_from = 2,036,844`, funded seed holding a
+  mature 1,123-atom coinbase):**
+  - `rpcsync.sync`: **0.345×** (36.03 s vs 104.40 s, **2.90× faster**; Rust
+    skips below-birthday cfilters per ADR-0019 FB1/FB6 while Go fetches all
+    2.06M).
+  - `rpcsync.rescan`: **1.014×** (431.13 ms vs 425.14 ms; ~98% server-side
+    `dcroxide` `rescan` RPC across ~25,005 real blocks).
+  - Peak memory *(reported)*: `rpcsync_peak_rss_anon_kib` 0.375×
+    (940,752 KiB vs 2,511,136 KiB); `rpcsync_vm_hwm_kib` 0.376×
+    (949,784 KiB vs 2,524,460 KiB).
+
+No 15%-warn or 25%-fail regression gate was applied because this is the
+first dedicated-machine run over `rpcsync.*`; Session 1 is their reference
 baseline. This addendum records a measurement; it decides nothing.

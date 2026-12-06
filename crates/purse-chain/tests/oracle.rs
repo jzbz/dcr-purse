@@ -982,9 +982,43 @@ fn mainnet_and_testnet3_ema_to_asert_transition_matches_go() {
             &format!("{net_name}_version_below_min_falls_back_to_ema"),
             net_name,
             &params,
-            overrides,
+            overrides.clone(),
             &headers[..16],
             &bad_ema_fallback,
+            0,
+            None,
+        );
+
+        // Wrong ASERT bits right at the transition block (height 24, index 7 in
+        // side slice 17..=36) -> exact unexpected difficulty error match.
+        let mut bad_asert_bits = headers[16..].to_vec();
+        bad_asert_bits[7].bits ^= 1;
+        mine_v2(&mut bad_asert_bits[7], &pow_lim);
+        check_difficulty_against_go(
+            &mut oracle,
+            &format!("{net_name}_asert_transition_bad_bits"),
+            net_name,
+            &params,
+            overrides.clone(),
+            &headers[..16],
+            &bad_asert_bits,
+            0,
+            None,
+        );
+
+        // Tampered BLAKE3 PoW post-transition (height 30, index 13 in side
+        // slice 17..=36) -> exact PoW rejection match on both networks.
+        let mut bad_blake3_pow = headers[16..].to_vec();
+        // Force a non-matching nonce against a tight target so BLAKE3 PoW fails.
+        bad_blake3_pow[13].bits = 0x1d00_ffff;
+        check_difficulty_against_go(
+            &mut oracle,
+            &format!("{net_name}_asert_post_transition_bad_pow"),
+            net_name,
+            &params,
+            overrides,
+            &headers[..16],
+            &bad_blake3_pow,
             0,
             None,
         );

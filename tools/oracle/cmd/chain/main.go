@@ -313,6 +313,8 @@ func main() {
 		"wallet.p5.chain_switch":            dispatch("wallet.p5.chain_switch"),
 		"wallet.p6.rescan_discovery":        dispatch("wallet.p6.rescan_discovery"),
 		"wallet.p7.missing_cfilters":        dispatch("wallet.p7.missing_cfilters"),
+		"wallet.p8.simnet_history":          dispatch("wallet.p8.simnet_history"),
+		"wallet.p8.same_seed_restore":       dispatch("wallet.p8.same_seed_restore"),
 	})
 }
 
@@ -1777,6 +1779,12 @@ func handle(ctx context.Context, cmd string, raw json.RawMessage) (any, error) {
 
 	case "wallet.p7.missing_cfilters":
 		return handleP7MissingCFilters(ctx, raw)
+
+	case "wallet.p8.simnet_history":
+		return handleP8SimnetHistory(ctx, raw)
+
+	case "wallet.p8.same_seed_restore":
+		return handleP8SameSeedRestore(ctx, raw)
 
 	default:
 		return nil, fmt.Errorf("unknown command %q", cmd)

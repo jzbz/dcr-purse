@@ -31,7 +31,10 @@ serde_json = { workspace = true, features = ["raw_value"] }
 [dev-dependencies]
 dcroxide-chaincfg.workspace = true
 dcroxide-standalone.workspace = true
+purse-export-check = { path = "../purse-export-check" }
 purse-snacl = { path = "../purse-snacl" }
+purse-testutil.workspace = true
 purse-udb = { path = "../purse-udb" }
 redb.workspace = true
+serde.workspace = true
 sha1.workspace = true

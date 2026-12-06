@@ -33,6 +33,7 @@ require (
 	github.com/gorilla/websocket v1.5.1
 	github.com/jrick/bitset v1.0.0
 	github.com/jrick/logrotate v1.0.0
+	github.com/jrick/wsrpc/v2 v2.3.8
 	go.etcd.io/bbolt v1.3.12
 	golang.org/x/crypto v0.57.0
 	golang.org/x/net v0.60.0
@@ -47,7 +48,6 @@ require (
 	github.com/decred/dcrd/database/v3 v3.0.3 // indirect
 	github.com/decred/dcrd/dcrec/edwards/v2 v2.0.4 // indirect
 	github.com/decred/dcrd/dcrjson/v4 v4.2.0 // indirect
-	github.com/jrick/wsrpc/v2 v2.3.8 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.8 // indirect
 	golang.org/x/sys v0.48.0 // indirect
 	golang.org/x/text v0.42.0 // indirect

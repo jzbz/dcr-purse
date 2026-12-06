@@ -51,7 +51,7 @@ The first libraries are implemented: `errors`, `pgpwordlist` and `walletseed`, d
 | `p2p`, `lru` | ~2,400 | `purse-p2p` | [14](specs/14-spv-p2p.md) | none | not started |
 | `spv` | ~2,750 | `purse-spv` | [14](specs/14-spv-p2p.md) | none | not started |
 | `chain` | ~1,100 | `purse-rpcsync` | [15](specs/15-dcrd-rpc-sync.md) | one small | not started |
-| `rpc/client/dcrd` | ~1,000 | `purse-dcrd-client` | [15](specs/15-dcrd-rpc-sync.md) | codecs only | not started |
+| `rpc/client/dcrd` | ~1,000 | `purse-dcrd-client` | [15](specs/15-dcrd-rpc-sync.md) | codecs only *(2026-12-06: upstream `json_test.go` ported verbatim in `crates/purse-dcrd-client/src/json.rs`)* | ported (2026-12-06, Phase 6 slice P2: `Caller` trait with pipelined `call_batch_raw` on `purse_wsrpc::Client`, all 25 typed `dcrd` RPC wrappers in `calls.rs`, custom JSON/hex codecs in `json.rs`, all 5 notification decoders in `notifications.rs`, OQ3 (a) deterministic numeric-key `winningtickets` sort + `Kind::Encoding` on Q9/Q46 null/missing replies, OQ4 (a) `StakeDifficulty` parity, upstream `json_test.go` ported verbatim, plus live Go differential and WebSocket interop against `tools/oracle/cmd/dcrdclient` in `crates/purse-dcrd-client/tests/oracle.rs`; pinned once 4-platform CI runs it) |
 | `rpc/jsonrpc/types` | ~1,800 | `purse-rpctypes` | [16](specs/16-jsonrpc-transport-types-help.md) | yes | not started |
 | `internal/rpc/jsonrpc` — transport, dispatch, help; `internal/rpchelp` | ~2,100 | `purse-jsonrpc` | [16](specs/16-jsonrpc-transport-types-help.md) | one | not started |
 | `internal/rpc/jsonrpc` — `methods.go` | 5,863 | `purse-jsonrpc` | [17](specs/17-jsonrpc-methods-part1.md), [18](specs/18-jsonrpc-methods-part2.md) | none | not started |

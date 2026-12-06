@@ -979,6 +979,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "purse-dcrd-client"
+version = "0.1.0"
+dependencies = [
+ "dcroxide-chaincfg",
+ "dcroxide-chainhash",
+ "dcroxide-gcs",
+ "dcroxide-txscript",
+ "dcroxide-wire",
+ "purse-ctx",
+ "purse-dcrutil",
+ "purse-errors",
+ "purse-testutil",
+ "purse-wsrpc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "purse-dcrutil"
 version = "0.1.0"
 dependencies = [

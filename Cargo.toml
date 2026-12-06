@@ -38,6 +38,7 @@ purse-errors = { path = "crates/purse-errors" }
 purse-testutil = { path = "crates/purse-testutil" }
 purse-txauthor = { path = "crates/purse-txauthor" }
 purse-txrules = { path = "crates/purse-txrules" }
+purse-wsrpc = { path = "crates/purse-wsrpc" }
 
 # ADR-0008 channel primitive for synchronous OS-thread orchestration.
 crossbeam-channel = "0.5"

@@ -139,6 +139,17 @@ impl LockState {
         *self.log.write().unwrap_or_else(PoisonError::into_inner) = log;
     }
 
+    /// Runs `f` while holding the exclusive write lock on
+    /// `passphrase_used` (Go's `w.passphraseUsedMu.Lock()`), serializing
+    /// passphrase changes with `Unlock` and `Lock`.
+    pub(crate) fn with_passphrase_write_lock<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _guard = self
+            .passphrase_used
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        f()
+    }
+
     fn emit(&self, ev: LockEvent) {
         let hook = self
             .log

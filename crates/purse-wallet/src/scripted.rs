@@ -77,6 +77,7 @@ struct Recorded {
     publish_results: VecDeque<Result<(), ScriptedError>>,
     load_results: VecDeque<Result<(), ScriptedError>>,
     stake_difficulty_results: VecDeque<Result<Amount, ScriptedError>>,
+    cfilters_v2_results: VecDeque<Result<Vec<FilterProof>, ScriptedError>>,
     synced: (bool, i32),
 }
 
@@ -146,6 +147,11 @@ impl ScriptedBackend {
         self.lock().stake_difficulty_results.push_back(result);
     }
 
+    /// Queues the result of a later `CFiltersV2` call.
+    pub fn script_cfilters_v2(&self, result: Result<Vec<FilterProof>, ScriptedError>) {
+        self.lock().cfilters_v2_results.push_back(result);
+    }
+
     /// Sets what `Synced` answers.
     pub fn set_synced(&self, synced: bool, target_height: i32) {
         self.lock().synced = (synced, target_height);
@@ -184,7 +190,11 @@ impl NetworkBackend for ScriptedBackend {
 
     fn cfilters_v2(&self, ctx: &Ctx, _block_hashes: &[Hash]) -> Result<Vec<FilterProof>, AnyError> {
         live(ctx)?;
-        Err(not_scripted("scriptedBackend.CFiltersV2"))
+        match self.lock().cfilters_v2_results.pop_front() {
+            Some(Ok(v)) => Ok(v),
+            Some(Err(err)) => Err(err.to_error()),
+            None => Err(not_scripted("scriptedBackend.CFiltersV2")),
+        }
     }
 
     fn publish_transactions(&self, ctx: &Ctx, txs: &[MsgTx]) -> Result<(), AnyError> {

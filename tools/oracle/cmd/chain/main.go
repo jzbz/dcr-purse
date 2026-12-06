@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"time"
 
 	"decred.org/dcrwallet/v5/deployments"
 	"decred.org/dcrwallet/v5/errors"
@@ -24,6 +25,7 @@ import (
 	_ "decred.org/dcrwallet/v5/wallet/drivers/bdb"
 	"decred.org/dcrwallet/v5/wallet/udb"
 	"decred.org/dcrwallet/v5/wallet/walletdb"
+	"github.com/decred/dcrd/blockchain/stake/v5"
 	"github.com/decred/dcrd/chaincfg/chainhash"
 	"github.com/decred/dcrd/chaincfg/v3"
 	"github.com/decred/dcrd/gcs/v4"
@@ -303,6 +305,9 @@ func main() {
 		"checkpoints":                       dispatch("checkpoints"),
 		"sidechains.evaluate":               dispatch("sidechains.evaluate"),
 		"difficulty.validate_chain":         dispatch("difficulty.validate_chain"),
+		"wallet.p2.policies":                dispatch("wallet.p2.policies"),
+		"wallet.p2.locators_and_blockinfo":  dispatch("wallet.p2.locators_and_blockinfo"),
+		"wallet.p2.accounts":                dispatch("wallet.p2.accounts"),
 	})
 }
 
@@ -579,6 +584,319 @@ func handle(ctx context.Context, cmd string, raw json.RawMessage) (any, error) {
 			resp["after_sdiff_err"] = formatErr(aerr)
 		}
 		return resp, nil
+
+	case "wallet.p2.policies":
+		var req struct {
+			Net        string `json:"net"`
+			AgendaID   string `json:"agenda_id"`
+			ChoiceID   string `json:"choice_id"`
+			PiKey      string `json:"pi_key"`
+			TSpendHash string `json:"tspend_hash"`
+			TicketHash string `json:"ticket_hash"`
+			UnknownTix string `json:"unknown_tix"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		params, err := paramsByName(req.Net)
+		if err != nil {
+			return nil, err
+		}
+		w, cleanup, err := openTempWallet(ctx, params, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer cleanup()
+
+		vb0 := w.VoteBits()
+		initChoices, initVB, initErr := w.AgendaChoices(ctx, nil)
+		unkTix, err := decodeHash(req.UnknownTix)
+		if err != nil {
+			return nil, err
+		}
+		_, _, unkTixErr := w.AgendaChoices(ctx, &unkTix)
+		_, badAgendaErr := w.SetAgendaChoices(ctx, nil, map[string]string{"nosuchagenda": "yes"})
+
+		var badChoiceErr, setOkErr error
+		var setOkBits uint16
+		if req.AgendaID != "" {
+			_, badChoiceErr = w.SetAgendaChoices(ctx, nil, map[string]string{req.AgendaID: "maybe"})
+			setOkBits, setOkErr = w.SetAgendaChoices(ctx, nil, map[string]string{req.AgendaID: req.ChoiceID})
+		}
+		vb1 := w.VoteBits()
+
+		pikey, err := hex.DecodeString(req.PiKey)
+		if err != nil {
+			return nil, err
+		}
+		tsh, err := decodeHash(req.TSpendHash)
+		if err != nil {
+			return nil, err
+		}
+		th, err := decodeHash(req.TicketHash)
+		if err != nil {
+			return nil, err
+		}
+		badPolErr := w.SetTreasuryKeyPolicy(ctx, pikey, stake.TreasuryVoteT(3), nil)
+		if err := w.SetTreasuryKeyPolicy(ctx, pikey, stake.TreasuryVoteYes, nil); err != nil {
+			return nil, err
+		}
+		if err := w.SetTreasuryKeyPolicy(ctx, pikey, stake.TreasuryVoteNo, &th); err != nil {
+			return nil, err
+		}
+		if err := w.SetTSpendPolicy(ctx, &tsh, stake.TreasuryVoteYes, nil); err != nil {
+			return nil, err
+		}
+		if err := w.SetTSpendPolicy(ctx, &tsh, stake.TreasuryVoteNo, &th); err != nil {
+			return nil, err
+		}
+
+		return map[string]any{
+			"vb0_bits":           vb0.Bits,
+			"vb0_ext":            hex.EncodeToString(vb0.ExtendedBits),
+			"init_choices":       initChoices,
+			"init_vb":            initVB,
+			"init_err":           formatErr(initErr),
+			"unk_tix_err":        formatErr(unkTixErr),
+			"bad_agenda_err":     formatErr(badAgendaErr),
+			"bad_choice_err":     formatErr(badChoiceErr),
+			"set_ok_bits":        setOkBits,
+			"set_ok_err":         formatErr(setOkErr),
+			"vb1_bits":           vb1.Bits,
+			"bad_pol_err":        formatErr(badPolErr),
+			"key_pol_default":    uint8(w.TreasuryKeyPolicy(pikey, nil)),
+			"key_pol_vsp":        uint8(w.TreasuryKeyPolicy(pikey, &th)),
+			"tspend_pol_default": uint8(w.TSpendPolicy(&tsh, nil)),
+			"tspend_pol_vsp":     uint8(w.TSpendPolicy(&tsh, &th)),
+		}, nil
+
+	case "wallet.p2.locators_and_blockinfo":
+		var req struct {
+			Net         string   `json:"net"`
+			MainHeaders []string `json:"main_headers"`
+			SideHeaders []string `json:"side_headers"`
+			InfoHeight  int32    `json:"info_height"`
+			BirthHeight uint32   `json:"birth_height"`
+			BirthTime   int64    `json:"birth_time"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		params, err := paramsByName(req.Net)
+		if err != nil {
+			return nil, err
+		}
+		mainHeaders := make([]*wire.BlockHeader, len(req.MainHeaders))
+		for i, hx := range req.MainHeaders {
+			h, err := decodeHeader(hx)
+			if err != nil {
+				return nil, err
+			}
+			mainHeaders[i] = h
+		}
+		w, cleanup, err := openTempWallet(ctx, params, mainHeaders)
+		if err != nil {
+			return nil, err
+		}
+		defer cleanup()
+
+		mainLocs, mainFirst, err := w.BlockLocators(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+		sideNodes := make([]*wallet.BlockNode, len(req.SideHeaders))
+		for i, hx := range req.SideHeaders {
+			h, err := decodeHeader(hx)
+			if err != nil {
+				return nil, err
+			}
+			bh := h.BlockHash()
+			sideNodes[i] = wallet.NewBlockNode(h, &bh, nil, nil)
+		}
+		sideLocs, sideFirst, err := w.BlockLocators(ctx, sideNodes)
+		if err != nil {
+			return nil, err
+		}
+		toStrs := func(hs []*chainhash.Hash) []string {
+			out := make([]string, len(hs))
+			for i, h := range hs {
+				out[i] = h.String()
+			}
+			return out
+		}
+
+		binfo, err := w.BlockInfo(ctx, wallet.NewBlockIdentifierFromHeight(req.InfoHeight))
+		if err != nil {
+			return nil, err
+		}
+
+		bsH := &udb.BirthdayState{SetFromHeight: true, Height: req.BirthHeight}
+		if err := w.SetBirthStateAndScan(ctx, bsH); err != nil {
+			return nil, err
+		}
+		gotBsH, err := w.BirthState(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		bsT := &udb.BirthdayState{SetFromTime: true, Time: time.Unix(req.BirthTime, 0)}
+		if err := w.SetBirthStateAndScan(ctx, bsT); err != nil {
+			return nil, err
+		}
+		gotBsT, err := w.BirthState(ctx)
+		if err != nil {
+			return nil, err
+		}
+		nothingErr := w.SetBirthStateAndScan(ctx, &udb.BirthdayState{})
+		preDcp5Err := w.ValidatePreDCP0005CFilters(ctx)
+
+		return map[string]any{
+			"main_locs":      toStrs(mainLocs),
+			"main_first":     mainFirst,
+			"side_locs":      toStrs(sideLocs),
+			"side_first":     sideFirst,
+			"info_hash":      binfo.Hash.String(),
+			"info_height":    binfo.Height,
+			"info_confs":     binfo.Confirmations,
+			"info_timestamp": binfo.Timestamp,
+			"info_invalid":   binfo.StakeInvalidated,
+			"info_header":    hex.EncodeToString(binfo.Header),
+			"birth_h_hash":   gotBsH.Hash.String(),
+			"birth_h_height": gotBsH.Height,
+			"birth_t_hash":   gotBsT.Hash.String(),
+			"birth_t_height": gotBsT.Height,
+			"nothing_err":    formatErr(nothingErr),
+			"pre_dcp5_err":   formatErr(preDcp5Err),
+		}, nil
+
+	case "wallet.p2.accounts":
+		var req struct {
+			Net             string `json:"net"`
+			GapLimit        uint32 `json:"gap_limit"`
+			AccountGapLimit int    `json:"account_gap_limit"`
+			Seed            string `json:"seed"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		params, err := paramsByName(req.Net)
+		if err != nil {
+			return nil, err
+		}
+		dir, err := os.MkdirTemp("", "purse-p2-oracle-*")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(dir)
+		dbPath := filepath.Join(dir, "wallet.db")
+		wdb, err := wallet.CreateDB("bdb", dbPath)
+		if err != nil {
+			return nil, err
+		}
+		defer wdb.Close()
+		seed, err := hex.DecodeString(req.Seed)
+		if err != nil {
+			return nil, err
+		}
+		if err := wallet.Create(ctx, wdb, []byte(wallet.InsecurePubPassphrase), []byte("private"), seed, params); err != nil {
+			return nil, err
+		}
+		w, err := wallet.Open(ctx, &wallet.Config{
+			DB:              wdb,
+			PubPassphrase:   []byte(wallet.InsecurePubPassphrase),
+			Params:          params,
+			GapLimit:        req.GapLimit,
+			AccountGapLimit: req.AccountGapLimit,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := w.Unlock(ctx, []byte("private"), nil); err != nil {
+			return nil, err
+		}
+
+		needsBefore, err := w.NeedsAccountsSync(ctx)
+		if err != nil {
+			return nil, err
+		}
+		_, acctUnlockedErr := w.AccountUnlocked(ctx, 0)
+		ctBefore, err := w.CoinType(ctx)
+		if err != nil {
+			return nil, err
+		}
+		addrBefore, err := w.CurrentAddress(0)
+		if err != nil {
+			return nil, err
+		}
+		acct1, err := w.NextAccount(ctx, "acct1")
+		if err != nil {
+			return nil, err
+		}
+		needsAfter, err := w.NeedsAccountsSync(ctx)
+		if err != nil {
+			return nil, err
+		}
+		_, gapErr := w.NextAccount(ctx, "acct2")
+		upgradeAfterAcctErr := w.UpgradeToSLIP0044CoinType(ctx)
+
+		// Fresh wallet for successful SLIP0044 upgrade before creating accounts.
+		dir2, err := os.MkdirTemp("", "purse-p2-upgrade-*")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(dir2)
+		wdb2, err := wallet.CreateDB("bdb", filepath.Join(dir2, "wallet.db"))
+		if err != nil {
+			return nil, err
+		}
+		defer wdb2.Close()
+		if err := wallet.Create(ctx, wdb2, []byte(wallet.InsecurePubPassphrase), []byte("private"), seed, params); err != nil {
+			return nil, err
+		}
+		w2, err := wallet.Open(ctx, &wallet.Config{
+			DB:              wdb2,
+			PubPassphrase:   []byte(wallet.InsecurePubPassphrase),
+			Params:          params,
+			GapLimit:        req.GapLimit,
+			AccountGapLimit: req.AccountGapLimit,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := w2.Unlock(ctx, []byte("private"), nil); err != nil {
+			return nil, err
+		}
+		if err := w2.UpgradeToSLIP0044CoinType(ctx); err != nil {
+			return nil, err
+		}
+		ctAfter, err := w2.CoinType(ctx)
+		if err != nil {
+			return nil, err
+		}
+		addrAfter, err := w2.CurrentAddress(0)
+		if err != nil {
+			return nil, err
+		}
+		vxpriv, err := w.VotingXprivFromSeed(seed)
+		if err != nil {
+			return nil, err
+		}
+		_, badSeedErr := w.VotingXprivFromSeed(seed[:1])
+
+		return map[string]any{
+			"needs_before":           needsBefore,
+			"needs_after":            needsAfter,
+			"acct_unlocked_err":      formatErr(acctUnlockedErr),
+			"ct_before":              ctBefore,
+			"addr_before":            addrBefore.String(),
+			"acct1":                  acct1,
+			"gap_err":                formatErr(gapErr),
+			"upgrade_after_acct_err": formatErr(upgradeAfterAcctErr),
+			"ct_after":               ctAfter,
+			"addr_after":             addrAfter.String(),
+			"voting_xpriv":           vxpriv.String(),
+			"bad_seed_err":           formatErr(badSeedErr),
+		}, nil
 
 	default:
 		return nil, fmt.Errorf("unknown command %q", cmd)

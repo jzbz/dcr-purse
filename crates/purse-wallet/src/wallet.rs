@@ -16,18 +16,20 @@ use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
 use dcroxide_stake::TxType;
 use dcroxide_txscript::stdscript;
+use purse_chain::{DifficultyValidator, checkpoint_hash, checkpoint_heights};
 use purse_dcrutil::Amount;
 use purse_errors::{AnyError, Kind, Op, e};
 use purse_snacl::{Limits, RandomSource};
 use purse_store::{Hash32, Store};
 use purse_udb::Manager;
 use purse_udb::addrmgr::{BoxedRandom, ChainParams};
-use purse_udb::txstore::TxStore;
+use purse_udb::txstore::{TxStore, check_decoded};
 
 use crate::addresses::{Buffers, load_buffers};
 use crate::lock::{LockLog, LockState, Timeout};
 use crate::network::NetworkBackend;
 use crate::notify::NotificationSink;
+use crate::policies::{StakeSettings, load_stake_settings};
 
 /// The options [`Wallet::open`] takes from dcrwallet's `Config`
 /// (`wallet/wallet.go:183-204`) at this stage of the port.
@@ -118,6 +120,7 @@ pub struct Wallet {
     tx_store: TxStore,
     params: Params,
     chain: ChainParams,
+    difficulty: DifficultyValidator,
     gap_limit: u32,
     account_gap_limit: i64,
     watch_last: u32,
@@ -144,6 +147,9 @@ pub struct Wallet {
     /// Go's `addressBuffers` under `addressBuffersMu`. Taken after the
     /// store's write transaction wherever both are held (QK-0255).
     pub(crate) address_buffers: Mutex<Buffers>,
+    /// Go's `defaultVoteBits`, `tspends`, and treasury policies under
+    /// `stakeSettingsLock`.
+    pub(crate) stake_settings: Mutex<StakeSettings>,
     lock: Arc<LockState>,
 }
 
@@ -308,16 +314,66 @@ impl Wallet {
         num_cpu: usize,
     ) -> Result<Wallet, AnyError> {
         const OP: Op = Op::new("wallet.Open");
+        let difficulty = DifficultyValidator::new(params.clone()).map_err(wrap(OP))?;
         let chain = ChainParams::from(&params);
         let tx_store = TxStore::new(&chain).map_err(wrap(OP))?;
-        let (manager, buffers, initial_height) = store
+
+        // Roll back invalid checkpoints on Open, matching Go's
+        // `rollbackInvalidCheckpoints` (`wallet/checkpoints.go:46-69`). Check
+        // in a read view first so normal opens on short or non-checkpointed
+        // chains do not take a write transaction unnecessarily.
+        let checkpoints = checkpoint_heights(params.net);
+        if !checkpoints.is_empty() {
+            let needs_rollback = store
+                .view(|tx| -> Result<bool, AnyError> {
+                    let mut r = tx;
+                    for &height in checkpoints {
+                        match tx_store.get_main_chain_block_hash_for_height(&mut r, height) {
+                            Ok(h) => {
+                                if let Some(ckpt) = checkpoint_hash(params.net, height)
+                                    && h.0 != ckpt.0
+                                {
+                                    return Ok(true);
+                                }
+                            }
+                            Err(err) if err.is_kind(Kind::NotExist) => continue,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Ok(false)
+                })
+                .map_err(wrap(OP))?;
+            if needs_rollback {
+                store
+                    .update(|tx| -> Result<(), AnyError> {
+                        for &height in checkpoints {
+                            match tx_store.get_main_chain_block_hash_for_height(tx, height) {
+                                Ok(h) => {
+                                    if let Some(ckpt) = checkpoint_hash(params.net, height)
+                                        && h.0 != ckpt.0
+                                    {
+                                        let _ = tx_store.rollback(tx, height)?;
+                                    }
+                                }
+                                Err(err) if err.is_kind(Kind::NotExist) => continue,
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        Ok(())
+                    })
+                    .map_err(wrap(OP))?;
+            }
+        }
+
+        let (manager, buffers, stake_settings, initial_height) = store
             .view(|tx| -> Result<_, AnyError> {
                 let mut r = tx;
                 let manager =
                     Manager::open(&mut r, &chain, pub_pass, rng, limits)?.with_num_cpu(num_cpu);
                 let buffers = load_buffers(&manager, &mut r)?;
+                let stake_settings = load_stake_settings(&params, &mut r)?;
                 let (_, height) = tx_store.main_chain_tip(&mut r)?;
-                Ok((manager, buffers, height))
+                Ok((manager, buffers, stake_settings, height))
             })
             .map_err(wrap(OP))?;
         let manager = Arc::new(manager);
@@ -328,6 +384,7 @@ impl Wallet {
             tx_store,
             params,
             chain,
+            difficulty,
             gap_limit: cfg.gap_limit,
             account_gap_limit: cfg.account_gap_limit,
             watch_last: cfg.watch_last,
@@ -339,6 +396,7 @@ impl Wallet {
             recently_published: Mutex::new(HashSet::new()),
             notification_sink: Mutex::new(None),
             address_buffers: Mutex::new(buffers),
+            stake_settings: Mutex::new(stake_settings),
         })
     }
 
@@ -360,6 +418,35 @@ impl Wallet {
     /// Go's `ChainParams`: the network parameters.
     pub fn chain_params(&self) -> &Params {
         &self.params
+    }
+
+    /// The chain difficulty validator (`purse-chain`), initialized at open.
+    pub fn difficulty_validator(&self) -> &DifficultyValidator {
+        &self.difficulty
+    }
+
+    /// Runs optional store- and transaction-store integrity checks
+    /// (`ReadTx::check_records` and `purse_udb::txstore::check_decoded`) over
+    /// a read snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Wrapped in `wallet.CheckIntegrity` if any store invariant or encoded
+    /// record check fails.
+    pub fn check_integrity(&self) -> Result<(), AnyError> {
+        const OP: Op = Op::new("wallet.CheckIntegrity");
+        self.store
+            .view(|tx| -> Result<(), AnyError> {
+                tx.check_records()
+                    .map_err(|err| AnyError::from(err.to_purse_error()))?;
+                let mut r = tx;
+                check_decoded(&mut r).map_err(|err| AnyError::from(err.to_purse_error()))
+            })
+            .map_err(wrap(OP))
+    }
+
+    pub(crate) fn with_passphrase_write_lock<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.lock.with_passphrase_write_lock(f)
     }
 
     /// Go's `GapLimit`.

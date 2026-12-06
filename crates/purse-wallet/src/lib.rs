@@ -467,7 +467,9 @@
 //! operations. Not in it: `signingAddressAtIdx`, which Go reaches only
 //! through ticket purchase.
 
+mod accounts;
 mod addresses;
+mod chain_read;
 mod consolidate;
 mod createtx;
 mod ctx;
@@ -477,6 +479,7 @@ mod message;
 mod multisig;
 mod network;
 mod notify;
+mod policies;
 mod scripted;
 mod secrets;
 mod select;
@@ -486,12 +489,14 @@ mod unmined;
 mod wallet;
 mod watch;
 
+pub use accounts::{AccountResult, AccountsResult, Balances, voting_xpriv_from_seed};
 pub use addresses::{
     AccountBranchChild, AccountBranchChildUpdates, AccountKind, AddressUpdates, BranchCursor,
     DEFAULT_ACCOUNT_GAP_LIMIT, DEFAULT_GAP_LIMIT, GapPolicy, KnownAddress, P2pkhChangeSource,
     P2pkhTreasuryChangeSource, XpubAddress, derive_branches, derive_child_address,
     derive_child_addresses, hd_to_address,
 };
+pub use chain_read::{BlockIdentifier, BlockInfo, MissingCFilterProgress};
 
 pub use consolidate::{CONSOLIDATION_MIN_CONF, MAINNET_CONSOLIDATION_MAX_TX_SIZE};
 pub use createtx::OutputSelectionAlgorithm;
@@ -510,6 +515,7 @@ pub use network::{
     NetworkBackend, OfflineNetworkBackend, RescanSave,
 };
 pub use notify::{Notification, NotificationSink, RecordingSink, TxView};
+pub use policies::{TreasuryKeyPolicy, VoteBits, current_agendas, vote_version};
 pub use scripted::{FilterLoad, NOT_SCRIPTED_TEXT, ScriptedBackend, ScriptedError};
 pub use secrets::SecretsSource;
 pub use select::{Input, ProcessRandom, prng_source};

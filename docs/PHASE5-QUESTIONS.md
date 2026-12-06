@@ -464,7 +464,8 @@ single decision.
 | Slice | Status | What landed |
 |---|---|---|
 | P0 | signed (`b22acbd`) | Open-question triage of specs 06–09 and carry-overs (`docs/PHASE5-QUESTIONS.md` + dated notes in specs 06–09 and brief); all 12 questions OQ1–OQ12 decided by project owner (2026-12-05, all recommendations accepted). |
-| P1 | built (pending signing) | `crates/purse-chain` (`validate`, `deployments`, `checkpoints`, `sidechains`, `difficulty`) + `tools/oracle/cmd/chain`: upstream `TestPruneChainFromSRT`, unit tests, and 7 live Go oracle differentials across `simnet`, `regnet`, `mainnet`, and `testnet3` (unmodified + scaled EMA→ASERT transitions). |
+| P1 | signed (`0abfc53`) | `crates/purse-chain` (`validate`, `deployments`, `checkpoints`, `sidechains`, `difficulty`) + `tools/oracle/cmd/chain`: upstream `TestPruneChainFromSRT`, unit tests, and 7 live Go oracle differentials across `simnet`, `regnet`, `mainnet`, and `testnet3` (unmodified + scaled EMA→ASERT transitions). |
+| P2 | built (pending signing) | `crates/purse-wallet` lifecycle, accounts, policies, and block/filter readers (`accounts.rs`, `chain_read.rs`, `policies.rs`, `Wallet::open` completion with `DifficultyValidator`, invalid-checkpoint rollback, persisted stake settings, and `check_integrity`; `NotificationSink::account_properties`; upstream `TestVotingXprivFromSeed` & `TestSetBirthStateAndScan`, `tests/p2_lifecycle.rs`, and 3 live Go oracle differentials in `tests/p2_oracle.rs` via `tools/oracle/cmd/chain`). |
 
 ### Planned slices
 

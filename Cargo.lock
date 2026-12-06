@@ -923,6 +923,7 @@ dependencies = [
  "dcroxide-stake",
  "dcroxide-txscript",
  "dcroxide-wire",
+ "purse-chain",
  "purse-dcrutil",
  "purse-errors",
  "purse-hdkeychain",
@@ -933,6 +934,7 @@ dependencies = [
  "purse-txrules",
  "purse-udb",
  "redb",
+ "serde_json",
  "zeroize",
 ]
 

@@ -35,7 +35,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use dcroxide_chainhash::Hash;
 use purse_store::wallet::WalletRecord;
 use purse_store::{BirthState, Hash32, Table, TableId, Tip, WriteTx};
-use purse_udb::addrmgr::StoreRead;
+use purse_udb::addrmgr::{AccountProperties as UdbAccountProperties, StoreRead};
 use purse_udb::txstore::{TxDetails, TxRead};
 
 /// A read-only view of the write transaction a notification is sent in,
@@ -174,6 +174,15 @@ pub trait NotificationSink: Send + Sync {
     fn removed_transaction(&self, hash: &Hash) {
         let _ = hash;
     }
+
+    /// Go's `notifyAccountProperties(props)`
+    /// (`wallet/notifications.go:600`): an account was created, renamed,
+    /// or had a single key imported (`NextAccount`, `RenameAccount`,
+    /// `ImportPrivateKey`, `ImportPublicKey`), called after the store's
+    /// write transaction committed. The default does nothing.
+    fn account_properties(&self, props: &UdbAccountProperties) {
+        let _ = props;
+    }
 }
 
 /// One notification a [`RecordingSink`] kept.
@@ -188,6 +197,8 @@ pub enum Notification {
     UnminedTransaction(TxDetails),
     /// [`NotificationSink::removed_transaction`]'s hash.
     RemovedTransaction(Hash),
+    /// [`NotificationSink::account_properties`]'s snapshot.
+    AccountProperties(UdbAccountProperties),
 }
 
 /// A [`NotificationSink`] that keeps every notification, in the order the
@@ -229,5 +240,10 @@ impl NotificationSink for RecordingSink {
     fn removed_transaction(&self, hash: &Hash) {
         self.recorded()
             .push(Notification::RemovedTransaction(*hash));
+    }
+
+    fn account_properties(&self, props: &UdbAccountProperties) {
+        self.recorded()
+            .push(Notification::AccountProperties(props.clone()));
     }
 }

@@ -58,6 +58,9 @@ purse-errors.workspace = true
 # (`NewUnsignedTransaction`, `AuthoredTx` and its signing) the wallet's
 # transaction creation runs. Already in the graph through purse-udb.
 purse-txauthor.workspace = true
+# Pure chain layer (OQ1 (a)): validate, deployments, checkpoints,
+# sidechains, and difficulty math.
+purse-chain = { path = "../purse-chain" }
 # `Create`'s seed-length check and random seed (hdkeychain's
 # `MinSeedBytes`, `MaxSeedBytes`, `RecommendedSeedLen`, `GenerateSeed`
 # and `ErrInvalidSeedLen`). Already in the graph through purse-udb, with
@@ -84,11 +87,13 @@ purse-udb = { path = "../purse-udb" }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
-# Seeded generators for the property tests.
+# Seeded generators and Go oracle harness for the tests.
 purse-testutil.workspace = true
 # redb's `InMemoryBackend` (the release purse-store links, so no new
 # crate): the tests create wallets on stores in memory.
 redb.workspace = true
+# JSON requests/responses for live Go oracle differentials.
+serde_json.workspace = true
 
 [lints]
 workspace = true

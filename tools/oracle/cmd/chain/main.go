@@ -310,6 +310,7 @@ func main() {
 		"wallet.p2.locators_and_blockinfo":  dispatch("wallet.p2.locators_and_blockinfo"),
 		"wallet.p2.accounts":                dispatch("wallet.p2.accounts"),
 		"wallet.p4.notifications":           dispatch("wallet.p4.notifications"),
+		"wallet.p5.chain_switch":            dispatch("wallet.p5.chain_switch"),
 	})
 }
 
@@ -1231,6 +1232,542 @@ func handle(ctx context.Context, cmd string, raw json.RawMessage) (any, error) {
 			"removed_events": remEvents,
 			"conf_watch_1":   confWatch1,
 			"conf_watch_2":   confWatch2,
+		}, nil
+
+	case "wallet.p5.chain_switch":
+		var req struct {
+			Net             string `json:"net"`
+			GapLimit        uint32 `json:"gap_limit"`
+			AccountGapLimit int    `json:"account_gap_limit"`
+			Seed            string `json:"seed"`
+			H1              string `json:"h1"`
+			H2a             string `json:"h2a"`
+			H3a             string `json:"h3a"`
+			H4a             string `json:"h4a"`
+			H5a             string `json:"h5a"`
+			H2b             string `json:"h2b"`
+			H3b             string `json:"h3b"`
+			H4b             string `json:"h4b"`
+			TxA             string `json:"tx_a"`
+			TxDirect        string `json:"tx_direct"`
+			TxNotMain       string `json:"tx_not_main"`
+			TxUnmined       string `json:"tx_unmined"`
+			TxB             string `json:"tx_b"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		params, err := paramsByName(req.Net)
+		if err != nil {
+			return nil, err
+		}
+		seed, err := hex.DecodeString(req.Seed)
+		if err != nil {
+			return nil, err
+		}
+		decodeTxHex := func(hx string) (*wire.MsgTx, error) {
+			b, err := hex.DecodeString(hx)
+			if err != nil {
+				return nil, err
+			}
+			tx := new(wire.MsgTx)
+			if err := tx.FromBytes(b); err != nil {
+				return nil, err
+			}
+			return tx, nil
+		}
+		h1, err := decodeHeader(req.H1)
+		if err != nil {
+			return nil, err
+		}
+		h2a, err := decodeHeader(req.H2a)
+		if err != nil {
+			return nil, err
+		}
+		h3a, err := decodeHeader(req.H3a)
+		if err != nil {
+			return nil, err
+		}
+		h4a, err := decodeHeader(req.H4a)
+		if err != nil {
+			return nil, err
+		}
+		h5a, err := decodeHeader(req.H5a)
+		if err != nil {
+			return nil, err
+		}
+		h2b, err := decodeHeader(req.H2b)
+		if err != nil {
+			return nil, err
+		}
+		h3b, err := decodeHeader(req.H3b)
+		if err != nil {
+			return nil, err
+		}
+		h4b, err := decodeHeader(req.H4b)
+		if err != nil {
+			return nil, err
+		}
+		txA, err := decodeTxHex(req.TxA)
+		if err != nil {
+			return nil, err
+		}
+		txDirect, err := decodeTxHex(req.TxDirect)
+		if err != nil {
+			return nil, err
+		}
+		txNotMain, err := decodeTxHex(req.TxNotMain)
+		if err != nil {
+			return nil, err
+		}
+		txUnmined, err := decodeTxHex(req.TxUnmined)
+		if err != nil {
+			return nil, err
+		}
+		txB, err := decodeTxHex(req.TxB)
+		if err != nil {
+			return nil, err
+		}
+		emptyCF, err := gcs.NewFilterV2(blockcf2.B, blockcf2.M, [16]byte{}, nil)
+		if err != nil {
+			return nil, err
+		}
+
+		openFresh := func() (*wallet.Wallet, func(), error) {
+			dir, err := os.MkdirTemp("", "purse-p5-oracle-*")
+			if err != nil {
+				return nil, nil, err
+			}
+			cleanup := func() { _ = os.RemoveAll(dir) }
+			dbPath := filepath.Join(dir, "wallet.db")
+			pubPass := []byte(wallet.InsecurePubPassphrase)
+			rawDB, err := walletdb.Create("bdb", dbPath)
+			if err != nil {
+				cleanup()
+				return nil, nil, err
+			}
+			if err := udb.Initialize(ctx, rawDB, params, seed, pubPass, []byte("private")); err != nil {
+				_ = rawDB.Close()
+				cleanup()
+				return nil, nil, err
+			}
+			if err := rawDB.Close(); err != nil {
+				cleanup()
+				return nil, nil, err
+			}
+			wdb, err := wallet.OpenDB("bdb", dbPath)
+			if err != nil {
+				cleanup()
+				return nil, nil, err
+			}
+			w, err := wallet.Open(ctx, &wallet.Config{
+				DB:              wdb,
+				PubPassphrase:   pubPass,
+				Params:          params,
+				GapLimit:        req.GapLimit,
+				AccountGapLimit: req.AccountGapLimit,
+			})
+			if err != nil {
+				_ = wdb.Close()
+				cleanup()
+				return nil, nil, err
+			}
+			return w, func() {
+				_ = wdb.Close()
+				cleanup()
+			}, nil
+		}
+
+		makeNode := func(h *wire.BlockHeader, txs []*wire.MsgTx) *wallet.BlockNode {
+			bh := h.BlockHash()
+			return wallet.NewBlockNode(h, &bh, emptyCF, txs)
+		}
+
+		encodeSummary := func(s wallet.TransactionSummary) map[string]any {
+			ins := make([]any, 0, len(s.MyInputs))
+			for _, in := range s.MyInputs {
+				ins = append(ins, map[string]any{
+					"index":        in.Index,
+					"prev_account": in.PreviousAccount,
+					"prev_amount":  int64(in.PreviousAmount),
+				})
+			}
+			outs := make([]any, 0, len(s.MyOutputs))
+			for _, o := range s.MyOutputs {
+				addr := ""
+				if o.Address != nil {
+					addr = o.Address.String()
+				}
+				outs = append(outs, map[string]any{
+					"index":    o.Index,
+					"account":  o.Account,
+					"internal": o.Internal,
+					"amount":   int64(o.Amount),
+					"address":  addr,
+					"script":   hex.EncodeToString(o.OutputScript),
+				})
+			}
+			return map[string]any{
+				"hash":    s.Hash.String(),
+				"tx":      hex.EncodeToString(s.Transaction),
+				"inputs":  ins,
+				"outputs": outs,
+				"fee":     int64(s.Fee),
+				"type":    int(s.Type),
+			}
+		}
+
+		// --- Part 1: Parity scenario (must match dcr-purse byte-for-byte) ---
+		w1, clean1, err := openFresh()
+		if err != nil {
+			return nil, err
+		}
+		defer clean1()
+		if err := w1.Unlock(ctx, []byte("private"), nil); err != nil {
+			return nil, err
+		}
+		acct1, err := w1.NextAccount(ctx, "acct1")
+		if err != nil {
+			return nil, err
+		}
+		if _, err := w1.NewExternalAddress(ctx, 0, wallet.WithGapPolicyError()); err != nil {
+			return nil, err
+		}
+		if _, err := w1.NewExternalAddress(ctx, acct1, wallet.WithGapPolicyError()); err != nil {
+			return nil, err
+		}
+
+		txClient := w1.NtfnServer.TransactionNotifications()
+		tipClient := w1.NtfnServer.MainTipChangedNotifications()
+		remClient := w1.NtfnServer.RemovedTransactionNotifications()
+
+		txEvents := make([]any, 0)
+		txDone := make(chan struct{})
+		go func() {
+			defer close(txDone)
+			for n := range txClient.C {
+				attached := make([]any, 0, len(n.AttachedBlocks))
+				for _, b := range n.AttachedBlocks {
+					var bh any
+					if b.Header != nil {
+						bh = b.Header.BlockHash().String()
+					}
+					txs := make([]any, 0, len(b.Transactions))
+					for _, s := range b.Transactions {
+						txs = append(txs, encodeSummary(s))
+					}
+					attached = append(attached, map[string]any{
+						"hash": bh,
+						"txs":  txs,
+					})
+				}
+				detached := make([]string, 0, len(n.DetachedBlocks))
+				for _, dh := range n.DetachedBlocks {
+					detached = append(detached, dh.BlockHash().String())
+				}
+				unmined := make([]any, 0, len(n.UnminedTransactions))
+				for _, s := range n.UnminedTransactions {
+					unmined = append(unmined, encodeSummary(s))
+				}
+				uhashes := make([]string, 0, len(n.UnminedTransactionHashes))
+				for _, h := range n.UnminedTransactionHashes {
+					uhashes = append(uhashes, h.String())
+				}
+				sort.Strings(uhashes)
+				bals := append([]wallet.AccountBalance(nil), n.NewBalances...)
+				sort.Slice(bals, func(i, j int) bool { return bals[i].Account < bals[j].Account })
+				balOut := make([]any, 0, len(bals))
+				for _, b := range bals {
+					balOut = append(balOut, map[string]any{
+						"account": b.Account,
+						"total":   int64(b.TotalBalance),
+					})
+				}
+				txEvents = append(txEvents, map[string]any{
+					"attached_blocks": attached,
+					"detached_blocks": detached,
+					"unmined":         unmined,
+					"unmined_hashes":  uhashes,
+					"new_balances":    balOut,
+				})
+			}
+		}()
+
+		tipEvents := make([]any, 0)
+		tipDone := make(chan struct{})
+		go func() {
+			defer close(tipDone)
+			for n := range tipClient.C {
+				att := make([]string, 0, len(n.AttachedBlocks))
+				for _, h := range n.AttachedBlocks {
+					att = append(att, h.String())
+				}
+				det := make([]string, 0, len(n.DetachedBlocks))
+				for _, h := range n.DetachedBlocks {
+					det = append(det, h.String())
+				}
+				tipEvents = append(tipEvents, map[string]any{
+					"attached":   att,
+					"detached":   det,
+					"new_height": n.NewHeight,
+				})
+			}
+		}()
+
+		remEvents := make([]string, 0)
+		remDone := make(chan struct{})
+		go func() {
+			defer close(remDone)
+			for n := range remClient.C {
+				remEvents = append(remEvents, n.TxHash.String())
+			}
+		}()
+
+		var forest1 wallet.SidechainForest
+		forest1.AddBlockNode(makeNode(h1, []*wire.MsgTx{}))
+		best, err := w1.EvaluateBestChain(ctx, &forest1)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := w1.ChainSwitch(ctx, &forest1, best); err != nil {
+			return nil, err
+		}
+
+		// Unmined tx before 2a/3a.
+		if err := w1.AddTransaction(ctx, txUnmined, nil); err != nil {
+			return nil, err
+		}
+
+		// Attach 2a (with txA) and 3a (empty).
+		forest1.AddBlockNode(makeNode(h2a, []*wire.MsgTx{txA}))
+		forest1.AddBlockNode(makeNode(h3a, []*wire.MsgTx{}))
+		best, err = w1.EvaluateBestChain(ctx, &forest1)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := w1.ChainSwitch(ctx, &forest1, best); err != nil {
+			return nil, err
+		}
+
+		// Direct mined AddTransaction on main-chain 3a, plus non-main-chain 2b fallthrough.
+		h3aHash := h3a.BlockHash()
+		if err := w1.AddTransaction(ctx, txDirect, &h3aHash); err != nil {
+			return nil, err
+		}
+		h2bHash := h2b.BlockHash()
+		if err := w1.AddTransaction(ctx, txNotMain, &h2bHash); err != nil {
+			return nil, err
+		}
+
+		allBlocks := []*wire.BlockHeader{h1, h2a, h3a, h2b, h3b, h4b}
+		allTxs := []*wire.MsgTx{txA, txDirect, txNotMain, txUnmined, txB}
+		snapshot := func(w *wallet.Wallet) (map[string]any, error) {
+			tipHash, tipHeight := w.MainChainTip(ctx)
+			rp, err := w.RescanPoint(ctx)
+			if err != nil {
+				return nil, err
+			}
+			var rpStr any
+			if rp != nil {
+				rpStr = rp.String()
+			}
+			inMain := make([]any, 0, len(allBlocks))
+			for _, bhdr := range allBlocks {
+				bh := bhdr.BlockHash()
+				have, inv, err := w.BlockInMainChain(ctx, &bh)
+				if err != nil {
+					return nil, err
+				}
+				inMain = append(inMain, map[string]any{
+					"hash":        bh.String(),
+					"have":        have,
+					"invalidated": inv,
+				})
+			}
+			txBlocks := make([]any, 0, len(allTxs))
+			for _, tx := range allTxs {
+				th := tx.TxHash()
+				bh, height, err := w.TxBlock(ctx, &th)
+				if err != nil {
+					txBlocks = append(txBlocks, map[string]any{
+						"tx":  th.String(),
+						"err": formatErr(err),
+					})
+				} else {
+					txBlocks = append(txBlocks, map[string]any{
+						"tx":     th.String(),
+						"block":  bh.String(),
+						"height": height,
+					})
+				}
+			}
+			bal0, err := w.AccountBalance(ctx, 0, 1)
+			if err != nil {
+				return nil, err
+			}
+			bal1, err := w.AccountBalance(ctx, acct1, 1)
+			if err != nil {
+				return nil, err
+			}
+			encBal := func(b wallet.Balances) map[string]any {
+				return map[string]any{
+					"total":       int64(b.Total),
+					"spendable":   int64(b.Spendable),
+					"unconfirmed": int64(b.Unconfirmed),
+				}
+			}
+			return map[string]any{
+				"tip_hash":     tipHash.String(),
+				"tip_height":   tipHeight,
+				"rescan_point": rpStr,
+				"in_main":      inMain,
+				"tx_blocks":    txBlocks,
+				"bal0":         encBal(bal0),
+				"bal1":         encBal(bal1),
+			}, nil
+		}
+
+		snapA, err := snapshot(w1)
+		if err != nil {
+			return nil, err
+		}
+
+		// Reorg onto 2b (empty) -> 3b (txB + txUnmined) -> 4b (empty).
+		forest1.AddBlockNode(makeNode(h2b, []*wire.MsgTx{}))
+		forest1.AddBlockNode(makeNode(h3b, []*wire.MsgTx{txB, txUnmined}))
+		forest1.AddBlockNode(makeNode(h4b, []*wire.MsgTx{}))
+		best, err = w1.EvaluateBestChain(ctx, &forest1)
+		if err != nil {
+			return nil, err
+		}
+		prev, err := w1.ChainSwitch(ctx, &forest1, best)
+		if err != nil {
+			return nil, err
+		}
+		prevHashes := make([]string, 0, len(prev))
+		for _, n := range prev {
+			prevHashes = append(prevHashes, n.Hash.String())
+			forest1.AddBlockNode(n)
+		}
+
+		snapReorg, err := snapshot(w1)
+		if err != nil {
+			return nil, err
+		}
+
+		txClient.Done()
+		tipClient.Done()
+		remClient.Done()
+		<-txDone
+		<-tipDone
+		<-remDone
+
+		// --- Part 2: OQ5 (b) pinning (QK-0199 / QK-0235) ---
+		w2, clean2, err := openFresh()
+		if err != nil {
+			return nil, err
+		}
+		defer clean2()
+		var forest2 wallet.SidechainForest
+		forest2.AddBlockNode(makeNode(h1, []*wire.MsgTx{}))
+		forest2.AddBlockNode(makeNode(h2a, []*wire.MsgTx{}))
+		forest2.AddBlockNode(makeNode(h3a, []*wire.MsgTx{}))
+		best2, err := w2.EvaluateBestChain(ctx, &forest2)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := w2.ChainSwitch(ctx, &forest2, best2); err != nil {
+			return nil, err
+		}
+		txClient2 := w2.NtfnServer.TransactionNotifications()
+		oq5Detached := make([][]string, 0)
+		oq5Done := make(chan struct{})
+		go func() {
+			defer close(oq5Done)
+			for n := range txClient2.C {
+				det := make([]string, 0, len(n.DetachedBlocks))
+				for _, dh := range n.DetachedBlocks {
+					det = append(det, dh.BlockHash().String())
+				}
+				oq5Detached = append(oq5Detached, det)
+			}
+		}()
+		b2b := makeNode(h2b, []*wire.MsgTx{})
+		forest2.AddBlockNode(b2b)
+		_, oq5Err := w2.ChainSwitch(ctx, &forest2, []*wallet.BlockNode{b2b})
+		b4a := makeNode(h4a, []*wire.MsgTx{})
+		forest2.AddBlockNode(b4a)
+		if _, err := w2.ChainSwitch(ctx, &forest2, []*wallet.BlockNode{b4a}); err != nil {
+			return nil, err
+		}
+		txClient2.Done()
+		<-oq5Done
+
+		// --- Part 3: OQ9 (a) pinning (QK-0231) ---
+		w3, clean3, err := openFresh()
+		if err != nil {
+			return nil, err
+		}
+		defer clean3()
+		var forest3 wallet.SidechainForest
+		forest3.AddBlockNode(makeNode(h1, []*wire.MsgTx{}))
+		forest3.AddBlockNode(makeNode(h2a, []*wire.MsgTx{}))
+		forest3.AddBlockNode(makeNode(h3a, []*wire.MsgTx{}))
+		best3, err := w3.EvaluateBestChain(ctx, &forest3)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := w3.ChainSwitch(ctx, &forest3, best3); err != nil {
+			return nil, err
+		}
+		forest3.AddBlockNode(makeNode(h2b, []*wire.MsgTx{}))
+		forest3.AddBlockNode(makeNode(h3b, []*wire.MsgTx{}))
+		forest3.AddBlockNode(makeNode(h4b, []*wire.MsgTx{}))
+		best3, err = w3.EvaluateBestChain(ctx, &forest3)
+		if err != nil {
+			return nil, err
+		}
+		prev3, err := w3.ChainSwitch(ctx, &forest3, best3)
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range prev3 {
+			forest3.AddBlockNode(n)
+		}
+		forest3.AddBlockNode(makeNode(h4a, []*wire.MsgTx{}))
+		forest3.AddBlockNode(makeNode(h5a, []*wire.MsgTx{}))
+		best3, err = w3.EvaluateBestChain(ctx, &forest3)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := w3.ChainSwitch(ctx, &forest3, best3); err != nil {
+			return nil, err
+		}
+		rp3, err := w3.RescanPoint(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var rp3Str any
+		if rp3 != nil {
+			rp3Str = rp3.String()
+		}
+
+		return map[string]any{
+			"parity": map[string]any{
+				"after_a":        snapA,
+				"after_reorg":    snapReorg,
+				"prev_hashes":    prevHashes,
+				"tx_events":      txEvents,
+				"tip_events":     tipEvents,
+				"removed_events": remEvents,
+			},
+			"oq5_pin": map[string]any{
+				"err":             formatErr(oq5Err),
+				"detached_events": oq5Detached,
+			},
+			"oq9_pin": map[string]any{
+				"rescan_point": rp3Str,
+			},
 		}, nil
 
 	default:

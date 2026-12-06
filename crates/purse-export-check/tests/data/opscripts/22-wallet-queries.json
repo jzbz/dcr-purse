@@ -1,0 +1,66 @@
+{
+  "format": "purse-opscript 1",
+  "name": "wallet-level query methods across accounts, transactions, UTXOs, and tickets",
+  "setup": {"network": "simnet", "seed": "2222222222222222222222222222222222222222222222222222222222222222", "pubpass": "public", "privpass": "private", "rand": "2222222222222222222222222222222222222222222222222222222222222222", "clock": 1795700000, "chain_time": 1794000000},
+  "ops": [
+    {"op": "mgr.unlock", "pass": "private"},
+    {"op": "mgr.new_account", "name": "second"},
+    {"op": "mgr.sync_account_to_addr_index", "account": 0, "index": 3, "branch": 0},
+    {"op": "mgr.sync_account_to_addr_index", "account": 0, "index": 1, "branch": 1},
+    {"op": "mgr.sync_account_to_addr_index", "account": 1, "index": 1, "branch": 0},
+    {"op": "mgr.lock"},
+    {"op": "tx.build", "label": "pay1", "received": 1794000300, "inputs": [{"prev": {"tx": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "index": 0}, "value": 9000000}], "outputs": [{"value": 3000000, "pay": {"acct": 0, "branch": 0, "index": 0}}, {"value": 2000000, "pay": {"acct": 1, "branch": 0, "index": 0}}]},
+    {"op": "store.extend_main_chain", "label": "b1"},
+    {"op": "update", "ops": [
+      {"op": "store.insert_mined_tx", "tx": "pay1", "block": "b1"},
+      {"op": "store.add_credit", "tx": "pay1", "block": "b1", "index": 0, "account": 0},
+      {"op": "store.add_credit", "tx": "pay1", "block": "b1", "index": 1, "account": 1}
+    ]},
+    {"op": "tx.build", "label": "spend1", "received": 1794000500, "inputs": [{"prev": {"tx": "pay1", "index": 0}, "value": 3000000}], "outputs": [{"value": 1000000, "script": "76a914ffffffffffffffffffffffffffffffffffffffff88ac"}, {"value": 1990000, "pay": {"acct": 0, "branch": 1, "index": 0}}]},
+    {"op": "store.extend_main_chain", "label": "b2"},
+    {"op": "update", "ops": [
+      {"op": "store.insert_mined_tx", "tx": "spend1", "block": "b2"},
+      {"op": "store.add_credit", "tx": "spend1", "block": "b2", "index": 1, "change": true, "account": 0}
+    ]},
+    {"op": "store.extend_main_chain", "count": 393},
+    {"op": "tx.build", "label": "tkt1", "received": 1794000900, "inputs": [{"prev": {"tx": "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1", "index": 0}, "value": 5000000}], "outputs": [{"value": 4990000, "pay": {"acct": 0, "branch": 0, "index": 1}, "tag": "sstx"}, {"value": 0, "commitment": {"pay": {"acct": 0, "branch": 0, "index": 1}, "amount": 4990000}}, {"value": 0, "pay": {"acct": 0, "branch": 0, "index": 1}, "tag": "sstxchange"}]},
+    {"op": "store.extend_main_chain", "label": "b396"},
+    {"op": "update", "ops": [
+      {"op": "store.insert_mined_tx", "tx": "tkt1", "block": "b396"},
+      {"op": "store.add_credit", "tx": "tkt1", "block": "b396", "index": 0, "account": 0},
+      {"op": "store.add_ticket_commitment", "tx": "tkt1", "index": 1, "account": 0}
+    ]},
+    {"op": "tx.build", "label": "unm1", "received": 1794001100, "inputs": [{"prev": {"tx": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", "index": 0}, "value": 600000}], "outputs": [{"value": 500000, "pay": {"acct": 0, "branch": 0, "index": 2}}]},
+    {"op": "update", "ops": [
+      {"op": "store.insert_mem_pool_tx", "tx": "unm1"},
+      {"op": "store.add_credit", "tx": "unm1", "index": 0, "account": 0}
+    ]},
+    {"op": "wallet.open"},
+    {"op": "wallet.accounts"},
+    {"op": "wallet.account_balance", "account": 0, "minconf": 1},
+    {"op": "wallet.account_balances", "minconf": 0},
+    {"op": "wallet.tx_block", "tx": "pay1"},
+    {"op": "wallet.tx_confirms", "tx": "pay1"},
+    {"op": "wallet.transaction_summary", "tx": "spend1"},
+    {"op": "wallet.get_transactions"},
+    {"op": "wallet.get_transactions_by_hashes", "txs": ["pay1", "0000000000000000000000000000000000000000000000000000000000000001"]},
+    {"op": "wallet.list_since_block", "start": 0, "end": -1, "sync_height": 396},
+    {"op": "wallet.list_transactions", "from": 0, "count": 10},
+    {"op": "wallet.list_all_transactions"},
+    {"op": "wallet.list_address_transactions", "pk_hashes": []},
+    {"op": "wallet.list_transaction_details", "tx": "spend1"},
+    {"op": "wallet.spender", "outpoint": {"tx": "pay1", "index": 0}},
+    {"op": "wallet.unmined_transactions"},
+    {"op": "wallet.sorted_active_payment_addresses"},
+    {"op": "wallet.total_received_for_accounts", "minconf": 1},
+    {"op": "wallet.total_received_for_addr", "addr": {"acct": 0, "branch": 0, "index": 0}, "minconf": 1},
+    {"op": "wallet.output_info", "outpoint": {"tx": "pay1", "index": 1}},
+    {"op": "wallet.unspent_output", "outpoint": {"tx": "pay1", "index": 1}, "include_mempool": true},
+    {"op": "wallet.list_unspent", "minconf": 0, "maxconf": 2147483647},
+    {"op": "wallet.get_ticket_info", "tx": "tkt1"},
+    {"op": "wallet.get_tickets"},
+    {"op": "wallet.for_unspent_unexpired_tickets"},
+    {"op": "wallet.stake_info"},
+    {"op": "wallet.close"}
+  ]
+}

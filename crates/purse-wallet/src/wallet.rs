@@ -588,6 +588,21 @@ impl Wallet {
             .contains(hash)
     }
 
+    /// Removes `hashes` from Go's `recentlyPublished` set after their blocks
+    /// are attached in `ChainSwitch` (`wallet/chainntfns.go:283-290`).
+    pub(crate) fn clear_recently_published(&self, hashes: &[Hash]) {
+        if hashes.is_empty() {
+            return;
+        }
+        let mut set = self
+            .recently_published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for h in hashes {
+            set.remove(h);
+        }
+    }
+
     /// Sets the hook that receives the lock state's log messages
     /// ([`LockEvent`](crate::LockEvent)); `None` removes it. Go logs them
     /// at info level; dcr-purse's logging comes in Phase 8, which installs

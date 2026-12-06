@@ -341,7 +341,7 @@ fn hand_written_scripts_match_go() {
 #[test]
 fn go_corpus_scripts_match_go() {
     let corpus = go_corpus();
-    assert_eq!(corpus.len(), 21, "the Phase 0 Go corpus");
+    assert_eq!(corpus.len(), 22, "the Phase 0 Go corpus");
     for s in SKIPPED {
         assert!(
             corpus.iter().any(|(n, _)| n == s.name),
@@ -407,7 +407,7 @@ fn go_corpus_scripts_match_go() {
     );
     assert_eq!(whole + SKIPPED.len(), corpus.len());
     // The counts PARITY.md and ADR-0002 record.
-    assert_eq!((whole, ops, before), (19, 914, 16), "Go corpus counts");
+    assert_eq!((whole, ops, before), (20, 959, 16), "Go corpus counts");
 }
 
 /// The Go corpus script `18-wallet-addresses` on both sides, whole: its

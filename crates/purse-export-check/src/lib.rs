@@ -611,6 +611,81 @@ impl Export {
         hex_digest(h)
     }
 
+    /// ADR-0019 FB6 + FB12 (a) item 7 `[cfilters]` projection for comparing a
+    /// dcr-purse export against a Go dcrwallet export of a wallet with a
+    /// birthday:
+    ///
+    /// - No `birth` row (or `set=0`): returns a clone unchanged (born at
+    ///   genesis, both sides keep every filter).
+    /// - Pending time birthday (`fromtime=1`): drops every record in
+    ///   `[cfilters]` (main-chain, missing, segment, and side-chain filters,
+    ///   genesis included).
+    /// - Pending height birthday (`fromheight=1`) or resolved birthday at
+    ///   height `H`: drops `[cfilters]` `cfilter` and `cfmissing` records with
+    ///   `height < H` (for `H = 0`, nothing is dropped).
+    ///
+    /// Recomputes `sha256` and `msha256` on the projected export.
+    #[must_use]
+    pub fn project_cfilters_fb6(&self) -> Export {
+        enum Mode {
+            KeepAll,
+            DropAll,
+            DropBelow(u64),
+        }
+        let mode = self
+            .section("chain")
+            .and_then(|s| s.records_of("birth").next().map(|r| (s, r)))
+            .map_or(Mode::KeepAll, |(s, r)| {
+                if s.value(r, "set") != Some("1") {
+                    Mode::KeepAll
+                } else if s.value(r, "fromtime") == Some("1") {
+                    Mode::DropAll
+                } else {
+                    let h = s
+                        .value(r, "height")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    if h == 0 {
+                        Mode::KeepAll
+                    } else {
+                        Mode::DropBelow(h)
+                    }
+                }
+            });
+
+        let mut projected = self.clone();
+        if let Some(cf) = projected.sections.iter_mut().find(|s| s.name == "cfilters") {
+            match mode {
+                Mode::KeepAll => {}
+                Mode::DropAll => {
+                    cf.records.clear();
+                }
+                Mode::DropBelow(birth_height) => {
+                    let types = cf.types.clone();
+                    cf.records.retain(|r| {
+                        let ty = &types[r.ty];
+                        if ty.name == "cfilter" || ty.name == "cfmissing" {
+                            let h = ty
+                                .field_index("height")
+                                .and_then(|i| r.values.get(i))
+                                .and_then(|v| v.parse::<u64>().ok())
+                                .unwrap_or(u64::MAX);
+                            h >= birth_height
+                        } else {
+                            true
+                        }
+                    });
+                }
+            }
+            cf.count = cf.records.len();
+            cf.sha256 = cf.digest(Profile::EXACT);
+            cf.msha256 = cf.digest(Profile::MASKED);
+        }
+        projected.sha256 = projected.digest(Profile::EXACT);
+        projected.msha256 = projected.digest(Profile::MASKED);
+        projected
+    }
+
     /// Checks what makes the masked profiles valid (ADR-0001 section 8):
     /// the private passphrase was supplied, every `[privcheck]` verdict is
     /// `yes`, and every sealed private field present has its verdict
@@ -1433,5 +1508,106 @@ mod tests {
             render_with(&t, &v, Profile::EXACT.observable()),
             "k a=1 b=0011 c=5 d=_"
         );
+    }
+
+    #[test]
+    fn fb6_cfilters_projection_matches_adr_0019() {
+        let mk_export = |birth_vals: Option<[&str; 6]>, cf_records: Vec<(&str, Vec<&str>)>| {
+            let chain_types = vec![
+                RecordType::parse(
+                    "birth 0 set:b fromheight:b? fromtime:b? hash:h? height:u? time:i?@",
+                )
+                .expect("birth"),
+            ];
+            let chain_records = birth_vals
+                .map(|vals| {
+                    vec![Record {
+                        ty: 0,
+                        values: vals.into_iter().map(String::from).collect(),
+                    }]
+                })
+                .unwrap_or_default();
+            let cf_types = vec![
+                RecordType::parse("cfilter 1 height:u hash:h key:x filter:x").expect("cf"),
+                RecordType::parse("cfmissing 1 height:u hash:h").expect("cfm"),
+                RecordType::parse("sidecfilter 1 hash:h key:x filter:x").expect("scf"),
+            ];
+            let cf_recs: Vec<Record> = cf_records
+                .into_iter()
+                .map(|(name, vals)| {
+                    let ty = cf_types.iter().position(|t| t.name == name).expect("ty");
+                    Record {
+                        ty,
+                        values: vals.into_iter().map(String::from).collect(),
+                    }
+                })
+                .collect();
+            let mut ex = Export {
+                comments: Vec::new(),
+                metas: Vec::new(),
+                sections: vec![
+                    Section {
+                        name: "chain".to_owned(),
+                        version: 2,
+                        compared: true,
+                        types: chain_types,
+                        count: chain_records.len(),
+                        records: chain_records,
+                        sha256: String::new(),
+                        msha256: String::new(),
+                    },
+                    Section {
+                        name: "cfilters".to_owned(),
+                        version: 1,
+                        compared: true,
+                        types: cf_types,
+                        count: cf_recs.len(),
+                        records: cf_recs,
+                        sha256: String::new(),
+                        msha256: String::new(),
+                    },
+                ],
+                sha256: String::new(),
+                msha256: String::new(),
+            };
+            ex.sha256 = ex.digest(Profile::EXACT);
+            ex.msha256 = ex.digest(Profile::MASKED);
+            ex
+        };
+        let z = "0000000000000000000000000000000000000000000000000000000000000000";
+        let sample = || {
+            vec![
+                ("cfilter", vec!["0", z, "00", "01"]),
+                ("cfilter", vec!["4", z, "00", "01"]),
+                ("cfmissing", vec!["5", z]),
+                ("cfilter", vec!["10", z, "00", "01"]),
+                ("sidecfilter", vec![z, "00", "01"]),
+            ]
+        };
+
+        // 1. No birth row: keep all.
+        let p0 = mk_export(None, sample()).project_cfilters_fb6();
+        assert_eq!(p0.section("cfilters").unwrap().records.len(), 5);
+
+        // 2. Pending height birthday H=5: drops height 0 and 4; keeps 5, 10, sidecfilter.
+        let p1 = mk_export(Some(["1", "1", "0", "-", "5", "0"]), sample()).project_cfilters_fb6();
+        let kept: Vec<&str> = p1
+            .section("cfilters")
+            .unwrap()
+            .records
+            .iter()
+            .map(|r| p1.section("cfilters").unwrap().types[r.ty].name.as_str())
+            .collect();
+        assert_eq!(kept, vec!["cfmissing", "cfilter", "sidecfilter"]);
+
+        // 3. Pending time birthday: drops ALL [cfilters] records (sidecfilter and genesis included).
+        let p2 = mk_export(Some(["1", "0", "1", "-", "0", "1700000000"]), sample())
+            .project_cfilters_fb6();
+        assert!(p2.section("cfilters").unwrap().records.is_empty());
+
+        // 4. Resolved height H=10: keeps height 10 and sidecfilter only.
+        let p3 = mk_export(Some(["1", "0", "0", z, "10", "1700000000"]), sample())
+            .project_cfilters_fb6();
+        assert_eq!(p3.section("cfilters").unwrap().records.len(), 2);
     }
 }

@@ -469,6 +469,7 @@
 
 mod accounts;
 mod addresses;
+mod chain_proc;
 mod chain_read;
 mod consolidate;
 mod createtx;

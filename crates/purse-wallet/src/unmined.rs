@@ -65,9 +65,9 @@ use dcroxide_stake::TxType;
 use dcroxide_txscript::stdscript::{self, ScriptType};
 use dcroxide_wire::{MsgTx, OutPoint};
 use purse_errors::{AnyError, Kind, Op, e, errorf};
-use purse_store::WriteTx;
+use purse_store::{Hash32, WriteTx};
 use purse_txrules::stake_sub_script_type;
-use purse_udb::txstore::TxRecord;
+use purse_udb::txstore::{BlockMeta, TxRecord};
 
 use crate::ctx::Ctx;
 use crate::notify::TxView;
@@ -109,15 +109,45 @@ impl Wallet {
     ///
     /// # Errors
     ///
-    /// As [`add_transaction_received`](Self::add_transaction_received).
+    /// As [`add_transaction_in_block_received`](Self::add_transaction_in_block_received).
     pub fn add_transaction(&self, ctx: &Ctx, tx: &MsgTx) -> Result<(), AnyError> {
-        self.add_transaction_received(ctx, tx, unix_now())
+        self.add_transaction_in_block_received(ctx, tx, None, unix_now())
     }
 
     /// [`add_transaction`](Self::add_transaction) with `received` (Unix
-    /// seconds) as the record's received time, where Go reads its clock;
-    /// the oracle runner passes its injected clock, as Go's runner injects
-    /// it into the wallet copy.
+    /// seconds) as the record's received time, where Go reads its clock.
+    ///
+    /// # Errors
+    ///
+    /// As [`add_transaction_in_block_received`](Self::add_transaction_in_block_received).
+    pub fn add_transaction_received(
+        &self,
+        ctx: &Ctx,
+        tx: &MsgTx,
+        received: i64,
+    ) -> Result<(), AnyError> {
+        self.add_transaction_in_block_received(ctx, tx, None, received)
+    }
+
+    /// Go's `AddTransaction(ctx, tx, blockHash)` (`wallet/chainntfns.go:318-436`):
+    /// records `tx` as mined in `block_hash` (when `Some` and that block is in
+    /// the main chain) or as unmined (when `None`, or when `block_hash` is not
+    /// in the main chain — reproducing Go QK-0241 / QK-0251).
+    ///
+    /// # Errors
+    ///
+    /// As [`add_transaction_in_block_received`](Self::add_transaction_in_block_received).
+    pub fn add_transaction_in_block(
+        &self,
+        ctx: &Ctx,
+        tx: &MsgTx,
+        block_hash: Option<&Hash>,
+    ) -> Result<(), AnyError> {
+        self.add_transaction_in_block_received(ctx, tx, block_hash, unix_now())
+    }
+
+    /// [`add_transaction_in_block`](Self::add_transaction_in_block) with an
+    /// explicit `received` timestamp (Unix seconds).
     ///
     /// # Errors
     ///
@@ -131,18 +161,19 @@ impl Wallet {
     /// execution); the transaction store's for the held output's lookup;
     /// then, under `wallet.processTransactionRecord` as well:
     /// `InsertMemPoolTx`'s other than `Exist` (a double spend of another
-    /// unmined transaction's input, kind `DoubleSpend`), the address
-    /// manager's lookups other than `NotExist`, `ImportScript`'s other
-    /// than `Exist`, the backend's filter load of an imported script,
-    /// `SpendMultisigOut`'s, `AddCredit`'s, `AddTicketCommitment`'s and
+    /// unmined transaction's input, kind `DoubleSpend`), `InsertMinedTx`'s,
+    /// the address manager's lookups other than `NotExist`, `ImportScript`'s
+    /// other than `Exist`, the backend's filter load of an imported script,
+    /// `SpendMultisigOut`'s, `AddCredit`'s, `AddTicketCommitment`'s, and
     /// [`mark_used_address`](Self::mark_used_address)'s; the store's; and
     /// after the commit, [`watch_hd_addrs`](Self::watch_hd_addrs)'s. The
     /// outpoint filter load's error is dropped, as Go logs it and returns
     /// nil.
-    pub fn add_transaction_received(
+    pub fn add_transaction_in_block_received(
         &self,
         ctx: &Ctx,
         tx: &MsgTx,
+        block_hash: Option<&Hash>,
         received: i64,
     ) -> Result<(), AnyError> {
         let wrap = |err: AnyError| -> AnyError { e!(ADD_OP, err).into() };
@@ -150,8 +181,8 @@ impl Wallet {
             return Ok(());
         }
         // Unmined treasury spends wait for their vote; Go logs and drops
-        // them.
-        if dcroxide_stake::is_tspend(tx) {
+        // them (only when blockHash == nil, matching Go QK-0241).
+        if dcroxide_stake::is_tspend(tx) && block_hash.is_none() {
             return Ok(());
         }
         let mut locked = self.outpoints();
@@ -160,9 +191,9 @@ impl Wallet {
             .update(|dbtx| -> Result<Vec<OutPoint>, AnyError> {
                 let rec = TxRecord::from_msg_tx(tx.clone(), received)?;
                 let msg = rec.msg_tx();
-                // Orphan votes stay out of the unmined set. Go ignores the
-                // tip's error and compares with the zero hash.
-                if dcroxide_stake::is_ssgen(msg) {
+                // Orphan votes stay out of the unmined set (only when
+                // blockHash == nil, matching Go QK-0251).
+                if dcroxide_stake::is_ssgen(msg) && block_hash.is_none() {
                     let (voted, _) = dcroxide_stake::ssgen_block_voted_on(msg);
                     let tip = self
                         .tx_store()
@@ -173,26 +204,48 @@ impl Wallet {
                         return Ok(Vec::new());
                     }
                 }
-                // An unmined transaction spending the wallet's outputs must
-                // prove it can (a forged one from an SPV peer cannot).
-                for (i, input) in msg.tx_in.iter().enumerate() {
-                    let prev = &input.previous_out_point;
-                    let credit = match self.tx_store().unspent_output(dbtx, prev, true) {
-                        Ok(c) => c,
-                        Err(err) if err.is_kind(Kind::NotExist) => continue,
-                        Err(err) => return Err(wrap(err)),
-                    };
-                    if credit.outpoint != *prev {
-                        return Err(e!(
-                            ADD_OP,
-                            Kind::ScriptFailure,
-                            errorf!("input {i} spends {prev} from the wrong transaction tree")
-                        )
-                        .into());
+
+                let mut block_meta: Option<BlockMeta> = None;
+                if let Some(bh) = block_hash {
+                    let bh32 = Hash32(bh.0);
+                    let (in_chain, _) = self.tx_store().block_in_main_chain(dbtx, &bh32)?;
+                    if in_chain {
+                        // Ensure header exists (matching Go's GetBlockHeader
+                        // before GetBlockMetaForHash).
+                        let _ = self.tx_store().get_block_header(dbtx, &bh32)?;
+                        block_meta = Some(self.tx_store().get_block_meta_for_hash(dbtx, &bh32)?);
                     }
-                    validate_tx_input(&ADD_OP, msg, i, &credit.pk_script)?;
                 }
-                self.process_transaction_record(ctx, dbtx, &mut locked, &rec)
+
+                // An unmined transaction spending the wallet's outputs must
+                // prove it can (a forged one from an SPV peer cannot). Mined
+                // transactions have already been validated by consensus.
+                if block_meta.is_none() {
+                    for (i, input) in msg.tx_in.iter().enumerate() {
+                        let prev = &input.previous_out_point;
+                        let credit = match self.tx_store().unspent_output(dbtx, prev, true) {
+                            Ok(c) => c,
+                            Err(err) if err.is_kind(Kind::NotExist) => continue,
+                            Err(err) => return Err(wrap(err)),
+                        };
+                        if credit.outpoint != *prev {
+                            return Err(e!(
+                                ADD_OP,
+                                Kind::ScriptFailure,
+                                errorf!("input {i} spends {prev} from the wrong transaction tree")
+                            )
+                            .into());
+                        }
+                        validate_tx_input(&ADD_OP, msg, i, &credit.pk_script)?;
+                    }
+                }
+                self.process_transaction_record_in_block(
+                    ctx,
+                    dbtx,
+                    &mut locked,
+                    &rec,
+                    block_meta.as_ref(),
+                )
             });
         drop(locked);
         let watch = watch.map_err(wrap)?;
@@ -209,27 +262,9 @@ impl Wallet {
     }
 
     /// The header-less branch of Go's `processTransactionRecord`
-    /// (`wallet/chainntfns.go:438-676`): records `rec` as unmined in the
-    /// write transaction `dbtx`, with `locked`, the outpoint lock set,
-    /// held by the caller as Go's callers hold `lockedOutpointMu`, and
-    /// returns the outpoints of the new credits to watch, one entry per
-    /// owned address of each output (an output paying several owned keys
-    /// is listed once for each, as in Go).
-    ///
-    /// The callers are [`add_transaction_received`](Self::add_transaction_received)
-    /// here, `recordAuthoredTx` and
-    /// [`publish_transaction_received`](Self::publish_transaction_received)
-    /// (module `createtx`).
-    ///
-    /// # Errors
-    ///
-    /// Wrapped in `wallet.processTransactionRecord`: `InsertMemPoolTx`'s
-    /// other than `Exist` (a double spend of another unmined transaction's
-    /// input, kind `DoubleSpend`); the address manager's lookups other than
-    /// `NotExist`; `ImportScript`'s other than `Exist`; the backend's
-    /// filter load of an imported script; `SpendMultisigOut`'s;
-    /// `AddCredit`'s and `AddTicketCommitment`'s. [`Wallet::mark_used_address`]'s,
-    /// already under the operation. The store's.
+    /// (`wallet/chainntfns.go:438-676`): delegates to
+    /// [`process_transaction_record_in_block`](Self::process_transaction_record_in_block)
+    /// with `block_meta = None`.
     pub(crate) fn process_transaction_record(
         &self,
         ctx: &Ctx,
@@ -237,17 +272,37 @@ impl Wallet {
         locked: &mut HashSet<(Hash, u32)>,
         rec: &TxRecord,
     ) -> Result<Vec<OutPoint>, AnyError> {
+        self.process_transaction_record_in_block(ctx, dbtx, locked, rec, None)
+    }
+
+    /// Go's `processTransactionRecord` (`wallet/chainntfns.go:438-676`) for
+    /// both unmined (`block_meta.is_none()`) and mined (`block_meta.is_some()`)
+    /// transactions.
+    pub(crate) fn process_transaction_record_in_block(
+        &self,
+        ctx: &Ctx,
+        dbtx: &mut WriteTx<'_>,
+        locked: &mut HashSet<(Hash, u32)>,
+        rec: &TxRecord,
+        block_meta: Option<&BlockMeta>,
+    ) -> Result<Vec<OutPoint>, AnyError> {
         let wrap = |err: AnyError| -> AnyError { e!(PROCESS_OP, err).into() };
         let ts = self.tx_store();
         let m = self.manager();
         let params = self.chain_params();
 
-        match ts.insert_mem_pool_tx(dbtx, rec) {
-            Ok(()) => {}
-            // Go logs "Refusing to add unmined transaction ... since same
-            // transaction already exists mined" and returns nil.
-            Err(err) if err.is_kind(Kind::Exist) => return Ok(Vec::new()),
-            Err(err) => return Err(wrap(err)),
+        match block_meta {
+            None => match ts.insert_mem_pool_tx(dbtx, rec) {
+                Ok(()) => {}
+                // Go logs "Refusing to add unmined transaction ... since same
+                // transaction already exists mined" and returns nil.
+                Err(err) if err.is_kind(Kind::Exist) => return Ok(Vec::new()),
+                Err(err) => return Err(wrap(err)),
+            },
+            Some(meta) => {
+                ts.insert_mined_tx(dbtx, rec, &meta.block.hash)
+                    .map_err(wrap)?;
+            }
         }
 
         let msg = rec.msg_tx();
@@ -336,7 +391,7 @@ impl Wallet {
                 if is_ticket_commit {
                     ts.add_ticket_commitment(dbtx, rec, index, ma.account())
                 } else {
-                    ts.add_credit(dbtx, rec, None, index, ma.internal(), ma.account())
+                    ts.add_credit(dbtx, rec, block_meta, index, ma.internal(), ma.account())
                 }
                 .map_err(wrap)?;
                 self.mark_used_address(&PROCESS_OP, dbtx, &ma)?;
@@ -361,7 +416,7 @@ impl Wallet {
                     if m.address(dbtx, maddr).is_ok() {
                         // Go logs the failure at debug level (it fails when
                         // the wallet holds several of the keys).
-                        let _ = ts.add_multisig_out(dbtx, rec, None, index);
+                        let _ = ts.add_multisig_out(dbtx, rec, block_meta, index);
                     }
                 }
             }
@@ -369,14 +424,29 @@ impl Wallet {
 
         if matches!(rec.tx_type(), TxType::SSGen | TxType::SSRtx) {
             // Go logs "Error redeeming ticket commitments" and goes on.
-            let _ = ts.redeem_ticket_commitments(dbtx, rec, None);
+            let _ = ts.redeem_ticket_commitments(dbtx, rec, block_meta);
         }
 
         // Go logs a failure to read the details and sends nothing. The
-        // record was inserted above, so the details exist. The sink reads
-        // this transaction, as Go's server reads `dbtx`.
-        if let Ok(Some(details)) = ts.unique_tx_details(dbtx, rec.hash(), None) {
-            self.notify_unmined_transaction(&mut TxView::new(dbtx), &details);
+        // record was inserted above, so the details exist. The server/sink
+        // reads this transaction, as Go's server reads `dbtx`.
+        match block_meta {
+            None => {
+                if let Ok(Some(details)) = ts.unique_tx_details(dbtx, rec.hash(), None) {
+                    self.notify_unmined_transaction(&mut TxView::new(dbtx), &details);
+                }
+            }
+            Some(meta) => {
+                if let Ok(Some(details)) = ts.unique_tx_details(dbtx, rec.hash(), Some(&meta.block))
+                {
+                    let bh = Hash(meta.block.hash.0);
+                    self.ntfn_server().notify_mined_transaction(
+                        &mut TxView::new(dbtx),
+                        &details,
+                        &bh,
+                    );
+                }
+            }
         }
 
         Ok(watch)

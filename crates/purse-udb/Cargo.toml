@@ -100,6 +100,7 @@ dcroxide-crypto = { workspace = true, features = ["rand"] }
 # database. A workspace crate that depends on this one; integration tests
 # only, so the cycle is the dev-dependency kind Cargo allows.
 purse-wallet = { path = "../purse-wallet" }
+purse-chain = { path = "../purse-chain" }
 
 [lints]
 workspace = true

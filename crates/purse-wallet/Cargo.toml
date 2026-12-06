@@ -90,6 +90,8 @@ purse-udb = { path = "../purse-udb" }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+# Logical export parser and ADR-0019 FB6 projection for differential tests.
+purse-export-check = { path = "../purse-export-check" }
 # Seeded generators and Go oracle harness for the tests.
 purse-testutil.workspace = true
 # redb's `InMemoryBackend` (the release purse-store links, so no new

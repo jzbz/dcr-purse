@@ -111,6 +111,8 @@ func (r *runner) walletOpen(a *opArgs) error {
 	}
 	r.mgr, r.store = nil, nil
 	r.session = w
+	r.forest = wallet.SidechainForest{}
+	r.ntfns = nil
 	return nil
 }
 
@@ -118,6 +120,11 @@ func (r *runner) walletOpen(a *opArgs) error {
 // as rt.reopen does without reopening the file: the copied Manager starts
 // locked, with every cache rebuilt from the database.
 func (r *runner) walletClose() error {
+	if r.ntfns != nil {
+		r.ntfns.close()
+		r.ntfns = nil
+	}
+	r.forest = wallet.SidechainForest{}
 	r.session = nil
 	var err error
 	r.mgr, r.store, err = udb.Open(r.ctx, r.db, r.params, []byte(r.pubPass))

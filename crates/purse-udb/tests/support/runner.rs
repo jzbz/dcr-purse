@@ -90,6 +90,7 @@ use purse_udb::txstore::{TxRecord, TxStore};
 pub mod auxops;
 pub mod groups;
 pub mod msops;
+pub mod phase5ops;
 pub mod queryops;
 pub mod sendops;
 pub mod signops;
@@ -320,6 +321,19 @@ pub const SUPPORTED: &[&str] = &[
     "wallet.get_tickets",
     "wallet.for_unspent_unexpired_tickets",
     "wallet.stake_info",
+    "wallet.next_account",
+    "wallet.rename_account",
+    "wallet.main_chain_tip",
+    "wallet.block_in_main_chain",
+    "wallet.rescan_point",
+    "wallet.chain_switch",
+    "wallet.rescan_from_height",
+    "wallet.discover_active_addresses",
+    "wallet.backend_script_block",
+    "wallet.backend_script_rescan",
+    "wallet.backend_script_used_addrs",
+    "wallet.ntfn_subscribe",
+    "wallet.ntfn_drain",
 ];
 
 /// The `@exporter` meta of this runner's exports.
@@ -1289,6 +1303,7 @@ impl Runner {
             other if msops::handles(other) => self.multisig_op(&a)?,
             other if splitops::handles(other) => self.split_op(&a)?,
             other if queryops::handles(other) => self.query_op(&a)?,
+            other if phase5ops::handles(other) => self.phase5_op(&a)?,
             other if walletops::handles(other) => self.wallet_op(&a)?,
             other => {
                 return Err(fault(format!(

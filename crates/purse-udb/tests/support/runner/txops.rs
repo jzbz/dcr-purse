@@ -197,7 +197,7 @@ pub(super) fn balances_value(b: &Balances) -> Value {
 }
 
 /// Go's `detHash`: SHA-256 of `<kind>/<height>/<counter>`.
-fn det_hash(kind: &str, height: u32, counter: u32) -> dcroxide_chainhash::Hash {
+pub(super) fn det_hash(kind: &str, height: u32, counter: u32) -> dcroxide_chainhash::Hash {
     let d = Sha256::digest(format!("{kind}/{height}/{counter}").as_bytes());
     let mut b = [0u8; 32];
     b.copy_from_slice(&d);

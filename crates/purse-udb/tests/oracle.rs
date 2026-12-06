@@ -341,7 +341,7 @@ fn hand_written_scripts_match_go() {
 #[test]
 fn go_corpus_scripts_match_go() {
     let corpus = go_corpus();
-    assert_eq!(corpus.len(), 22, "the Phase 0 Go corpus");
+    assert_eq!(corpus.len(), 23, "the Phase 0 Go corpus");
     for s in SKIPPED {
         assert!(
             corpus.iter().any(|(n, _)| n == s.name),
@@ -407,7 +407,7 @@ fn go_corpus_scripts_match_go() {
     );
     assert_eq!(whole + SKIPPED.len(), corpus.len());
     // The counts PARITY.md and ADR-0002 record.
-    assert_eq!((whole, ops, before), (20, 959, 16), "Go corpus counts");
+    assert_eq!((whole, ops, before), (21, 988, 16), "Go corpus counts");
 }
 
 /// The Go corpus script `18-wallet-addresses` on both sides, whole: its
@@ -533,14 +533,22 @@ fn state_conversion_removes_account_key(
 }
 
 /// Every operation the Rust runner implements is one of Go's, and the
-/// hand-written corpus runs every one of them (the signing operations in
-/// the signing scripts, `support::compare::sign_corpus`); every operation
-/// of Go's vocabulary is implemented or named in [`PENDING`] with its
-/// reason.
+/// hand-written corpora (`corpus`, `sign_corpus`, and the non-skipped scripts
+/// of `go_corpus`, which `go_corpus_scripts_match_go` runs whole against Go)
+/// run every one of them; every operation of Go's vocabulary is implemented or
+/// named in [`PENDING`] with its reason.
 #[test]
 fn supported_operations_are_gos_and_all_exercised() {
     let mut used = BTreeSet::new();
-    for (_, s) in corpus().into_iter().chain(support::compare::sign_corpus()) {
+    for (_, s) in corpus()
+        .into_iter()
+        .chain(support::compare::sign_corpus())
+        .chain(
+            go_corpus()
+                .into_iter()
+                .filter(|(n, _)| skipped(n).is_none()),
+        )
+    {
         for op in s["ops"].as_array().expect("ops") {
             used.insert(op["op"].as_str().expect("op").to_owned());
         }
@@ -8797,5 +8805,192 @@ fn for_unspent_unexpired_tickets_clamps_where_go_walks_backward() {
         go_results[idx]["ok"], rust.results[idx]["ok"],
         "Go QK-0198 diverges from dcr-purse OQ7 (a) fix on short chain: go={:?}",
         go_results[idx]["ok"]
+    );
+}
+
+/// Whether top-level operation `op` mutates persistent store state and can be
+/// followed by `rt.reopen` outside a wallet session (ADR-0002 open item 3).
+fn is_reopenable_write_op(op: &str) -> bool {
+    matches!(
+        op,
+        "update"
+            | "mgr.new_account"
+            | "mgr.rename_account"
+            | "mgr.sync_account_to_addr_index"
+            | "mgr.mark_used"
+            | "mgr.mark_returned"
+            | "mgr.import_private_key"
+            | "mgr.import_script"
+            | "mgr.import_account"
+            | "mgr.import_xpub_account"
+            | "mgr.import_voting_account"
+            | "mgr.upgrade_to_slip0044"
+            | "mgr.set_synced_to"
+            | "mgr.set_birthday"
+            | "mgr.set_birthday_block"
+            | "mgr.set_account_passphrase"
+            | "store.extend_main_chain"
+            | "store.insert_mined_tx"
+            | "store.insert_mempool_tx"
+            | "store.remove_unmined"
+            | "store.add_credit"
+            | "store.rollback"
+            | "store.set_main_chain_block_invalid"
+            | "store.set_birth_state"
+            | "store.set_rescan_from"
+            | "store.add_ticket_commitment"
+            | "store.add_multisig_out"
+            | "store.spend_multisig_out"
+            | "store.set_multisig_out_mined"
+            | "store.rollback_multisig_outs"
+            | "store.update_mined_balance"
+            | "store.delete_mined_tx"
+            | "store.insert_cfilter"
+            | "udb.set_vsp_ticket"
+            | "udb.set_treasury_policy"
+            | "udb.set_agenda_preference"
+    )
+}
+
+/// Rewrites `script` to insert `rt.reopen` after every top-level mutating
+/// operation outside wallet sessions (ADR-0002 open item 3: crash-consistency
+/// against Go's in-memory state). When the manager was unlocked with the
+/// setup's private passphrase before the write, `mgr.unlock` is re-issued
+/// after `rt.reopen` so subsequent operations that expect an unlocked manager
+/// observe the same lock state on both sides.
+fn reopen_after_every_write(script: &Value) -> (Value, usize) {
+    let mut out = script.clone();
+    let privpass = script["setup"]["privpass"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let Some(ops) = script["ops"].as_array() else {
+        return (out, 0);
+    };
+    let mut rewritten = Vec::with_capacity(ops.len() * 2);
+    let mut in_wallet = false;
+    let mut unlocked = false;
+    let mut reopens = 0usize;
+    for (idx, item) in ops.iter().enumerate() {
+        let op = item["op"].as_str().unwrap_or("");
+        rewritten.push(item.clone());
+        match op {
+            "wallet.open" => {
+                in_wallet = true;
+                unlocked = false;
+                continue;
+            }
+            "wallet.close" => {
+                in_wallet = false;
+                unlocked = false;
+                continue;
+            }
+            "mgr.unlock" => {
+                if privpass.as_deref() == item["pass"].as_str() {
+                    unlocked = true;
+                }
+                continue;
+            }
+            "mgr.lock" | "rt.reopen" => {
+                unlocked = false;
+                continue;
+            }
+            _ => {}
+        }
+        if in_wallet || !is_reopenable_write_op(op) {
+            continue;
+        }
+        let next_is_reopen = ops
+            .get(idx + 1)
+            .and_then(|n| n["op"].as_str())
+            .is_some_and(|n| n == "rt.reopen");
+        if !next_is_reopen {
+            rewritten.push(json!({"op": "rt.reopen"}));
+            reopens += 1;
+            if unlocked && let Some(ref pass) = privpass {
+                rewritten.push(json!({"op": "mgr.unlock", "pass": pass}));
+            }
+        }
+    }
+    out["ops"] = Value::Array(rewritten);
+    (out, reopens)
+}
+
+/// Fast smoke test for ADR-0002 open item 3 (`rt.reopen` after every write):
+/// exercises one generated `addrmgr`, one `txstore_select`, and one `aux`
+/// script in normal CI so the transformer and reopen parity stay continuously
+/// covered while the full multi-family campaign runs in `.github/workflows/nightly.yml`.
+#[test]
+fn reopen_after_every_write_smoke_matches_go() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let mut rng = SplitMix64::from_env("purse-udb-reopen-smoke");
+    let scripts = [
+        ("addrmgr", generate(&mut rng, 0, Shape::default())),
+        ("txstore_select", generate_txstore_select(&mut rng, 0, None)),
+        ("aux", generate_aux(&mut rng, 0, None)),
+    ];
+    let mut total_reopens = 0usize;
+    let mut total_ops = 0usize;
+    for (family, base) in scripts {
+        let (script, reopens) = reopen_after_every_write(&base);
+        assert!(
+            reopens > 0,
+            "{family}: reopen_after_every_write inserted zero rt.reopen ops"
+        );
+        let results = differential(&mut o, &format!("reopen-smoke/{family}"), &script);
+        total_reopens += reopens;
+        total_ops += results.len();
+    }
+    eprintln!(
+        "reopen-after-every-write smoke: 3 scripts, {total_reopens} inserted rt.reopen ops, {total_ops} total ops equal"
+    );
+}
+
+/// Nightly crash-consistency campaign (ADR-0002 open item 3, run by
+/// `.github/workflows/nightly.yml`): inserts `rt.reopen` after every write
+/// across generated `addrmgr`, `txstore`, `txstore_credits`, `txstore_cms`,
+/// `txstore_select`, and `aux` scripts (`PURSE_UDB_REOPEN_SCRIPTS`, default 24).
+#[test]
+#[ignore = "nightly campaign: run via .github/workflows/nightly.yml or --ignored"]
+fn nightly_reopen_after_every_write_matches_go() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let count: usize = std::env::var("PURSE_UDB_REOPEN_SCRIPTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(24);
+    let mut rng = SplitMix64::from_env("purse-udb-reopen-nightly");
+    let mut total_reopens = 0usize;
+    let mut total_ops = 0usize;
+    let mut by_family: BTreeMap<&str, usize> = BTreeMap::new();
+    const NETS: [&str; 4] = ["simnet", "testnet3", "regnet", "mainnet"];
+    for id in 0..count {
+        let net = Some(NETS[id % NETS.len()]);
+        let (family, base) = match id % 6 {
+            0 => ("addrmgr", generate(&mut rng, id, Shape::default())),
+            1 => ("txstore", generate_txstore(&mut rng, id, net)),
+            2 => (
+                "txstore_credits",
+                generate_txstore_credits(&mut rng, id, net),
+            ),
+            3 => ("txstore_cms", generate_txstore_cms(&mut rng, id, net)),
+            4 => ("txstore_select", generate_txstore_select(&mut rng, id, net)),
+            _ => ("aux", generate_aux(&mut rng, id, net)),
+        };
+        let (script, reopens) = reopen_after_every_write(&base);
+        assert!(
+            reopens > 0,
+            "{family}#{id}: reopen_after_every_write inserted zero rt.reopen ops"
+        );
+        let results = differential(&mut o, &format!("reopen-nightly/{family}#{id}"), &script);
+        total_reopens += reopens;
+        total_ops += results.len();
+        *by_family.entry(family).or_default() += 1;
+    }
+    eprintln!(
+        "nightly reopen-after-every-write: {count} scripts ({by_family:?}), {total_reopens} inserted rt.reopen ops, {total_ops} total ops equal"
     );
 }

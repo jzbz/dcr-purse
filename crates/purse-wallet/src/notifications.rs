@@ -997,6 +997,26 @@ impl NotificationServer {
         self.inner.global_used()
     }
 
+    /// Closes all active notification clients, waking blocked receivers and
+    /// breaking rendezvous sender retention when the owning [`crate::Wallet`] drops.
+    pub fn close(&self) {
+        let mut st = self.inner.lock();
+        for c in st.tx_clients.drain(..) {
+            c.mark_closed();
+        }
+        for c in st.account_clients.drain(..) {
+            c.mark_closed();
+        }
+        for c in st.removed_clients.drain(..) {
+            c.mark_closed();
+        }
+        for c in st.conf_clients.drain(..) {
+            c.queue.mark_closed();
+        }
+        st.tip_clients.clear();
+        st.current_tx_ntfn = None;
+    }
+
     /// Registers a client for [`TransactionNotifications`] (Go's
     /// `NotificationServer.TransactionNotifications`).
     pub fn transaction_notifications(&self) -> TransactionNotificationsClient {

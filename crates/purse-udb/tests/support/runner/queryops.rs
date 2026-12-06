@@ -91,7 +91,7 @@ fn tx_type_int(t: TxType) -> i32 {
     }
 }
 
-fn tx_summary_value(s: &TransactionSummary) -> Value {
+pub(super) fn tx_summary_value(s: &TransactionSummary) -> Value {
     let inputs: Vec<Value> = s
         .my_inputs
         .iter()

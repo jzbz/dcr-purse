@@ -89,6 +89,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use purse_chain::SidechainForest;
 use purse_dcrutil::Amount;
 use purse_errors::AnyError;
 use purse_snacl::Limits;
@@ -101,6 +102,7 @@ use purse_wallet::{
     RecordingSink, ScriptedBackend, Wallet, XpubAddress,
 };
 
+use super::phase5ops::SessionNotifications;
 use super::txops::{Stream, hs, outpoint_value};
 use super::{AddrRef, Args, OpResult, Runner, fault, source};
 
@@ -170,6 +172,10 @@ pub struct Session {
     /// the operations of `sendops.rs` empty after each call to check what
     /// it was sent.
     pub(super) sink: Arc<RecordingSink>,
+    /// Sidechain forest persisted across `wallet.chain_switch` calls in this session.
+    pub(super) forest: SidechainForest,
+    /// Optional NotificationServer subscriber set (`wallet.ntfn_subscribe` .. `wallet.ntfn_drain`).
+    pub(super) ntfns: Option<SessionNotifications>,
 }
 
 /// The calls of `after` that `before` does not hold, as multisets (the
@@ -313,6 +319,7 @@ impl Runner {
             "allow_high_fees",
             "account_gap_limit",
             "watch_last",
+            "disable_coin_type_upgrades",
             "backend",
         ])?;
         let opt_u32 =
@@ -330,7 +337,15 @@ impl Runner {
                     .ok_or_else(|| fault(format!("{}: allow_high_fees must be a boolean", a.op)))?,
             },
             watch_last: opt_u32("watch_last")?.unwrap_or(0),
-            disable_coin_type_upgrades: false,
+            disable_coin_type_upgrades: match a.map.get("disable_coin_type_upgrades") {
+                None => false,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    fault(format!(
+                        "{}: disable_coin_type_upgrades must be a boolean",
+                        a.op
+                    ))
+                })?,
+            },
         };
         let recording = match a.has("backend").then(|| a.str("backend")).transpose()? {
             None | Some("none") => false,
@@ -375,6 +390,8 @@ impl Runner {
                 reported: Vec::new(),
                 reported_published: 0,
                 sink,
+                forest: SidechainForest::new(),
+                ntfns: None,
             });
             Value::Null
         }))

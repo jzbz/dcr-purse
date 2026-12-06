@@ -113,6 +113,8 @@ type runner struct {
 	// session is the open wallet-package session (wallet.open to
 	// wallet.close), nil outside one.
 	session *wallet.Wallet
+	forest  wallet.SidechainForest
+	ntfns   *sessionNotifications
 }
 
 // bookkeeping is the runner state that names or unlocks database state:

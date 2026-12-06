@@ -866,3 +866,9 @@ impl Wallet {
         })
     }
 }
+
+impl Drop for Wallet {
+    fn drop(&mut self) {
+        self.ntfn_server.close();
+    }
+}

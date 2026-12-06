@@ -1278,7 +1278,7 @@ fn txstore_records(
             vec![if tx.have_cfilters().map_err(store_err)? {
                 "01".to_owned()
             } else {
-                ABSENT.to_owned()
+                "00".to_owned()
             }],
         ),
     ];

@@ -312,6 +312,7 @@ func main() {
 		"wallet.p4.notifications":           dispatch("wallet.p4.notifications"),
 		"wallet.p5.chain_switch":            dispatch("wallet.p5.chain_switch"),
 		"wallet.p6.rescan_discovery":        dispatch("wallet.p6.rescan_discovery"),
+		"wallet.p7.missing_cfilters":        dispatch("wallet.p7.missing_cfilters"),
 	})
 }
 
@@ -1773,6 +1774,9 @@ func handle(ctx context.Context, cmd string, raw json.RawMessage) (any, error) {
 
 	case "wallet.p6.rescan_discovery":
 		return handleP6RescanDiscovery(ctx, raw)
+
+	case "wallet.p7.missing_cfilters":
+		return handleP7MissingCFilters(ctx, raw)
 
 	default:
 		return nil, fmt.Errorf("unknown command %q", cmd)

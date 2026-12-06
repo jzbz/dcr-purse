@@ -850,10 +850,36 @@ stated), and the 16 records before `12-policies`' refused operation.)*
    *Decided, project owner, 2026-11-29: yes, in the nightly job, from
    Phase 5, not in every CI run. Not built: the nightly job does not
    exist yet.*
+   *Dated note, 2026-12-05 (Phase 5 slice P7): built. `crates/purse-udb/
+   tests/oracle.rs` adds `reopen_after_every_write`, inserting `rt.reopen`
+   (and re-issuing `mgr.unlock` when the manager was unlocked) after every
+   top-level mutating operation outside wallet sessions. Normal CI runs a
+   fast three-family smoke test (`reopen_after_every_write_smoke_matches_go`),
+   and `.github/workflows/nightly.yml` runs the nightly campaign
+   (`nightly_reopen_after_every_write_matches_go`, `PURSE_UDB_REOPEN_SCRIPTS`,
+   default 24 across `addrmgr`, `txstore`, `txstore_credits`, `txstore_cms`,
+   `txstore_select`, and `aux` on all four networks).*
 4. Chain-backend states (revocations of real chains, tspends, a
    missing-cfilters state) await the simnet harness. *Decided, project
    owner, 2026-11-29, for the missing-cfilters state: Phase 5, with the
    simnet harness it waits for.*
+   *Dated note, 2026-12-05 (Phase 5 slice P7): the missing-cfilters state is
+   built and set beside Go's on all four networks (`tools/oracle/cmd/chain/
+   p7.go`, op `wallet.p7.missing_cfilters`, and `crates/purse-wallet/tests/
+   p7_missing_cfilters_oracle.rs`), comparing `IsMissingMainChainCFilters`,
+   `MissingCFiltersHeight`, pre/post-fetch logical exports (fixing
+   `purse_udb::export` to emit `havecfilters raw=00` when missing),
+   `FetchMissingCFiltersWithProgress`, stored filters, bad-commitment
+   handling, and ADR-0019 FB9 (a) / FB6 resolved-birthday divergence.
+   Phase 5's wallet-session operations (`wallet.next_account`,
+   `wallet.rename_account`, `wallet.main_chain_tip`,
+   `wallet.block_in_main_chain`, `wallet.rescan_point`,
+   `wallet.chain_switch`, `wallet.rescan_from_height`,
+   `wallet.discover_active_addresses`, `wallet.backend_script_block`,
+   `wallet.backend_script_rescan`, `wallet.backend_script_used_addrs`,
+   `wallet.ntfn_subscribe`, `wallet.ntfn_drain`, plus `wallet.open`'s
+   `disable_coin_type_upgrades`) are also added to `oprunner` and the Rust
+   runner, covered by Go corpus script `23-wallet-phase5.json`.*
 5. Where the upstream findings go (QUIRKS.md and the D13 list). Already
    recorded, now confirmed by the oracle: the panics of `Store.Rollback` to
    a height more than one above the tip (`wallet/udb/txmined.go:2232-2233`)

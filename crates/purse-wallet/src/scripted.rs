@@ -11,7 +11,7 @@
 //! same behaviour through `SetNetworkBackend`, so the two runners can
 //! compare what each wallet published and which filter loads it made.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use dcroxide_chainhash::Hash;
@@ -23,6 +23,7 @@ use purse_errors::{AnyError, Kind, Op, e};
 use crate::ctx::{Cancel, Ctx};
 use crate::network::{
     AgendaInfo, DeploymentsQuerier, FilterProof, MixMessage, NetworkBackend, RescanSave,
+    UsedAddressesQuerier,
 };
 
 /// The text of the error a [`ScriptedBackend`] returns for a call no
@@ -78,6 +79,10 @@ struct Recorded {
     load_results: VecDeque<Result<(), ScriptedError>>,
     stake_difficulty_results: VecDeque<Result<Amount, ScriptedError>>,
     cfilters_v2_results: VecDeque<Result<Vec<FilterProof>, ScriptedError>>,
+    blocks_map: HashMap<Hash, MsgBlock>,
+    rescan_scripted: bool,
+    rescan_map: HashMap<Hash, Vec<MsgTx>>,
+    used_addrs: Option<HashSet<String>>,
     synced: (bool, i32),
 }
 
@@ -152,6 +157,35 @@ impl ScriptedBackend {
         self.lock().cfilters_v2_results.push_back(result);
     }
 
+    /// Registers a full block to be served by `Blocks` during scripted replay
+    /// (Phase 5 cfilter discovery).
+    pub fn script_block(&self, block: MsgBlock) {
+        let bh = block.header.block_hash();
+        self.lock().blocks_map.insert(bh, block);
+    }
+
+    /// Enables scripted `Rescan` replay and associates `txs` with `block_hash`.
+    pub fn script_rescan_block(&self, block_hash: Hash, txs: Vec<MsgTx>) {
+        let mut r = self.lock();
+        r.rescan_scripted = true;
+        if !txs.is_empty() {
+            r.rescan_map.entry(block_hash).or_default().extend(txs);
+        }
+    }
+
+    /// Enables `UsedAddressesQuerier` (exists-address-index discovery) with
+    /// the given encoded addresses.
+    pub fn script_used_addresses(&self, addrs: impl IntoIterator<Item = String>) {
+        let mut r = self.lock();
+        let set = r.used_addrs.get_or_insert_with(HashSet::new);
+        set.extend(addrs);
+    }
+
+    /// Whether scripted exists-address-index discovery has been enabled.
+    pub fn has_used_addresses(&self) -> bool {
+        self.lock().used_addrs.is_some()
+    }
+
     /// Sets what `Synced` answers.
     pub fn set_synced(&self, synced: bool, target_height: i32) {
         self.lock().synced = (synced, target_height);
@@ -183,9 +217,24 @@ fn live(ctx: &Ctx) -> Result<(), AnyError> {
 }
 
 impl NetworkBackend for ScriptedBackend {
-    fn blocks(&self, ctx: &Ctx, _block_hashes: &[Hash]) -> Result<Vec<MsgBlock>, AnyError> {
+    fn blocks(&self, ctx: &Ctx, block_hashes: &[Hash]) -> Result<Vec<MsgBlock>, AnyError> {
         live(ctx)?;
-        Err(not_scripted("scriptedBackend.Blocks"))
+        let r = self.lock();
+        if r.blocks_map.is_empty() {
+            return Err(not_scripted("scriptedBackend.Blocks"));
+        }
+        let mut out = Vec::with_capacity(block_hashes.len());
+        for h in block_hashes {
+            let b = r.blocks_map.get(h).ok_or_else(|| {
+                AnyError::from(e!(
+                    Op::new("scriptedBackend.Blocks"),
+                    Kind::NotExist,
+                    "missing scripted block"
+                ))
+            })?;
+            out.push(b.clone());
+        }
+        Ok(out)
     }
 
     fn cfilters_v2(&self, ctx: &Ctx, _block_hashes: &[Hash]) -> Result<Vec<FilterProof>, AnyError> {
@@ -238,11 +287,24 @@ impl NetworkBackend for ScriptedBackend {
     fn rescan(
         &self,
         ctx: &Ctx,
-        _blocks: &[Hash],
-        _save: &mut RescanSave<'_>,
+        blocks: &[Hash],
+        save: &mut RescanSave<'_>,
     ) -> Result<(), AnyError> {
         live(ctx)?;
-        Err(not_scripted("scriptedBackend.Rescan"))
+        let matches: Vec<(Hash, Vec<MsgTx>)> = {
+            let r = self.lock();
+            if !r.rescan_scripted {
+                return Err(not_scripted("scriptedBackend.Rescan"));
+            }
+            blocks
+                .iter()
+                .filter_map(|bh| r.rescan_map.get(bh).map(|txs| (*bh, txs.clone())))
+                .collect()
+        };
+        for (bh, txs) in &matches {
+            save(bh, txs)?;
+        }
+        Ok(())
     }
 
     fn stake_difficulty(&self, ctx: &Ctx) -> Result<Amount, AnyError> {
@@ -265,6 +327,22 @@ impl NetworkBackend for ScriptedBackend {
         self.deployments
             .as_ref()
             .map(|_| self as &dyn DeploymentsQuerier)
+    }
+
+    fn used_addresses_querier(&self) -> Option<&dyn UsedAddressesQuerier> {
+        self.has_used_addresses()
+            .then_some(self as &dyn UsedAddressesQuerier)
+    }
+}
+
+impl UsedAddressesQuerier for ScriptedBackend {
+    fn used_addresses(&self, ctx: &Ctx, addrs: &[Address]) -> Result<Vec<bool>, AnyError> {
+        live(ctx)?;
+        let r = self.lock();
+        let Some(set) = r.used_addrs.as_ref() else {
+            return Err(not_scripted("scriptedBackend.UsedAddresses"));
+        };
+        Ok(addrs.iter().map(|a| set.contains(&a.encode())).collect())
     }
 }
 

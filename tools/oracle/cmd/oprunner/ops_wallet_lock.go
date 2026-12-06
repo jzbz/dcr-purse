@@ -32,6 +32,7 @@ import (
 	"github.com/decred/dcrd/txscript/v4/stdaddr"
 	"github.com/decred/dcrd/wire"
 	"github.com/decred/slog"
+	"github.com/jrick/bitset"
 	"github.com/jzbz/dcr-purse/tools/oracle/cmd/oprunner/internal/wallet"
 )
 
@@ -63,6 +64,10 @@ func walletOpenOptions(a *opArgs, cfg *wallet.Config) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	disableCT, err := a.optBool("disable_coin_type_upgrades", false)
+	if err != nil {
+		return "", err
+	}
 	backend, err := a.optStr("backend", "none")
 	if err != nil {
 		return "", err
@@ -74,6 +79,7 @@ func walletOpenOptions(a *opArgs, cfg *wallet.Config) (string, error) {
 	cfg.AllowHighFees = high
 	cfg.AccountGapLimit = int(acctGap)
 	cfg.WatchLast = watchLast
+	cfg.DisableCoinTypeUpgrades = disableCT
 	return backend, nil
 }
 
@@ -116,6 +122,12 @@ type recordingBackend struct {
 	// loadFailures are the results wallet.backend_fail_filter_load
 	// queued for later LoadTxFilter calls (ops_wallet_multisig.go).
 	loadFailures []error
+	// Phase 5 scripted replay state (ops_wallet_phase5.go). When unset,
+	// Blocks and Rescan keep returning "not scripted".
+	blocks         map[chainhash.Hash]*wire.MsgBlock
+	rescanScripted bool
+	rescanMap      map[chainhash.Hash][]*wire.MsgTx
+	usedAddrs      map[string]struct{}
 }
 
 // filterLoad is one LoadTxFilter call: reload, the addresses encoded, the
@@ -132,11 +144,24 @@ func notScripted(method string) error {
 	return fmt.Errorf("scriptedBackend.%s: not scripted", method)
 }
 
-func (b *recordingBackend) Blocks(ctx context.Context, _ []*chainhash.Hash) ([]*wire.MsgBlock, error) {
+func (b *recordingBackend) Blocks(ctx context.Context, hashes []*chainhash.Hash) ([]*wire.MsgBlock, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return nil, notScripted("Blocks")
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.blocks) == 0 {
+		return nil, notScripted("Blocks")
+	}
+	out := make([]*wire.MsgBlock, len(hashes))
+	for i, h := range hashes {
+		blk, ok := b.blocks[*h]
+		if !ok {
+			return nil, fmt.Errorf("scriptedBackend.Blocks: missing scripted block")
+		}
+		out[i] = blk
+	}
+	return out, nil
 }
 
 func (b *recordingBackend) CFiltersV2(ctx context.Context, _ []*chainhash.Hash) ([]wallet.FilterProof, error) {
@@ -187,11 +212,52 @@ func (b *recordingBackend) LoadTxFilter(ctx context.Context, reload bool, addrs 
 	return nil
 }
 
-func (b *recordingBackend) Rescan(ctx context.Context, _ []chainhash.Hash, _ func(*chainhash.Hash, []*wire.MsgTx) error) error {
+func (b *recordingBackend) Rescan(ctx context.Context, blocks []chainhash.Hash, save func(*chainhash.Hash, []*wire.MsgTx) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return notScripted("Rescan")
+	b.mu.Lock()
+	if !b.rescanScripted {
+		b.mu.Unlock()
+		return notScripted("Rescan")
+	}
+	type pair struct {
+		h   chainhash.Hash
+		txs []*wire.MsgTx
+	}
+	var matches []pair
+	for i := range blocks {
+		bh := blocks[i]
+		if txs := b.rescanMap[bh]; len(txs) > 0 {
+			matches = append(matches, pair{bh, append([]*wire.MsgTx(nil), txs...)})
+		}
+	}
+	b.mu.Unlock()
+	for i := range matches {
+		if err := save(&matches[i].h, matches[i].txs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type recordingExistsBackend struct {
+	*recordingBackend
+}
+
+func (b *recordingExistsBackend) UsedAddresses(ctx context.Context, addrs []stdaddr.Address) (bitset.Bytes, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	bits := bitset.NewBytes(len(addrs))
+	for i, a := range addrs {
+		if _, ok := b.usedAddrs[a.String()]; ok {
+			bits.Set(i)
+		}
+	}
+	return bits, nil
 }
 
 func (b *recordingBackend) StakeDifficulty(ctx context.Context) (dcrutil.Amount, error) {

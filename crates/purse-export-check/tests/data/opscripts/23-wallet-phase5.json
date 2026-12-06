@@ -1,0 +1,42 @@
+{
+  "format": "purse-opscript 1",
+  "name": "Phase 5 wallet session: chain switch, reorg, notifications, rescan, and discovery",
+  "setup": {"network": "simnet", "seed": "2323232323232323232323232323232323232323232323232323232323232323", "pubpass": "public", "privpass": "private", "rand": "2323232323232323232323232323232323232323232323232323232323232323", "clock": 1795800000, "chain_time": 1794000000},
+  "ops": [
+    {"op": "mgr.unlock", "pass": "private"},
+    {"op": "mgr.sync_account_to_addr_index", "account": 0, "index": 5, "branch": 0},
+    {"op": "mgr.lock"},
+    {"op": "tx.build", "label": "t1", "received": 1794000300, "inputs": [{"prev": {"tx": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2", "index": 0}, "value": 500000}], "outputs": [{"value": 400000, "pay": {"acct": 0, "branch": 0, "index": 0}}]},
+    {"op": "tx.build", "label": "t2", "received": 1794000600, "inputs": [{"prev": {"tx": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", "index": 0}, "value": 600000}], "outputs": [{"value": 500000, "pay": {"acct": 0, "branch": 0, "index": 1}}]},
+    {"op": "tx.build", "label": "t3", "received": 1794000900, "inputs": [{"prev": {"tx": "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2", "index": 0}, "value": 700000}], "outputs": [{"value": 600000, "pay": {"acct": 0, "branch": 0, "index": 3}}]},
+    {"op": "wallet.open", "gap_limit": 20, "account_gap_limit": 10, "disable_coin_type_upgrades": true, "backend": "recording"},
+    {"op": "wallet.unlock", "pass": "private"},
+    {"op": "wallet.ntfn_subscribe"},
+    {"op": "wallet.next_account", "name": "savings"},
+    {"op": "wallet.rename_account", "account": 1, "name": "vault"},
+    {"op": "wallet.chain_switch", "blocks": [
+      {"label": "b1", "parent": "genesis", "txs": ["t1"]},
+      {"label": "b2a", "parent": "b1", "txs": []}
+    ]},
+    {"op": "wallet.main_chain_tip"},
+    {"op": "wallet.block_in_main_chain", "block": "b2a"},
+    {"op": "wallet.rescan_point"},
+    {"op": "wallet.chain_switch", "blocks": [
+      {"label": "b2b", "parent": "b1", "txs": []},
+      {"label": "b3b", "parent": "b2b", "txs": ["t2"], "filter": ["t3"]}
+    ]},
+    {"op": "wallet.block_in_main_chain", "block": "b2a"},
+    {"op": "wallet.block_in_main_chain", "block": "b3b"},
+    {"op": "wallet.ntfn_drain"},
+    {"op": "wallet.backend_script_block", "block": "b1", "txs": ["t1"]},
+    {"op": "wallet.backend_script_block", "block": "b2b", "txs": []},
+    {"op": "wallet.backend_script_block", "block": "b3b", "txs": ["t2", "t3"]},
+    {"op": "wallet.discover_active_addresses", "start_block": "genesis", "discover_accts": false, "gap_limit": 20},
+    {"op": "wallet.backend_script_rescan", "block": "b3b", "txs": ["t3"]},
+    {"op": "wallet.rescan_from_height", "start_height": 0},
+    {"op": "wallet.account_balance", "account": 0, "minconf": 1},
+    {"op": "wallet.backend_script_used_addrs", "addrs": []},
+    {"op": "wallet.discover_active_addresses", "start_block": "genesis", "discover_accts": false, "gap_limit": 20},
+    {"op": "wallet.close"}
+  ]
+}

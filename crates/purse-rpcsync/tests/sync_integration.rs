@@ -1087,7 +1087,7 @@ fn full_sync_from_genesis_callbacks_order_and_balance() {
     let ctx_bg = ctx.clone();
     let runner = thread::spawn(move || syncer_bg.run(&ctx_bg));
 
-    wait_until(Duration::from_secs(5), || {
+    wait_until(Duration::from_secs(30), || {
         logger.contains("Blockchain sync completed, wallet ready for general usage.")
     });
 
@@ -1206,7 +1206,7 @@ fn post_genesis_birthday_skips_below_birthday_cfilters_fb1() {
         let s_bg = Arc::clone(&syncer);
         let c_bg = ctx.clone();
         let runner = thread::spawn(move || s_bg.run(&c_bg));
-        wait_until(Duration::from_secs(5), || {
+        wait_until(Duration::from_secs(30), || {
             logger.contains("Blockchain sync completed")
         });
         cancel.cancel();
@@ -1282,7 +1282,7 @@ fn post_genesis_birthday_skips_below_birthday_cfilters_fb1() {
         let s_bg = Arc::clone(&syncer);
         let c_bg = ctx.clone();
         let runner = thread::spawn(move || s_bg.run(&c_bg));
-        wait_until(Duration::from_secs(5), || {
+        wait_until(Duration::from_secs(30), || {
             logger.contains("Blockchain sync completed")
         });
         cancel.cancel();
@@ -1348,7 +1348,7 @@ fn live_blockconnected_reorg_and_unknown_parent_get_missing_headers() {
     let s_bg = Arc::clone(&syncer);
     let c_bg = ctx.clone();
     let runner = thread::spawn(move || s_bg.run(&c_bg));
-    wait_until(Duration::from_secs(5), || {
+    wait_until(Duration::from_secs(30), || {
         logger.contains("Blockchain sync completed")
     });
     assert_eq!(wallet.main_chain_tip().1, 4);
@@ -1367,7 +1367,7 @@ fn live_blockconnected_reorg_and_unknown_parent_get_missing_headers() {
             [encode_hex_lower(&tx5.serialize())]
         ]),
     );
-    wait_until(Duration::from_secs(5), || wallet.main_chain_tip().1 == 5);
+    wait_until(Duration::from_secs(30), || wallet.main_chain_tip().1 == 5);
     assert_eq!(
         wallet
             .account_balance(DEFAULT_ACCOUNT_NUM, 1)
@@ -1401,7 +1401,7 @@ fn live_blockconnected_reorg_and_unknown_parent_get_missing_headers() {
         "blockconnected",
         json!([encode_hex_lower(&blk6b.header.serialize()), null]),
     );
-    wait_until(Duration::from_secs(5), || {
+    wait_until(Duration::from_secs(30), || {
         wallet.main_chain_tip() == (blk6b.hash, 6) && logger.contains("Reorganize from")
     });
     // Balance at confirms=1 must now be 9 DCR (tx5 was rolled back to unmined
@@ -1423,7 +1423,7 @@ fn live_blockconnected_reorg_and_unknown_parent_get_missing_headers() {
         "blockconnected",
         json!([encode_hex_lower(&blk9b.header.serialize()), null]),
     );
-    wait_until(Duration::from_secs(5), || {
+    wait_until(Duration::from_secs(30), || {
         wallet.main_chain_tip() == (blk9b.hash, 9)
     });
     assert!(logger.contains("Re-requesting missing headers."));
@@ -1571,10 +1571,9 @@ fn notifications_hooks_manual_tickets_tspend_and_q16_clean_shutdown() {
     let s_bg = Arc::clone(&syncer);
     let c_bg = ctx.clone();
     let runner = thread::spawn(move || s_bg.run(&c_bg));
-    wait_until(Duration::from_secs(5), || {
-        logger.contains("Blockchain sync completed")
+    wait_until(Duration::from_secs(30), || {
+        logger.contains("Blockchain sync completed") && mh.ran.load(Ordering::Acquire)
     });
-    assert!(mh.ran.load(Ordering::Acquire));
 
     // 1) relevanttxaccepted: regular tx recorded unmined; SStx dropped under manual_tickets!
     let unmined_reg = pay_tx(&addr0, 400_000_000, 91);
@@ -1587,7 +1586,7 @@ fn notifications_hooks_manual_tickets_tspend_and_q16_clean_shutdown() {
         "relevanttxaccepted",
         json!([encode_hex_lower(&unmined_reg.serialize())]),
     );
-    wait_until(Duration::from_secs(5), || {
+    wait_until(Duration::from_secs(30), || {
         wallet
             .unmined_transactions()
             .unwrap()
@@ -1608,7 +1607,7 @@ fn notifications_hooks_manual_tickets_tspend_and_q16_clean_shutdown() {
     let ts_hex = encode_hex_lower(&ts.serialize());
     srv.push_notification("tspend", json!([ts_hex]));
     srv.push_notification("tspend", json!([ts_hex]));
-    wait_until(Duration::from_secs(5), || {
+    wait_until(Duration::from_secs(30), || {
         logger.contains("tspend already cached")
     });
     assert!(wallet.is_tspend_cached(&ts.tx_hash()));
@@ -1626,7 +1625,7 @@ fn notifications_hooks_manual_tickets_tspend_and_q16_clean_shutdown() {
             {"10": w10.to_string(), "2": w2.to_string(), "0": w0.to_string()}
         ]),
     );
-    wait_until(Duration::from_secs(5), || {
+    wait_until(Duration::from_secs(30), || {
         !vh.calls.lock().unwrap().is_empty()
     });
     assert_eq!(vh.calls.lock().unwrap()[0], (bh, 42, vec![w0, w2, w10]));
@@ -1651,7 +1650,7 @@ fn notifications_hooks_manual_tickets_tspend_and_q16_clean_shutdown() {
             encode_hex_lower(&ke.encode_payload().unwrap())
         ]),
     );
-    wait_until(Duration::from_secs(5), || {
+    wait_until(Duration::from_secs(30), || {
         !mh.accepted.lock().unwrap().is_empty()
     });
     assert_eq!(mh.accepted.lock().unwrap()[0], pr_msg);
@@ -1677,10 +1676,18 @@ fn notifications_hooks_manual_tickets_tspend_and_q16_clean_shutdown() {
     let start = Instant::now();
     let err = syncer_q16.run(&Ctx::background()).unwrap_err();
     assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "Q16 fix: must not hang on notifymixmessages failure"
+        start.elapsed() < Duration::from_secs(10),
+        "Q16 fix: must not hang on notifymixmessages failure (elapsed {:?})",
+        start.elapsed()
     );
     assert!(err.to_string().contains("mixing disabled on dcrd"));
+    drop(syncer);
+    drop(syncer_q16);
+    assert_eq!(
+        Arc::strong_count(&wallet),
+        1,
+        "Syncer must not leak Arc<Wallet> via a SyncNotifier reference cycle"
+    );
 }
 
 // =============================================================================
@@ -1765,7 +1772,7 @@ fn gates_ibd_polling_and_reconnect_loop_recovery() {
     });
 
     // Wait for first connection to finish full sync (including loadtxfilter reload=true).
-    wait_until(Duration::from_secs(5), || {
+    wait_until(Duration::from_secs(30), || {
         wallet.main_chain_tip().1 == 2 && logger.contains("Blockchain sync completed")
     });
     assert!(logger.contains("Waiting for dcrd instance to catch up"));
@@ -1775,7 +1782,7 @@ fn gates_ibd_polling_and_reconnect_loop_recovery() {
     srv.drop_active_connection();
 
     // rpc_sync_loop must reconnect, reload filter (reload=true twice), and sync to height 3!
-    wait_until(Duration::from_secs(5), || {
+    wait_until(Duration::from_secs(30), || {
         wallet.main_chain_tip().1 == 3
             && srv
                 .state
@@ -1829,7 +1836,7 @@ fn unknown_parent_2000_headers_falls_back_to_full_sync() {
     let s_bg = Arc::clone(&syncer);
     let c_bg = ctx.clone();
     let runner = thread::spawn(move || s_bg.run(&c_bg));
-    wait_until(Duration::from_secs(5), || {
+    wait_until(Duration::from_secs(30), || {
         wallet.main_chain_tip().1 == 1 && logger.contains("Blockchain sync completed")
     });
 

@@ -7,7 +7,7 @@
 //! Spec 15 §5.1–§5.9, Phase 6 OQ5/OQ6/OQ7/OQ9, ADR-0019 FB1).
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -385,8 +385,10 @@ impl Syncer {
         };
 
         // 2. Build wsrpc DialOptions (OQ2, OQ5, OQ7).
+        // Hold a Weak<Syncer> in SyncNotifier to avoid an Arc cycle:
+        // Syncer -> rpc (OnceLock<Rpc<Arc<Client>>>) -> ClientInner -> SyncNotifier -> Syncer.
         let notifier = Arc::new(SyncNotifier {
-            syncer: Arc::clone(self),
+            syncer: Arc::downgrade(self),
             ctx: ntfn_ctx,
             connecting_blocks: AtomicBool::new(false),
         });
@@ -1159,61 +1161,56 @@ impl Syncer {
 }
 
 struct SyncNotifier {
-    syncer: Arc<Syncer>,
+    syncer: Weak<Syncer>,
     ctx: Ctx,
     connecting_blocks: AtomicBool,
 }
 
 impl Notifier for SyncNotifier {
     fn notify(&self, method: &str, params: Option<Box<RawValue>>) -> Result<(), AnyError> {
+        let Some(syncer) = self.syncer.upgrade() else {
+            return Ok(());
+        };
         let params_ref = params.as_deref();
         match method {
             "winningtickets" => {
-                if let Err(err) = self.syncer.handle_winning_tickets(&self.ctx, params_ref) {
+                if let Err(err) = syncer.handle_winning_tickets(&self.ctx, params_ref) {
                     let wrapped: AnyError = e!(Op::new("winningtickets"), err).into();
-                    self.syncer.log(LogLevel::Error, wrapped.to_string());
+                    syncer.log(LogLevel::Error, wrapped.to_string());
                 }
             }
-            "blockconnected" => {
-                match self
-                    .syncer
-                    .handle_block_connected_ntfn(&self.ctx, params_ref)
-                {
-                    Ok(()) => {
-                        self.connecting_blocks.store(true, Ordering::Release);
-                    }
-                    Err(err) => {
-                        let wrapped: AnyError = e!(Op::new("blockconnected"), err).into();
-                        if !self.connecting_blocks.load(Ordering::Acquire) {
-                            self.syncer.log(
-                                LogLevel::Error,
-                                format!("Failed to connect block: {wrapped}"),
-                            );
-                            return Ok(());
-                        }
-                        return Err(wrapped);
-                    }
+            "blockconnected" => match syncer.handle_block_connected_ntfn(&self.ctx, params_ref) {
+                Ok(()) => {
+                    self.connecting_blocks.store(true, Ordering::Release);
                 }
-            }
+                Err(err) => {
+                    let wrapped: AnyError = e!(Op::new("blockconnected"), err).into();
+                    if !self.connecting_blocks.load(Ordering::Acquire) {
+                        syncer.log(
+                            LogLevel::Error,
+                            format!("Failed to connect block: {wrapped}"),
+                        );
+                        return Ok(());
+                    }
+                    return Err(wrapped);
+                }
+            },
             "relevanttxaccepted" => {
-                if let Err(err) = self
-                    .syncer
-                    .handle_relevant_tx_accepted(&self.ctx, params_ref)
-                {
+                if let Err(err) = syncer.handle_relevant_tx_accepted(&self.ctx, params_ref) {
                     let wrapped: AnyError = e!(Op::new("relevanttxaccepted"), err).into();
-                    self.syncer.log(LogLevel::Error, wrapped.to_string());
+                    syncer.log(LogLevel::Error, wrapped.to_string());
                 }
             }
             "tspend" => {
-                if let Err(err) = self.syncer.handle_store_tspend(params_ref) {
+                if let Err(err) = syncer.handle_store_tspend(params_ref) {
                     let wrapped: AnyError = e!(Op::new("tspend"), err).into();
-                    self.syncer.log(LogLevel::Error, wrapped.to_string());
+                    syncer.log(LogLevel::Error, wrapped.to_string());
                 }
             }
             "mixmessage" => {
-                if let Err(err) = self.syncer.handle_mix_message(&self.ctx, params_ref) {
+                if let Err(err) = syncer.handle_mix_message(&self.ctx, params_ref) {
                     let wrapped: AnyError = e!(Op::new("mixmessage"), err).into();
-                    self.syncer.log(LogLevel::Error, wrapped.to_string());
+                    syncer.log(LogLevel::Error, wrapped.to_string());
                 }
             }
             _ => {}

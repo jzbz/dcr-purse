@@ -157,7 +157,7 @@ struct ClientInner {
     calls: Mutex<Option<HashMap<u32, Sender<CallOutcome>>>>,
     err_state: Mutex<ErrState>,
     done_rx: Receiver<()>,
-    closed_flag: AtomicBool,
+    closed_flag: Arc<AtomicBool>,
     notifier: Option<Arc<dyn Notifier>>,
     closer: SocketCloser,
     req_tx: Sender<WriteReq>,
@@ -381,7 +381,7 @@ pub fn dial(ctx: &Ctx, raw_url: &str, opts: DialOptions) -> Result<Arc<Client>, 
             done_tx: Some(done_tx),
         }),
         done_rx,
-        closed_flag: AtomicBool::new(false),
+        closed_flag: Arc::new(AtomicBool::new(false)),
         notifier: opts.notifier.clone(),
         closer,
         req_tx,
@@ -429,6 +429,8 @@ pub fn dial(ctx: &Ctx, raw_url: &str, opts: DialOptions) -> Result<Arc<Client>, 
         .map_err(|err| AnyError::new(format!("spawn writer thread: {err}")))?;
 
     // Reader thread.
+    let mut reader = reader;
+    reader.set_closed_flag(Arc::clone(&inner.closed_flag));
     let inner_r = Arc::clone(&inner);
     let reader_handle = thread::Builder::new()
         .name("wsrpc-reader".to_owned())
@@ -803,7 +805,7 @@ impl Client {
     /// and concurrently.
     pub fn close(&self) {
         let _ = self.inner.ctrl_tx.send(ControlCmd::CloseCode(CLOSE_NORMAL));
-        self.inner.closer.shutdown();
+        self.inner.set_err(AnyError::new("wsrpc: client closed"));
     }
 
     /// Closes the client and waits for the reader, writer, and notification

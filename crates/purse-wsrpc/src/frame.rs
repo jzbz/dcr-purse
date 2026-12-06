@@ -8,8 +8,9 @@
 
 use std::io::{self, Cursor, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use purse_errors::{AnyError, e};
 use rustls::ClientConnection;
@@ -231,13 +232,15 @@ impl TlsShared {
     }
 }
 
-/// Reader half of a plain TCP or TLS stream, with buffered reads and
-/// pre-buffered prefix preservation.
+/// Reader half of a plain TCP or TLS stream, with buffered reads,
+/// pre-buffered prefix preservation, and cross-platform close wakeups.
 pub(crate) enum TransportReader {
     Plain {
         tcp: TcpStream,
         buf: ReadBuf,
         raw_buf: Vec<u8>,
+        closed: Option<Arc<AtomicBool>>,
+        read_deadline: Option<Instant>,
     },
     Tls {
         shared: Arc<TlsShared>,
@@ -245,14 +248,72 @@ pub(crate) enum TransportReader {
         plain: ReadBuf,
         raw_buf: Vec<u8>,
         eof: bool,
+        closed: Option<Arc<AtomicBool>>,
+        read_deadline: Option<Instant>,
     },
 }
 
+#[cfg(windows)]
+const WINDOWS_READ_POLL: Duration = Duration::from_millis(50);
+
 impl TransportReader {
-    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+    /// Attaches the client's closed flag so blocking reads wake promptly on
+    /// close even on platforms (Windows/Winsock2) where cross-thread
+    /// `TcpStream::shutdown` may not interrupt an active `recv()`.
+    pub(crate) fn set_closed_flag(&mut self, flag: Arc<AtomicBool>) {
         match self {
-            Self::Plain { tcp, .. } => tcp.set_read_timeout(timeout),
-            Self::Tls { read_tcp, .. } => read_tcp.set_read_timeout(timeout),
+            Self::Plain { tcp, closed, .. } => {
+                *closed = Some(flag);
+                #[cfg(windows)]
+                let _ = tcp.set_read_timeout(Some(WINDOWS_READ_POLL));
+                #[cfg(not(windows))]
+                let _ = tcp;
+            }
+            Self::Tls {
+                read_tcp, closed, ..
+            } => {
+                *closed = Some(flag);
+                #[cfg(windows)]
+                let _ = read_tcp.set_read_timeout(Some(WINDOWS_READ_POLL));
+                #[cfg(not(windows))]
+                let _ = read_tcp;
+            }
+        }
+    }
+
+    pub(crate) fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+        match self {
+            Self::Plain {
+                tcp, read_deadline, ..
+            } => {
+                *read_deadline = deadline;
+                #[cfg(windows)]
+                {
+                    let slice = timeout.map_or(WINDOWS_READ_POLL, |d| d.min(WINDOWS_READ_POLL));
+                    tcp.set_read_timeout(Some(slice))
+                }
+                #[cfg(not(windows))]
+                {
+                    tcp.set_read_timeout(timeout)
+                }
+            }
+            Self::Tls {
+                read_tcp,
+                read_deadline,
+                ..
+            } => {
+                *read_deadline = deadline;
+                #[cfg(windows)]
+                {
+                    let slice = timeout.map_or(WINDOWS_READ_POLL, |d| d.min(WINDOWS_READ_POLL));
+                    read_tcp.set_read_timeout(Some(slice))
+                }
+                #[cfg(not(windows))]
+                {
+                    read_tcp.set_read_timeout(timeout)
+                }
+            }
         }
     }
 
@@ -271,32 +332,86 @@ impl TransportReader {
     }
 }
 
+fn handle_read_timeout(
+    err: io::Error,
+    closed: &Option<Arc<AtomicBool>>,
+    read_deadline: Option<Instant>,
+) -> Option<io::Error> {
+    if closed
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        return Some(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            ERR_ABNORMAL_EOF,
+        ));
+    }
+    if matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ) {
+        #[cfg(windows)]
+        {
+            if read_deadline.is_some_and(|d| Instant::now() >= d) {
+                return Some(err);
+            }
+            return None;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = read_deadline;
+            return Some(err);
+        }
+    }
+    Some(err)
+}
+
 impl Read for TransportReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
         }
         match self {
-            Self::Plain { tcp, buf, raw_buf } => {
+            Self::Plain {
+                tcp,
+                buf,
+                raw_buf,
+                closed,
+                read_deadline,
+            } => {
                 if !buf.is_empty() {
                     return Ok(buf.take_into(out));
                 }
-                if out.len() >= raw_buf.len() {
-                    return tcp.read(out);
-                }
                 loop {
-                    match tcp.read(raw_buf) {
-                        Ok(0) => return Ok(0),
-                        Ok(n) => {
+                    if closed
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            ERR_ABNORMAL_EOF,
+                        ));
+                    }
+                    let res = if out.len() >= raw_buf.len() {
+                        tcp.read(out)
+                    } else {
+                        tcp.read(raw_buf).map(|n| {
                             let take = out.len().min(n);
                             out[..take].copy_from_slice(&raw_buf[..take]);
                             if take < n {
                                 buf.extend(&raw_buf[take..n]);
                             }
-                            return Ok(take);
-                        }
+                            take
+                        })
+                    };
+                    match res {
+                        Ok(n) => return Ok(n),
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(err) => return Err(err),
+                        Err(err) => {
+                            if let Some(fatal) = handle_read_timeout(err, closed, *read_deadline) {
+                                return Err(fatal);
+                            }
+                        }
                     }
                 }
             }
@@ -306,6 +421,8 @@ impl Read for TransportReader {
                 plain,
                 raw_buf,
                 eof,
+                closed,
+                read_deadline,
             } => {
                 if !plain.is_empty() {
                     return Ok(plain.take_into(out));
@@ -314,6 +431,15 @@ impl Read for TransportReader {
                     return Ok(0);
                 }
                 loop {
+                    if closed
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            ERR_ABNORMAL_EOF,
+                        ));
+                    }
                     // Blocking socket read happens OUTSIDE `shared.conn` lock.
                     let n = match read_tcp.read(raw_buf) {
                         Ok(0) => {
@@ -322,7 +448,12 @@ impl Read for TransportReader {
                         }
                         Ok(n) => n,
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(err) => return Err(err),
+                        Err(err) => {
+                            if let Some(fatal) = handle_read_timeout(err, closed, *read_deadline) {
+                                return Err(fatal);
+                            }
+                            continue;
+                        }
                     };
 
                     let mut tmp = [0u8; 16 * 1024];
@@ -481,6 +612,8 @@ pub(crate) fn handshake(
             plain: ReadBuf::new(64 * 1024),
             raw_buf: vec![0u8; 64 * 1024],
             eof: false,
+            closed: None,
+            read_deadline: None,
         };
         let writer = TransportWriter {
             inner: TransportWriterInner::Tls { shared },
@@ -493,6 +626,8 @@ pub(crate) fn handshake(
                 tcp,
                 buf: ReadBuf::new(64 * 1024),
                 raw_buf: vec![0u8; 64 * 1024],
+                closed: None,
+                read_deadline: None,
             },
             TransportWriter {
                 inner: TransportWriterInner::Plain {

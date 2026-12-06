@@ -12,13 +12,12 @@ that hold it, the upstream tests ported, the owner decisions recorded
 during Phase 6 (OQ1–OQ9), the local and 4-platform CI runs cited, and what
 is left to later phases.
 
-*Pending project owner close on the terms under "Verdict" below: every
-milestone M2 exit clause, ADR-0014's Phase 6 performance clause, and all
-Phase 6 upstream tests are held by the tests and runs cited; promotion of
-`purse-wsrpc`, `purse-dcrd-client`, and `purse-rpcsync` to `pinned` in
-[PARITY.md](PARITY.md) is ready for owner decision on the 4-platform CI
-run cited; and what section 7 lists as carried stays carried to the phases
-named.*
+*Closed by the project owner on 2026-12-06, on the terms under "Verdict"
+below: every milestone M2 exit clause, ADR-0014's Phase 6 performance
+clause, and all Phase 6 upstream tests are held by the tests and runs
+cited; `purse-wsrpc`, `purse-dcrd-client`, and `purse-rpcsync` are
+promoted to `pinned` in [PARITY.md](PARITY.md); and what section 6 lists
+as carried stays carried to the phases named.*
 
 The code is `crates/purse-wsrpc`, `crates/purse-dcrd-client`,
 `crates/purse-rpcsync`, the lightweight `TSpend` cache and RPC-discovery
@@ -357,3 +356,15 @@ No Phase 6 question remains pending owner. Closing Phase 6 on these terms
 whether to promote `purse-wsrpc`, `purse-dcrd-client`, and `purse-rpcsync`
 to `pinned` in `docs/PARITY.md` on the 4-platform CI run cited — is the
 project owner's call.
+
+**Closed (project owner, 2026-12-06).** Phase 6 is closed on these terms:
+every clause of the brief's Phase 6 exit (milestone M2), ADR-0014's Phase 6
+performance clause, all Phase 6 upstream tests, and all nine Phase 6 owner
+decisions (OQ1–OQ9) are held by the tests and runs named above, in the
+local run of record (`1,209` workspace tests + `tools/mempool-dcroxide`,
+`tools/oracle`, `tools/pinmove`), live simnet and testnet3 M2 runs, and
+GitHub Actions run `47626470337` at `7342c97` (all 15 jobs green across
+Linux x86-64, Linux arm64, macOS, and Windows); `purse-wsrpc`,
+`purse-dcrd-client`, and `purse-rpcsync` are promoted to **`pinned`** in
+[PARITY.md](PARITY.md); and what section 6 lists as carried stays carried
+to the phases named.

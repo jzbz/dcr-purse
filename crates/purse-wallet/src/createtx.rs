@@ -824,9 +824,7 @@ impl Wallet {
                     .remove_unconfirmed(dbtx, details.record.msg_tx(), &h)
             })
             .map_err(|err| AnyError::from(e!(opf!("wallet.AbandonTransaction({hash})"), err)))?;
-        if let Some(sink) = self.notification_sink() {
-            sink.removed_transaction(hash);
-        }
+        self.notify_removed_transaction(hash);
         Ok(())
     }
 

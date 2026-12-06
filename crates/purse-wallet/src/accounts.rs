@@ -452,9 +452,7 @@ impl Wallet {
                 self.manager().account_properties(tx, account)
             })
             .map_err(wrap(OP))?;
-        if let Some(sink) = self.notification_sink() {
-            sink.account_properties(&props);
-        }
+        self.notify_account_properties(&props);
         Ok(())
     }
 
@@ -572,9 +570,7 @@ impl Wallet {
             int_res.map_err(wrap(OP))?;
         }
 
-        if let Some(sink) = self.notification_sink() {
-            sink.account_properties(&props);
-        }
+        self.notify_account_properties(&props);
         Ok(account)
     }
 
@@ -670,9 +666,7 @@ impl Wallet {
             n.load_tx_filter(ctx, false, std::slice::from_ref(&addr), &[])
                 .map_err(wrap(OP))?;
         }
-        if let Some(sink) = self.notification_sink() {
-            sink.account_properties(&props);
-        }
+        self.notify_account_properties(&props);
         Ok(addr.to_string())
     }
 
@@ -702,9 +696,7 @@ impl Wallet {
             n.load_tx_filter(ctx, false, std::slice::from_ref(&addr), &[])
                 .map_err(wrap(OP))?;
         }
-        if let Some(sink) = self.notification_sink() {
-            sink.account_properties(&props);
-        }
+        self.notify_account_properties(&props);
         Ok(addr.to_string())
     }
 

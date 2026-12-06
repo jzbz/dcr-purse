@@ -375,10 +375,8 @@ impl Wallet {
         // Go logs a failure to read the details and sends nothing. The
         // record was inserted above, so the details exist. The sink reads
         // this transaction, as Go's server reads `dbtx`.
-        if let Ok(Some(details)) = ts.unique_tx_details(dbtx, rec.hash(), None)
-            && let Some(sink) = self.notification_sink()
-        {
-            sink.unmined_transaction(&mut TxView::new(dbtx), &details);
+        if let Ok(Some(details)) = ts.unique_tx_details(dbtx, rec.hash(), None) {
+            self.notify_unmined_transaction(&mut TxView::new(dbtx), &details);
         }
 
         Ok(watch)

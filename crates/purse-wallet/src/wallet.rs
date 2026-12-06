@@ -28,7 +28,8 @@ use purse_udb::txstore::{TxStore, check_decoded};
 use crate::addresses::{Buffers, load_buffers};
 use crate::lock::{LockLog, LockState, Timeout};
 use crate::network::NetworkBackend;
-use crate::notify::NotificationSink;
+use crate::notifications::{NotificationLimits, NotificationServer, WalletView};
+use crate::notify::{NotificationSink, TxView};
 use crate::policies::{StakeSettings, load_stake_settings};
 
 /// The options [`Wallet::open`] takes from dcrwallet's `Config`
@@ -141,8 +142,9 @@ pub struct Wallet {
     /// ported yet, so the set stays empty; neither the sends of `createtx`
     /// nor `PublishTransaction` add to it, as in Go.
     recently_published: Mutex<HashSet<Hash>>,
-    /// The receiver of the notifications Go's `NotificationServer` sends
-    /// (OQ2 (a)); none until one is set.
+    /// Go's `NtfnServer` (`wallet/notifications.go`, ADR-0015 / D11).
+    ntfn_server: NotificationServer,
+    /// Optional test/recorder notification sink (OQ2 (a)); none until set.
     notification_sink: Mutex<Option<Arc<dyn NotificationSink>>>,
     /// Go's `addressBuffers` under `addressBuffersMu`. Taken after the
     /// store's write transaction wherever both are held (QK-0255).
@@ -377,6 +379,16 @@ impl Wallet {
             })
             .map_err(wrap(OP))?;
         let manager = Arc::new(manager);
+        let ntfn_server = NotificationServer::new(
+            WalletView {
+                store: Arc::clone(&store),
+                manager: Arc::clone(&manager),
+                tx_store: tx_store.clone(),
+                params: params.clone(),
+                gap_limit: cfg.gap_limit,
+            },
+            NotificationLimits::default(),
+        );
         Ok(Wallet {
             store,
             lock: Arc::new(LockState::new(Arc::clone(&manager))),
@@ -394,6 +406,7 @@ impl Wallet {
             network_backend: Mutex::new(None),
             locked_outpoints: Mutex::new(HashSet::new()),
             recently_published: Mutex::new(HashSet::new()),
+            ntfn_server,
             notification_sink: Mutex::new(None),
             address_buffers: Mutex::new(buffers),
             stake_settings: Mutex::new(stake_settings),
@@ -512,10 +525,16 @@ impl Wallet {
         *self.backend_slot() = n;
     }
 
+    /// Go's `Wallet.NtfnServer`: the wallet's [`NotificationServer`]
+    /// (ADR-0015 / D11).
+    pub fn ntfn_server(&self) -> &NotificationServer {
+        &self.ntfn_server
+    }
+
     /// Sets the receiver of the notifications the wallet sends (Go's
     /// `NotificationServer`, OQ2 (a)); `None` removes it. Without one,
-    /// nothing is sent, as Go's server sends nothing without subscribers.
-    /// See [`NotificationSink`] for when it is called.
+    /// nothing is sent to the sink (subscribers on [`Self::ntfn_server`] are
+    /// always notified). See [`NotificationSink`] for when it is called.
     pub fn set_notification_sink(&self, sink: Option<Arc<dyn NotificationSink>>) {
         *self
             .notification_sink
@@ -528,6 +547,37 @@ impl Wallet {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Dispatches an unmined-transaction notification to both
+    /// [`Self::ntfn_server`] and any installed [`NotificationSink`].
+    pub(crate) fn notify_unmined_transaction(
+        &self,
+        dbtx: &mut TxView<'_, '_>,
+        details: &purse_udb::txstore::TxDetails,
+    ) {
+        self.ntfn_server.notify_unmined_transaction(dbtx, details);
+        if let Some(sink) = self.notification_sink() {
+            sink.unmined_transaction(dbtx, details);
+        }
+    }
+
+    /// Dispatches a removed-transaction notification to both
+    /// [`Self::ntfn_server`] and any installed [`NotificationSink`].
+    pub(crate) fn notify_removed_transaction(&self, hash: &Hash) {
+        self.ntfn_server.notify_removed_transaction(*hash);
+        if let Some(sink) = self.notification_sink() {
+            sink.removed_transaction(hash);
+        }
+    }
+
+    /// Dispatches an account-properties notification to both
+    /// [`Self::ntfn_server`] and any installed [`NotificationSink`].
+    pub(crate) fn notify_account_properties(&self, props: &purse_udb::addrmgr::AccountProperties) {
+        self.ntfn_server.notify_account_properties(props);
+        if let Some(sink) = self.notification_sink() {
+            sink.account_properties(props);
+        }
     }
 
     /// Whether `hash` is in Go's `recentlyPublished` set.

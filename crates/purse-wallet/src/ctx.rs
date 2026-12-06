@@ -48,10 +48,21 @@ struct Node {
     state: Mutex<State>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct State {
     err: Option<AnyError>,
     children: Vec<Weak<Node>>,
+    callbacks: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl std::fmt::Debug for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("State")
+            .field("err", &self.err)
+            .field("children", &self.children.len())
+            .field("callbacks", &self.callbacks.len())
+            .finish()
+    }
 }
 
 impl Node {
@@ -60,18 +71,25 @@ impl Node {
     }
 
     /// Sets `err` unless the node is already done, then cancels the
-    /// children with it, outside this node's lock.
+    /// children and invokes registered `after_func` callbacks outside this
+    /// node's lock.
     fn cancel(&self, err: &AnyError) {
-        let children = {
+        let (children, callbacks) = {
             let mut st = self.lock();
             if st.err.is_some() {
                 return;
             }
             st.err = Some(err.clone());
-            std::mem::take(&mut st.children)
+            (
+                std::mem::take(&mut st.children),
+                std::mem::take(&mut st.callbacks),
+            )
         };
         for child in children.iter().filter_map(Weak::upgrade) {
             child.cancel(err);
+        }
+        for cb in callbacks {
+            cb();
         }
     }
 }
@@ -113,6 +131,28 @@ impl Ctx {
     /// Whether the context has been cancelled (Go's `ctx.Err() != nil`).
     pub fn is_done(&self) -> bool {
         self.node.as_ref().is_some_and(|n| n.lock().err.is_some())
+    }
+
+    /// Registers `f` to run synchronously when this context is cancelled
+    /// (Go's `context.AfterFunc`, without spawning a thread). If the context
+    /// is already cancelled, `f` runs immediately before returning; for
+    /// [`Ctx::background()`], `f` is never called and dropped immediately.
+    pub fn after_func<F: FnOnce() + Send + 'static>(&self, f: F) {
+        let Some(node) = &self.node else {
+            return;
+        };
+        let run_now = {
+            let mut st = node.lock();
+            if st.err.is_some() {
+                true
+            } else {
+                st.callbacks.push(Box::new(f));
+                return;
+            }
+        };
+        if run_now {
+            f();
+        }
     }
 }
 

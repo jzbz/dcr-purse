@@ -19,8 +19,9 @@ use dcroxide_wire::{BlockHeader, MsgTx, OutPoint};
 use purse_dcrutil::Amount;
 use purse_errors::{AnyError, Kind, Op, e};
 use purse_store::Hash32;
+use purse_udb::Manager;
 use purse_udb::addrmgr::StoreRead;
-use purse_udb::txstore::{DebitRecord, TxDetails, TxRead};
+use purse_udb::txstore::{DebitRecord, TxDetails, TxRead, TxStore};
 
 use crate::chain_read::BlockIdentifier;
 use crate::maturity::{coinbase_matured, confirms};
@@ -237,7 +238,9 @@ fn recv_category(details: &TxDetails, sync_height: i32, params: &Params) -> Cred
 
 fn lookup_input_account<R: TxRead + StoreRead + ?Sized>(
     r: &mut R,
-    w: &Wallet,
+    tx_store: &TxStore,
+    manager: &Manager,
+    params: &Params,
     details: &TxDetails,
     deb: &DebitRecord,
 ) -> u32 {
@@ -245,34 +248,34 @@ fn lookup_input_account<R: TxRead + StoreRead + ?Sized>(
         return 0;
     };
     let prev_op = &tx_in.previous_out_point;
-    let Ok(prev) = w.tx_store().tx_details(r, &Hash32(prev_op.hash.0)) else {
+    let Ok(prev) = tx_store.tx_details(r, &Hash32(prev_op.hash.0)) else {
         return 0;
     };
     let Some(prev_out) = prev.record.msg_tx().tx_out.get(prev_op.index as usize) else {
         return 0;
     };
-    let (_, addrs) =
-        stdscript::extract_addrs(prev_out.version, &prev_out.pk_script, w.chain_params());
+    let (_, addrs) = stdscript::extract_addrs(prev_out.version, &prev_out.pk_script, params);
     let Some(first) = addrs.first() else {
         return 0;
     };
-    w.manager().addr_account(r, first).unwrap_or(0)
+    manager.addr_account(r, first).unwrap_or(0)
 }
 
 fn lookup_output_chain<R: StoreRead + ?Sized>(
     r: &mut R,
-    w: &Wallet,
+    manager: &Manager,
+    params: &Params,
     details: &TxDetails,
     cred_index: u32,
 ) -> (u32, bool, Option<Address>, i64, Vec<u8>) {
     let Some(output) = details.record.msg_tx().tx_out.get(cred_index as usize) else {
         return (0, false, None, 0, Vec::new());
     };
-    let (_, addrs) = stdscript::extract_addrs(output.version, &output.pk_script, w.chain_params());
+    let (_, addrs) = stdscript::extract_addrs(output.version, &output.pk_script, params);
     let Some(first) = addrs.first() else {
         return (0, false, None, 0, Vec::new());
     };
-    let Ok(ma) = w.manager().address(r, first) else {
+    let Ok(ma) = manager.address(r, first) else {
         return (0, false, None, 0, Vec::new());
     };
     (
@@ -288,6 +291,18 @@ fn lookup_output_chain<R: StoreRead + ?Sized>(
 pub(crate) fn make_tx_summary<R: TxRead + StoreRead + ?Sized>(
     r: &mut R,
     w: &Wallet,
+    details: &TxDetails,
+) -> TransactionSummary {
+    make_tx_summary_with_parts(r, w.tx_store(), w.manager(), w.chain_params(), details)
+}
+
+/// Go's `makeTxSummary` over explicit store/manager/params handles (shared
+/// between [`Wallet`] query methods and [`crate::NotificationServer`]).
+pub(crate) fn make_tx_summary_with_parts<R: TxRead + StoreRead + ?Sized>(
+    r: &mut R,
+    tx_store: &TxStore,
+    manager: &Manager,
+    params: &Params,
     details: &TxDetails,
 ) -> TransactionSummary {
     let msg_tx = details.record.msg_tx();
@@ -311,7 +326,7 @@ pub(crate) fn make_tx_summary<R: TxRead + StoreRead + ?Sized>(
     for d in &details.debits {
         inputs.push(TransactionSummaryInput {
             index: d.index,
-            previous_account: lookup_input_account(r, w, details, d),
+            previous_account: lookup_input_account(r, tx_store, manager, params, details, d),
             previous_amount: Amount(d.amount),
         });
     }
@@ -328,7 +343,7 @@ pub(crate) fn make_tx_summary<R: TxRead + StoreRead + ?Sized>(
             continue;
         }
         let (account, internal, address, amount, output_script) =
-            lookup_output_chain(r, w, details, details.credits[cred_idx].index);
+            lookup_output_chain(r, manager, params, details, details.credits[cred_idx].index);
         outputs.push(TransactionSummaryOutput {
             index: i_u32,
             account,

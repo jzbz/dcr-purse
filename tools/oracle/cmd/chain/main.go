@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"decred.org/dcrwallet/v5/deployments"
@@ -308,6 +309,7 @@ func main() {
 		"wallet.p2.policies":                dispatch("wallet.p2.policies"),
 		"wallet.p2.locators_and_blockinfo":  dispatch("wallet.p2.locators_and_blockinfo"),
 		"wallet.p2.accounts":                dispatch("wallet.p2.accounts"),
+		"wallet.p4.notifications":           dispatch("wallet.p4.notifications"),
 	})
 }
 
@@ -896,6 +898,339 @@ func handle(ctx context.Context, cmd string, raw json.RawMessage) (any, error) {
 			"addr_after":             addrAfter.String(),
 			"voting_xpriv":           vxpriv.String(),
 			"bad_seed_err":           formatErr(badSeedErr),
+		}, nil
+
+	case "wallet.p4.notifications":
+		var req struct {
+			Net             string   `json:"net"`
+			GapLimit        uint32   `json:"gap_limit"`
+			AccountGapLimit int      `json:"account_gap_limit"`
+			Seed            string   `json:"seed"`
+			Headers         []string `json:"headers"`
+			TxInvalidated   string   `json:"tx_invalidated"`
+			TxValid         string   `json:"tx_valid"`
+			TxUnmined       string   `json:"tx_unmined"`
+			TxUnknown       string   `json:"tx_unknown"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		params, err := paramsByName(req.Net)
+		if err != nil {
+			return nil, err
+		}
+		dir, err := os.MkdirTemp("", "purse-p4-oracle-*")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(dir)
+		dbPath := filepath.Join(dir, "wallet.db")
+		seed, err := hex.DecodeString(req.Seed)
+		if err != nil {
+			return nil, err
+		}
+		decodeTx := func(hexStr string) (*wire.MsgTx, error) {
+			b, err := hex.DecodeString(hexStr)
+			if err != nil {
+				return nil, err
+			}
+			var t wire.MsgTx
+			if err := t.FromBytes(b); err != nil {
+				return nil, err
+			}
+			return &t, nil
+		}
+		txInv, err := decodeTx(req.TxInvalidated)
+		if err != nil {
+			return nil, err
+		}
+		txVal, err := decodeTx(req.TxValid)
+		if err != nil {
+			return nil, err
+		}
+		txUnm, err := decodeTx(req.TxUnmined)
+		if err != nil {
+			return nil, err
+		}
+		txUnkHash, err := chainhash.NewHashFromStr(req.TxUnknown)
+		if err != nil {
+			return nil, err
+		}
+		var headers []*wire.BlockHeader
+		for _, hx := range req.Headers {
+			hb, err := hex.DecodeString(hx)
+			if err != nil {
+				return nil, err
+			}
+			var hdr wire.BlockHeader
+			if err := hdr.FromBytes(hb); err != nil {
+				return nil, err
+			}
+			headers = append(headers, &hdr)
+		}
+		emptyCF, err := gcs.NewFilterV2(blockcf2.B, blockcf2.M, [16]byte{}, nil)
+		if err != nil {
+			return nil, err
+		}
+
+		// Initialize DB, extend chain, and seed the two mined txs before opening Wallet.
+		pubPass := []byte(wallet.InsecurePubPassphrase)
+		rawDB, err := walletdb.Create("bdb", dbPath)
+		if err != nil {
+			return nil, err
+		}
+		if err := udb.Initialize(ctx, rawDB, params, seed, pubPass, []byte("private")); err != nil {
+			_ = rawDB.Close()
+			return nil, err
+		}
+		_, txStore, err := udb.Open(ctx, rawDB, params, pubPass)
+		if err != nil {
+			_ = rawDB.Close()
+			return nil, err
+		}
+		if err := walletdb.Update(ctx, rawDB, func(dbtx walletdb.ReadWriteTx) error {
+			ns := dbtx.ReadWriteBucket([]byte("wtxmgr"))
+			for _, hdr := range headers {
+				bh := hdr.BlockHash()
+				if err := txStore.ExtendMainChain(ns, hdr, &bh, emptyCF); err != nil {
+					return err
+				}
+			}
+			b3 := headers[2] // height 3
+			b3Hash := b3.BlockHash()
+			b3Meta := &udb.BlockMeta{Block: udb.Block{Hash: b3Hash, Height: int32(b3.Height)}, Time: b3.Timestamp, VoteBits: b3.VoteBits}
+			rInv, err := udb.NewTxRecordFromMsgTx(txInv, time.Unix(1000, 0))
+			if err != nil {
+				return err
+			}
+			if err := txStore.InsertMinedTx(dbtx, rInv, &b3Hash); err != nil {
+				return err
+			}
+			if err := txStore.AddCredit(dbtx, rInv, b3Meta, 0, false, 0); err != nil {
+				return err
+			}
+
+			b5 := headers[4] // height 5
+			b5Hash := b5.BlockHash()
+			b5Meta := &udb.BlockMeta{Block: udb.Block{Hash: b5Hash, Height: int32(b5.Height)}, Time: b5.Timestamp, VoteBits: b5.VoteBits}
+			rVal, err := udb.NewTxRecordFromMsgTx(txVal, time.Unix(1100, 0))
+			if err != nil {
+				return err
+			}
+			if err := txStore.InsertMinedTx(dbtx, rVal, &b5Hash); err != nil {
+				return err
+			}
+			if err := txStore.AddCredit(dbtx, rVal, b5Meta, 0, false, 0); err != nil {
+				return err
+			}
+			return nil
+		}); err != nil {
+			_ = rawDB.Close()
+			return nil, err
+		}
+		if err := rawDB.Close(); err != nil {
+			return nil, err
+		}
+
+		wdb, err := wallet.OpenDB("bdb", dbPath)
+		if err != nil {
+			return nil, err
+		}
+		defer wdb.Close()
+		w, err := wallet.Open(ctx, &wallet.Config{
+			DB:              wdb,
+			PubPassphrase:   pubPass,
+			Params:          params,
+			GapLimit:        req.GapLimit,
+			AccountGapLimit: req.AccountGapLimit,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := w.Unlock(ctx, []byte("private"), nil); err != nil {
+			return nil, err
+		}
+
+		// Subscribe to all notification streams and drain asynchronously so Go's
+		// unbuffered rendezvous channels never block the script.
+		txClient := w.NtfnServer.TransactionNotifications()
+		acctClient := w.NtfnServer.AccountNotifications()
+		remClient := w.NtfnServer.RemovedTransactionNotifications()
+		confCtx, confCancel := context.WithCancel(ctx)
+		defer confCancel()
+		confClient := w.NtfnServer.ConfirmationNotifications(confCtx)
+
+		var acctEvents []map[string]any
+		acctDone := make(chan struct{})
+		go func() {
+			defer close(acctDone)
+			for n := range acctClient.C {
+				acctEvents = append(acctEvents, map[string]any{
+					"account": n.AccountNumber,
+					"name":    n.AccountName,
+					"ext_cnt": n.ExternalKeyCount,
+					"int_cnt": n.InternalKeyCount,
+					"imp_cnt": n.ImportedKeyCount,
+				})
+			}
+		}()
+
+		var txEvents []map[string]any
+		txDone := make(chan struct{})
+		go func() {
+			defer close(txDone)
+			for n := range txClient.C {
+				unmined := make([]any, 0, len(n.UnminedTransactions))
+				for _, s := range n.UnminedTransactions {
+					ins := make([]any, 0, len(s.MyInputs))
+					for _, in := range s.MyInputs {
+						ins = append(ins, map[string]any{
+							"index":        in.Index,
+							"prev_account": in.PreviousAccount,
+							"prev_amount":  int64(in.PreviousAmount),
+						})
+					}
+					outs := make([]any, 0, len(s.MyOutputs))
+					for _, o := range s.MyOutputs {
+						addr := ""
+						if o.Address != nil {
+							addr = o.Address.String()
+						}
+						outs = append(outs, map[string]any{
+							"index":    o.Index,
+							"account":  o.Account,
+							"internal": o.Internal,
+							"amount":   int64(o.Amount),
+							"address":  addr,
+							"script":   hex.EncodeToString(o.OutputScript),
+						})
+					}
+					unmined = append(unmined, map[string]any{
+						"hash":    s.Hash.String(),
+						"tx":      hex.EncodeToString(s.Transaction),
+						"inputs":  ins,
+						"outputs": outs,
+						"fee":     int64(s.Fee),
+						"type":    int(s.Type),
+					})
+				}
+				uhashes := make([]string, 0, len(n.UnminedTransactionHashes))
+				for _, h := range n.UnminedTransactionHashes {
+					uhashes = append(uhashes, h.String())
+				}
+				sort.Strings(uhashes)
+				bals := append([]wallet.AccountBalance(nil), n.NewBalances...)
+				sort.Slice(bals, func(i, j int) bool { return bals[i].Account < bals[j].Account })
+				balOut := make([]any, 0, len(bals))
+				for _, b := range bals {
+					balOut = append(balOut, map[string]any{
+						"account": b.Account,
+						"total":   int64(b.TotalBalance),
+					})
+				}
+				txEvents = append(txEvents, map[string]any{
+					"unmined":        unmined,
+					"unmined_hashes": uhashes,
+					"new_balances":   balOut,
+				})
+			}
+		}()
+
+		var remEvents []string
+		remDone := make(chan struct{})
+		go func() {
+			defer close(remDone)
+			for n := range remClient.C {
+				remEvents = append(remEvents, n.TxHash.String())
+			}
+		}()
+
+		// 1. Account notifications: NextAccount + RenameAccount.
+		acct1, err := w.NextAccount(ctx, "acct1")
+		if err != nil {
+			return nil, err
+		}
+		if err := w.RenameAccount(ctx, acct1, "savings"); err != nil {
+			return nil, err
+		}
+
+		// Issue addresses so the wallet owns the outputs of req.TxUnmined / mined txs.
+		if _, err := w.NewExternalAddress(ctx, 0, wallet.WithGapPolicyError()); err != nil {
+			return nil, err
+		}
+		if _, err := w.NewExternalAddress(ctx, acct1, wallet.WithGapPolicyError()); err != nil {
+			return nil, err
+		}
+
+		// 2. AddTransaction (unmined multi-account tx -> TransactionNotifications with NewBalances).
+		if err := w.AddTransaction(ctx, txUnm, nil); err != nil {
+			return nil, err
+		}
+
+		// 4. ConfirmationNotifications: Watch [unknown, invalidated, valid, unmined] with stopAfter=2.
+		hInv := txInv.TxHash()
+		hVal := txVal.TxHash()
+		hUnm := txUnm.TxHash()
+		var confWatch1 []map[string]any
+		var confWatch2 []map[string]any
+		go func() {
+			confClient.Watch([]*chainhash.Hash{txUnkHash, &hInv, &hVal, &hUnm}, 2)
+		}()
+		r1, err := confClient.Recv()
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range r1 {
+			var bh any
+			if c.BlockHash != nil {
+				bh = c.BlockHash.String()
+			}
+			confWatch1 = append(confWatch1, map[string]any{
+				"tx_hash":       c.TxHash.String(),
+				"confirmations": c.Confirmations,
+				"block_hash":    bh,
+				"block_height":  c.BlockHeight,
+			})
+		}
+
+		// 5. AbandonTransaction -> RemovedTransactionNotifications, then re-watch abandoned tx.
+		if err := w.AbandonTransaction(ctx, &hUnm); err != nil {
+			return nil, err
+		}
+		go func() {
+			confClient.Watch([]*chainhash.Hash{&hUnm}, 2)
+		}()
+		r2, err := confClient.Recv()
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range r2 {
+			var bh any
+			if c.BlockHash != nil {
+				bh = c.BlockHash.String()
+			}
+			confWatch2 = append(confWatch2, map[string]any{
+				"tx_hash":       c.TxHash.String(),
+				"confirmations": c.Confirmations,
+				"block_hash":    bh,
+				"block_height":  c.BlockHeight,
+			})
+		}
+
+		confCancel()
+		txClient.Done()
+		acctClient.Done()
+		remClient.Done()
+		<-txDone
+		<-acctDone
+		<-remDone
+
+		return map[string]any{
+			"account_events": acctEvents,
+			"tx_events":      txEvents,
+			"removed_events": remEvents,
+			"conf_watch_1":   confWatch1,
+			"conf_watch_2":   confWatch2,
 		}, nil
 
 	default:

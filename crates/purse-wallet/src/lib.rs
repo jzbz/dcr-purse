@@ -478,6 +478,7 @@ pub mod maturity;
 mod message;
 mod multisig;
 mod network;
+mod notifications;
 mod notify;
 mod policies;
 mod queries;
@@ -515,6 +516,15 @@ pub use multisig::{
 pub use network::{
     AgendaInfo, DeploymentsQuerier, ERR_OFFLINE_NETWORK_BACKEND, FilterProof, MixMessage,
     NetworkBackend, OfflineNetworkBackend, RescanSave,
+};
+pub use notifications::{
+    AccountBalance, AccountNotification, AccountNotificationsClient, ConfirmationBatch,
+    ConfirmationNotification, ConfirmationNotificationsClient, DEFAULT_CLIENT_QUEUE_CAP_BYTES,
+    DEFAULT_GLOBAL_QUEUE_BUDGET_BYTES, MainTipChangedNotification,
+    MainTipChangedNotificationsClient, NotificationItem, NotificationLimits, NotificationServer,
+    OverflowReason, RecvError, RemovedTransactionNotification,
+    RemovedTransactionNotificationsClient, TransactionNotifications,
+    TransactionNotificationsClient,
 };
 pub use notify::{Notification, NotificationSink, RecordingSink, TxView};
 pub use policies::{TreasuryKeyPolicy, VoteBits, current_agendas, vote_version};

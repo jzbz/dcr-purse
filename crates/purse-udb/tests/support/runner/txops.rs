@@ -153,7 +153,7 @@ pub(super) fn outpoint_value(op: &OutPoint) -> Value {
 }
 
 /// Go's `creditValue`.
-fn credit_value(c: &Credit) -> Value {
+pub(super) fn credit_value(c: &Credit) -> Value {
     json!({
         "outpoint": outpoint_value(&c.outpoint),
         "block": meta_value(&c.block),
@@ -183,7 +183,7 @@ fn multisig_value(m: &MultisigOut) -> Value {
 }
 
 /// Go's `balancesValue`.
-fn balances_value(b: &Balances) -> Value {
+pub(super) fn balances_value(b: &Balances) -> Value {
     json!({
         "account": b.account,
         "immaturecoinbaserewards": b.immature_coinbase_rewards,
@@ -220,7 +220,7 @@ enum MetaRef {
 impl Runner {
     /// Go's `hashRef`: 64 hex digits in display order, a transaction label
     /// or a block label.
-    fn hash_ref(&self, v: &Value, what: &str) -> Result<Hash32, String> {
+    pub(super) fn hash_ref(&self, v: &Value, what: &str) -> Result<Hash32, String> {
         let s = v
             .as_str()
             .ok_or_else(|| fault(format!("{what} must be a string")))?;

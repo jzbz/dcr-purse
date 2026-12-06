@@ -921,6 +921,7 @@ dependencies = [
  "dcroxide-dcrjson",
  "dcroxide-gcs",
  "dcroxide-stake",
+ "dcroxide-standalone",
  "dcroxide-txscript",
  "dcroxide-wire",
  "purse-chain",

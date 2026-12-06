@@ -37,6 +37,9 @@ dcroxide-gcs.workspace = true
 # transaction version a treasury add is given (`TX_VERSION_TREASURY`).
 # Without the `storage` feature, as purse-udb takes it (ADR-0006 rule 5).
 dcroxide-stake.workspace = true
+# `is_coin_base_tx` for `is_either_coinbase_tx` (TransactionType, OutputInfo,
+# ListTransactions). Already in the graph through purse-chain and purse-udb.
+dcroxide-standalone.workspace = true
 # Addresses (`stdaddr`) for `LoadTxFilter`, and `stdscript.ExtractAddrs`
 # for `LockedOutpoints`' account filter and the unmined record path,
 # with the multisig signature script helpers it reads, and `hash160` for

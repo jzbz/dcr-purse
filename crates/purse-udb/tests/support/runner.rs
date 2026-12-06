@@ -90,6 +90,7 @@ use purse_udb::txstore::{TxRecord, TxStore};
 pub mod auxops;
 pub mod groups;
 pub mod msops;
+pub mod queryops;
 pub mod sendops;
 pub mod signops;
 pub mod splitops;
@@ -294,6 +295,31 @@ pub const SUPPORTED: &[&str] = &[
     "wallet.prepare_redeem_multisig_out_tx_output",
     "wallet.backend_fail_filter_load",
     "wallet.individual_split",
+    "wallet.accounts",
+    "wallet.account_balance",
+    "wallet.account_balances",
+    "wallet.tx_block",
+    "wallet.tx_confirms",
+    "wallet.transaction_summary",
+    "wallet.get_transactions",
+    "wallet.get_transactions_by_hashes",
+    "wallet.list_since_block",
+    "wallet.list_transactions",
+    "wallet.list_all_transactions",
+    "wallet.list_address_transactions",
+    "wallet.list_transaction_details",
+    "wallet.spender",
+    "wallet.unmined_transactions",
+    "wallet.sorted_active_payment_addresses",
+    "wallet.total_received_for_accounts",
+    "wallet.total_received_for_addr",
+    "wallet.output_info",
+    "wallet.unspent_output",
+    "wallet.list_unspent",
+    "wallet.get_ticket_info",
+    "wallet.get_tickets",
+    "wallet.for_unspent_unexpired_tickets",
+    "wallet.stake_info",
 ];
 
 /// The `@exporter` meta of this runner's exports.
@@ -1262,6 +1288,7 @@ impl Runner {
             other if sendops::handles(other) => self.send_ops(&a)?,
             other if msops::handles(other) => self.multisig_op(&a)?,
             other if splitops::handles(other) => self.split_op(&a)?,
+            other if queryops::handles(other) => self.query_op(&a)?,
             other if walletops::handles(other) => self.wallet_op(&a)?,
             other => {
                 return Err(fault(format!(

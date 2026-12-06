@@ -296,7 +296,7 @@ use support::splitgen::{
 };
 use support::sweep::{
     Entities, IMPORTED, Kind, SHAPES, check_entities, check_run, entities, mined_double_spends,
-    missing_definition, multisig_rollbacks, sweep, ticket_states,
+    missing_definition, multisig_rollbacks, sweep, ticket_states, wallet_sweep,
 };
 use support::txgen::{
     CMS_OPS, CREDIT_OPS, SELECT_OPS, TX_OPS, generate_txstore, generate_txstore_cms,
@@ -8626,4 +8626,176 @@ fn extend_count_is_plain_extends() {
         return;
     };
     differential(&mut o, "extend count", &counted);
+}
+
+/// Every Phase 3 wallet shape (`42-shape-accounts` .. `59-shape-combined-testnet3`)
+/// followed by its `wallet`-level query sweep (`sweep::wallet_sweep`, Phase 5
+/// Slice P3) through the live differential against Go `dcrwallet`: every
+/// `wallet.*` query result, error, and final export must match Go byte-for-byte.
+#[test]
+fn wallet_shape_sweep_matches_go() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let corpus: BTreeMap<String, Value> = corpus().into_iter().collect();
+    let (mut shape_ops, mut query_ops, mut long_chain_ticket_checks) = (0usize, 0usize, 0usize);
+    for shape in SHAPES {
+        let script = &corpus[shape.script];
+        let n = script["ops"].as_array().expect("ops").len();
+        let dir = scratch("wallet-shape");
+        let rust = runner::run(script, &dir).unwrap_or_else(|e| panic!("{}: {e}", shape.script));
+        let _ = std::fs::remove_dir_all(&dir);
+        let swept = wallet_sweep(script, &rust.export);
+        let total = swept["ops"].as_array().expect("ops").len();
+        let go = differential(&mut o, &format!("{} wallet-swept", shape.script), &swept);
+        assert_eq!(go.len(), total, "{}: Go's record count", shape.script);
+        let reads = &go[n..];
+        let errs = |op: &str| {
+            reads
+                .iter()
+                .filter(|r| r["op"] == op && r.get("err").is_some())
+                .count()
+        };
+        for op in [
+            "wallet.open",
+            "wallet.close",
+            "wallet.accounts",
+            "wallet.account_balance",
+            "wallet.account_balances",
+            "wallet.tx_block",
+            "wallet.tx_confirms",
+            "wallet.transaction_summary",
+            "wallet.get_transactions",
+            "wallet.get_transactions_by_hashes",
+            "wallet.list_since_block",
+            "wallet.list_transactions",
+            "wallet.list_all_transactions",
+            "wallet.list_address_transactions",
+            "wallet.list_transaction_details",
+            "wallet.unmined_transactions",
+            "wallet.sorted_active_payment_addresses",
+            "wallet.total_received_for_accounts",
+            "wallet.total_received_for_addr",
+            "wallet.list_unspent",
+            "wallet.get_tickets",
+            "wallet.for_unspent_unexpired_tickets",
+            "wallet.stake_info",
+        ] {
+            assert_eq!(errs(op), 0, "{}: {op} failed", shape.script);
+        }
+        long_chain_ticket_checks += reads
+            .iter()
+            .filter(|r| r["op"] == "wallet.for_unspent_unexpired_tickets")
+            .count();
+        eprintln!(
+            "{}: {n} shape ops + {} wallet query ops equal",
+            shape.script,
+            total - n
+        );
+        shape_ops += n;
+        query_ops += total - n;
+    }
+    assert!(
+        long_chain_ticket_checks >= 4,
+        "expected for_unspent_unexpired_tickets on all 4 long-chain ticket/combined shapes, got {long_chain_ticket_checks}"
+    );
+    eprintln!(
+        "{} shapes: {shape_ops} shape ops + {query_ops} wallet query ops equal ({long_chain_ticket_checks} long-chain ticket scans)",
+        SHAPES.len()
+    );
+}
+
+/// Pinning test for OQ7 (a) / QK-0198: on a short chain where
+/// `tip - ticket_expiry - ticket_maturity + 8 < 0`, Go's
+/// `ForUnspentUnexpiredTickets` passes a negative start height to
+/// `RangeTransactions(start, -1)` (walking backward from the tip and visiting
+/// unmined tickets first / in reverse block order), whereas dcr-purse clamps
+/// `start_block_num` to `0` and walks forward across mined blocks only.
+#[test]
+fn for_unspent_unexpired_tickets_clamps_where_go_walks_backward() {
+    let Some(mut o) = oracle_or_skip("oprunner") else {
+        return;
+    };
+    let script = json!({
+        "format": "purse-opscript 1",
+        "name": "OQ7 (a) / QK-0198 short-chain ForUnspentUnexpiredTickets",
+        "setup": {
+            "network": "simnet",
+            "seed": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+            "pubpass": "public",
+            "privpass": "private",
+            "rand": "0707070707070707070707070707070707070707070707070707070707070707",
+            "clock": 1_794_990_000_i64
+        },
+        "ops": [
+            {"op": "mgr.unlock", "pass": "private"},
+            {"op": "mgr.sync_account_to_addr_index", "account": 0, "index": 5, "branch": 0},
+            {"op": "store.extend_main_chain", "count": 2},
+            {"op": "store.extend_main_chain", "label": "b3"},
+            {"op": "store.extend_main_chain", "count": 6},
+            {"op": "store.extend_main_chain", "label": "b10"},
+            {"op": "store.extend_main_chain", "count": 10},
+            {
+                "op": "tx.build",
+                "label": "t1",
+                "inputs": [{"prev": {"tx": "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1", "index": 0}, "value": 100_100}],
+                "outputs": [
+                    {"value": 100_000, "pay": {"acct": 0, "branch": 0, "index": 0}, "tag": "sstx"},
+                    {"value": 0, "commitment": {"pay": {"acct": 0, "branch": 0, "index": 1}, "amount": 100_100}},
+                    {"value": 0, "pay": {"acct": 0, "branch": 0, "index": 2}, "tag": "sstxchange"}
+                ]
+            },
+            {
+                "op": "tx.build",
+                "label": "t2",
+                "inputs": [{"prev": {"tx": "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2", "index": 0}, "value": 100_600}],
+                "outputs": [
+                    {"value": 100_500, "pay": {"acct": 0, "branch": 0, "index": 3}, "tag": "sstx"},
+                    {"value": 0, "commitment": {"pay": {"acct": 0, "branch": 0, "index": 4}, "amount": 100_600}},
+                    {"value": 0, "pay": {"acct": 0, "branch": 0, "index": 5}, "tag": "sstxchange"}
+                ]
+            },
+            {"op": "store.insert_mined_tx", "tx": "t1", "block": "b3"},
+            {"op": "store.add_credit", "tx": "t1", "block": "b3", "index": 0, "account": 0},
+            {"op": "store.insert_mined_tx", "tx": "t2", "block": "b10"},
+            {"op": "store.add_credit", "tx": "t2", "block": "b10", "index": 0, "account": 0},
+            {"op": "wallet.open"},
+            {"op": "wallet.for_unspent_unexpired_tickets"},
+            {"op": "wallet.close"}
+        ]
+    });
+
+    let dir = scratch("oq7-short-chain");
+    let rust = runner::run(&script, &dir).expect("rust run");
+    let _ = std::fs::remove_dir_all(&dir);
+    let go_dir = scratch("oq7-short-chain-go");
+    let (go_results, _go_export) = go_run(&mut o, &script, &go_dir);
+    let _ = std::fs::remove_dir_all(&go_dir);
+
+    let idx = rust.results.len() - 2;
+    assert_eq!(
+        rust.results[idx]["op"],
+        "wallet.for_unspent_unexpired_tickets"
+    );
+    assert_eq!(
+        go_results[idx]["op"],
+        "wallet.for_unspent_unexpired_tickets"
+    );
+
+    let t1_hash = rust.results[7]["ok"]["hash"].as_str().expect("t1 hash");
+    let t2_hash = rust.results[8]["ok"]["hash"].as_str().expect("t2 hash");
+
+    // dcr-purse clamps startBlockNum to 0 and walks forward: [t1 (height 3), t2 (height 10)].
+    assert_eq!(
+        rust.results[idx]["ok"],
+        json!([t1_hash, t2_hash]),
+        "dcr-purse must walk forward from clamped start 0"
+    );
+    // Go passes negative startBlockNum (20 - 384 - 16 + 8 = -372) to RangeTransactions(-372, -1),
+    // which returns nothing when end == -1 and begin < -1 (Go's rangeTransactions stops immediately).
+    assert_ne!(
+        go_results[idx]["ok"], rust.results[idx]["ok"],
+        "Go QK-0198 diverges from dcr-purse OQ7 (a) fix on short chain: go={:?}",
+        go_results[idx]["ok"]
+    );
 }

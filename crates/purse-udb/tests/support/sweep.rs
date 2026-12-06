@@ -1035,6 +1035,158 @@ pub fn sweep(script: &Value, export: &str) -> Value {
     s
 }
 
+/// The `wallet`-level query sweep (Phase 5 Slice P3) over `en` on `network`,
+/// wrapped in `wallet.open` .. `wallet.close`.
+pub fn wallet_sweep_ops(network: &str, en: &Entities) -> Vec<Value> {
+    let (maturity, expiry) = ticket_params(network);
+    let mut ops = vec![
+        json!({"op": "wallet.open"}),
+        json!({"op": "wallet.accounts"}),
+    ];
+
+    let mut balance_accounts: BTreeSet<u32> = en.credit_accounts.clone();
+    balance_accounts.insert(0);
+    if let Some((n, _)) = en.accounts.last() {
+        balance_accounts.insert(*n);
+    }
+    for minconf in MINCONFS {
+        ops.push(json!({"op": "wallet.account_balances", "minconf": minconf}));
+        ops.push(json!({"op": "wallet.total_received_for_accounts", "minconf": minconf}));
+        for n in &balance_accounts {
+            ops.push(json!({"op": "wallet.account_balance", "account": n, "minconf": minconf}));
+        }
+    }
+
+    ops.push(json!({"op": "wallet.sorted_active_payment_addresses"}));
+    for (addr, _) in en.addresses.iter().take(16) {
+        ops.push(json!({"op": "wallet.total_received_for_addr", "addr": addr, "minconf": 0}));
+        ops.push(json!({"op": "wallet.total_received_for_addr", "addr": addr, "minconf": 1}));
+    }
+    let pk_hashes: Vec<&str> = en
+        .addresses
+        .iter()
+        .map(|(_, id)| id.as_str())
+        .filter(|id| id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .take(8)
+        .collect();
+    if !pk_hashes.is_empty() {
+        ops.push(json!({"op": "wallet.list_address_transactions", "pk_hashes": pk_hashes}));
+    }
+    ops.push(json!({"op": "wallet.list_address_transactions", "pk_hashes": []}));
+
+    ops.push(json!({"op": "wallet.unmined_transactions"}));
+    ops.push(json!({"op": "wallet.list_all_transactions"}));
+    ops.push(json!({"op": "wallet.list_transactions", "from": 0, "count": 10}));
+    ops.push(json!({"op": "wallet.list_transactions", "from": 2, "count": 5}));
+    ops.push(json!({
+        "op": "wallet.list_since_block",
+        "start": 0,
+        "end": -1,
+        "sync_height": en.tip
+    }));
+    ops.push(json!({
+        "op": "wallet.list_since_block",
+        "start": en.tip / 2,
+        "end": -1,
+        "sync_height": en.tip
+    }));
+    ops.push(json!({"op": "wallet.get_transactions"}));
+    ops.push(json!({
+        "op": "wallet.get_transactions",
+        "start": {"height": 0},
+        "end": {"height": -1}
+    }));
+    ops.push(json!({
+        "op": "wallet.get_transactions",
+        "start": {"height": -1},
+        "end": {"height": 0}
+    }));
+
+    let mut all_txs: Vec<&str> = en
+        .mined
+        .iter()
+        .map(|(h, _)| h.as_str())
+        .chain(en.unmined.iter().map(String::as_str))
+        .collect();
+    all_txs.sort_unstable();
+    all_txs.dedup();
+    if !all_txs.is_empty() {
+        let mut by_hashes: Vec<&str> = all_txs.iter().copied().take(8).collect();
+        by_hashes.push("0000000000000000000000000000000000000000000000000000000000000001");
+        ops.push(json!({"op": "wallet.get_transactions_by_hashes", "txs": by_hashes}));
+    }
+    for h in &all_txs {
+        ops.push(json!({"op": "wallet.tx_block", "tx": h}));
+        ops.push(json!({"op": "wallet.tx_confirms", "tx": h}));
+        ops.push(json!({"op": "wallet.transaction_summary", "tx": h}));
+        ops.push(json!({"op": "wallet.list_transaction_details", "tx": h}));
+    }
+
+    ops.push(json!({"op": "wallet.list_unspent", "minconf": 0, "maxconf": i32::MAX}));
+    ops.push(json!({"op": "wallet.list_unspent", "minconf": 1, "maxconf": i32::MAX}));
+    ops.push(json!({"op": "wallet.list_unspent", "minconf": 0, "maxconf": 6}));
+    ops.push(json!({
+        "op": "wallet.list_unspent",
+        "minconf": 0,
+        "maxconf": i32::MAX,
+        "account": "default"
+    }));
+    if let Some((addr, _)) = en.addresses.first() {
+        ops.push(json!({
+            "op": "wallet.list_unspent",
+            "minconf": 0,
+            "maxconf": i32::MAX,
+            "addresses": [addr]
+        }));
+    }
+
+    for (h, index, tree) in &en.outpoints {
+        let op = json!({"tx": h, "index": index, "tree": tree});
+        ops.push(json!({"op": "wallet.output_info", "outpoint": op}));
+        ops.push(json!({"op": "wallet.unspent_output", "outpoint": op, "include_mempool": false}));
+        ops.push(json!({"op": "wallet.unspent_output", "outpoint": op, "include_mempool": true}));
+        ops.push(json!({"op": "wallet.spender", "outpoint": op}));
+    }
+
+    ops.push(json!({"op": "wallet.stake_info"}));
+    ops.push(json!({"op": "wallet.get_tickets"}));
+    ops.push(json!({
+        "op": "wallet.get_tickets",
+        "start": {"height": 0},
+        "end": {"height": -1}
+    }));
+    for t in &en.tickets {
+        ops.push(json!({"op": "wallet.get_ticket_info", "tx": t}));
+    }
+    if let Some(non_ticket) = all_txs.iter().find(|h| !en.tickets.contains(**h)) {
+        ops.push(json!({"op": "wallet.get_ticket_info", "tx": non_ticket}));
+    }
+    // On chains long enough that Go's startBlockNum = tip - expiry - maturity + 8 >= 0,
+    // both sides agree; short-chain OQ7 (a) clamping is pinned separately.
+    if en.tip >= expiry + maturity - 8 {
+        ops.push(json!({"op": "wallet.for_unspent_unexpired_tickets"}));
+    }
+
+    ops.push(json!({"op": "wallet.close"}));
+    ops
+}
+
+/// `script` with the `wallet`-level query sweep over the entities of `export`
+/// appended, named as wallet-swept.
+pub fn wallet_sweep(script: &Value, export: &str) -> Value {
+    let network = script["setup"]["network"]
+        .as_str()
+        .expect("setup.network")
+        .to_owned();
+    let en = entities(export);
+    let mut s = script.clone();
+    let name = s["name"].as_str().unwrap_or_default().to_owned();
+    s["name"] = json!(format!("{name}, then the wallet-level query sweep"));
+    let ops = s["ops"].as_array_mut().expect("ops");
+    ops.extend(wallet_sweep_ops(&network, &en));
+    s
+}
+
 /// The number of operations of each name in `ops`.
 pub fn op_counts(ops: &[Value]) -> BTreeMap<String, usize> {
     let mut m = BTreeMap::new();

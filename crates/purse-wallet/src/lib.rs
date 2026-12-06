@@ -480,11 +480,13 @@ mod multisig;
 mod network;
 mod notify;
 mod policies;
+mod queries;
 mod scripted;
 mod secrets;
 mod select;
 mod sign;
 mod split;
+mod tickets_utxos;
 mod unmined;
 mod wallet;
 mod watch;
@@ -516,6 +518,11 @@ pub use network::{
 };
 pub use notify::{Notification, NotificationSink, RecordingSink, TxView};
 pub use policies::{TreasuryKeyPolicy, VoteBits, current_agendas, vote_version};
+pub use queries::{
+    AccountTotalReceivedResult, Block, CreditCategory, ListTransactionsResult,
+    ListTransactionsTxType, TransactionSummary, TransactionSummaryInput, TransactionSummaryOutput,
+    TransactionType, is_either_coinbase_tx, tx_transaction_type,
+};
 pub use scripted::{FilterLoad, NOT_SCRIPTED_TEXT, ScriptedBackend, ScriptedError};
 pub use secrets::SecretsSource;
 pub use select::{Input, ProcessRandom, prng_source};
@@ -524,4 +531,7 @@ pub use sign::{
     SignatureError, outpoint_key, validate_msg_tx, validate_tx_input,
 };
 pub use split::{PurchaseTicketsRequest, needed_per_ticket};
+pub use tickets_utxos::{
+    ListUnspentResult, OutputInfo, PreciseStakeQuerier, StakeInfoData, TicketStatus, TicketSummary,
+};
 pub use wallet::{Config, HeldOutpoints, LockedOutpoint, Wallet, create, create_watch_only};

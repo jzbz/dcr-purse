@@ -2286,7 +2286,7 @@ exist.
    documented divergence? Needs a decision; exact parity requires reading and
    porting Go's `sort` package, which was not done for this spec.
 
-   *Triage (2026-12-05): pending owner, OQ8 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0175; recommended: deterministic tie-break by raw tx hash ascending under ADR-0012 Rule 3(a), keeping Go's primary order).*
+   *Triage (2026-12-05): pending owner, OQ8 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0175; recommended: deterministic tie-break by raw tx hash ascending under ADR-0012 Rule 3(a), keeping Go's primary order).* *Decided, project owner, 2026-12-05: option (a), as recommended.*
 
 2. **JSON float encoding (§4.4, Q-3).** Confirm with a Go oracle that
    zero-value send entries serialise as `-0` and that sub-`1e-6` amounts use
@@ -2371,4 +2371,4 @@ exist.
     part 3; the range primitive here must keep the negative-start semantics
     either way because gRPC clients can pass negative heights (Q-33).
 
-    *Triage (2026-12-05): pending owner, OQ7 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0192, QK-0198; recommended: clamp `ForUnspentUnexpiredTickets` to `max(0, ...)` while keeping `GetTickets` negative-start semantics).*
+    *Triage (2026-12-05): pending owner, OQ7 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0192, QK-0198; recommended: clamp `ForUnspentUnexpiredTickets` to `max(0, ...)` while keeping `GetTickets` negative-start semantics).* *Decided, project owner, 2026-12-05: option (a), as recommended.*

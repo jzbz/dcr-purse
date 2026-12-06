@@ -2524,29 +2524,29 @@ oracle.
    *Triage for Phase 5 (2026-12-05): answered by ADR-0012 Rule 2 — `isAncestorOf` returns an error (or false) without panicking when the walk reaches an absent parent (QK-0227).*
 2. **Q-11.** Reproduce the halving probe sequence (identical discovered-account set to the Go wallet on
    SPV) or implement a true bisect (finds more accounts; diverges)?
-   *Triage (2026-12-05): pending owner, OQ2 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0229; recommended: fix to a true binary search under ADR-0012 Rule 7).*
+   *Triage (2026-12-05): pending owner, OQ2 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0229; recommended: fix to a true binary search under ADR-0012 Rule 7).* *Decided, project owner, 2026-12-05: option (b), as recommended.*
 3. **Q-12.** Reproduce the child-1-first behaviour for freshly discovered accounts or initialise the
    buffer with the sentinel?
-   *Triage (2026-12-05): pending owner, OQ4 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0232, QK-0258; recommended: reproduce `lastUsed = 0` under ADR-0012 Rule 1).*
+   *Triage (2026-12-05): pending owner, OQ4 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0232, QK-0258; recommended: reproduce `lastUsed = 0` under ADR-0012 Rule 1).* *Decided, project owner, 2026-12-05: option (a), as recommended.*
 4. **Q-13.** Reproduce the early return or fix it?
-   *Triage (2026-12-05): pending owner, OQ3 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0230; recommended: fix to `continue` under ADR-0012 Rule 7).*
+   *Triage (2026-12-05): pending owner, OQ3 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0230; recommended: fix to `continue` under ADR-0012 Rule 7).* *Decided, project owner, 2026-12-05: option (b), as recommended.*
 5. **Q-21.** Reproduce the stalled marker after a reorg back onto a transaction-less block, or treat
    re-attached blocks as scanned?
-   *Triage (2026-12-05): pending owner, OQ9 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0231; recommended: distinguish `Unscanned` (`None`) from `ScannedEmpty` (`Some(vec![])`) so re-attaching advances the marker).*
+   *Triage (2026-12-05): pending owner, OQ9 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0231; recommended: distinguish `Unscanned` (`None`) from `ScannedEmpty` (`Some(vec![])`) so re-attaching advances the marker).* *Decided, project owner, 2026-12-05: option (a), as recommended.*
 6. **Q-14 / Q-19.** Which deterministic order replaces Go map iteration for treasury votes (suggest
    ascending tspend hash) and for equal-work tips?
    *Settled (2026-12-05) by ADR-0012 Rule 3: Q-14 (tspend votes inside a vote transaction, QK-0233) is Phase 9 and keeps a uniform shuffle per Rule 3(b) (spec 06 §13 item 1); Q-19 (equal-work tips and `pruneChain` tree order in `Forest`, QK-0238) uses deterministic internal-byte hash order (lowest tip hash / sorted root hashes, Rule 3(a)), and `best()` returns an error instead of panicking on an invalid root (Rule 2).*
 7. **Q-17.** Keep the mismatched vote log pairing or log the correct ticket?
    *Triage (2026-12-05): deferred to Phase 9 (`voteOnBlock`, QK-0237; logging waits for Phase 8; fixing the log pairing is unobservable to clients).*
 8. **Q-9.** Keep network calls and in-memory mutations inside the write transaction?
-   *Triage (2026-12-05): pending owner for `ChainSwitch`'s notification accumulation (OQ5 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md), QK-0199, QK-0235; recommended: discard accumulated notifications on DB rollback); unmined `processTransactionRecord` lock/filter side effects were already confirmed reproduced in Phase 4 (QK-0802).*
+   *Triage (2026-12-05): pending owner for `ChainSwitch`'s notification accumulation (OQ5 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md), QK-0199, QK-0235; recommended: discard accumulated notifications on DB rollback); unmined `processTransactionRecord` lock/filter side effects were already confirmed reproduced in Phase 4 (QK-0802).* *Decided, project owner, 2026-12-05: option (b), as recommended.*
 9. **Hash verification.** Should the Rust `BlockNode` constructor recompute the header hash (stricter than
    Go, Q-2)? This changes nothing for honest peers.
-   *Triage (2026-12-05): pending owner, OQ12 item 2 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0228; recommended: recompute `header.block_hash()` in `BlockNode::new`).*
+   *Triage (2026-12-05): pending owner, OQ12 item 2 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0228; recommended: recompute `header.block_hash()` in `BlockNode::new`).* *Decided, project owner, 2026-12-05: as recommended.*
 10. **`SetBirthStateAndScan`.** Port for library API parity or drop (no in-repository caller other than
     its test)? UNVERIFIED
     whether external embedders call it.
-    *Triage (2026-12-05): pending owner, OQ12 item 3 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (recommended: port so upstream `TestSetBirthStateAndScan` ports verbatim).*
+    *Triage (2026-12-05): pending owner, OQ12 item 3 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (recommended: port so upstream `TestSetBirthStateAndScan` ports verbatim).* *Decided, project owner, 2026-12-05: as recommended.*
 11. **Testnet2.** The hard-coded network value `0x48e7a065` appears in `DCP0001.Active` and `voteVersion`;
     no chain parameters for it exist in the pinned chaincfg. Keep the dead branches?
     *Answered by Phase 4 precedent (2026-12-05): keep the 2-line constant match for exact parity (matching `purse-wallet/src/multisig.rs`, spec 10 quirk 26).*
@@ -2570,4 +2570,4 @@ oracle.
     *Decided, project owner, 2026-11-29 (spec 06 §13 item 3): fix it, a Rule 7 case. dcr-purse watches the gap range on a branch that has returned no address, fixed when `watchHDAddrs` is built (Phase 4), with a PARITY.md divergence row then (QK-0138, QK-0248).*
 17. **Q-51 / Q-53.** Keep the hard failure on an `account-<n>` name collision, and is the leaked
     worker set worth reproducing (it is not observable outside the process)?
-    *Triage (2026-12-05): Q-51 pending owner, OQ12 item 4 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0249; recommended: reproduce `Exist` under Rule 1); Q-53 answered by ADR-0012 Rule 1/Rule 2 (QK-0250: never leak worker threads on DB error, unobservable outside the process).*
+    *Triage (2026-12-05): Q-51 pending owner, OQ12 item 4 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0249; recommended: reproduce `Exist` under Rule 1); Q-53 answered by ADR-0012 Rule 1/Rule 2 (QK-0250: never leak worker threads on DB error, unobservable outside the process).* *Decided, project owner, 2026-12-05: Q-51 as recommended (reproduce `Exist`).*

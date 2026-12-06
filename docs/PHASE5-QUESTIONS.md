@@ -10,11 +10,11 @@ the project owner, OQ1 to OQ12, each with a short summary, verified source
 evidence at dcrwallet `54b85b33`, options, and a recommendation, followed
 by the Phase 5 slice plan.
 
-**Status.** All twelve questions (OQ1 to OQ12) are **pending owner** as of
-2026-12-05. Until a ruling, the code reproduces Go (ADR-0012 Rule 11),
-except where Rule 2 (return an error where Go panics), Rule 3 (deterministic
-sorted replies), or Rule 7 (funds-loss / unavailability fixes, brought to
-the owner when client-observable) applies.
+**Status.** All twelve questions (OQ1 to OQ12) are **decided (project
+owner, 2026-12-05)**, each as recommended below ("accept all
+recommendations"). Each question's Status line and Summary row carries its
+ruling, and specs 06, 07, 08, and 09 plus the brief's Phase 5 section carry
+dated notes of that date. None of the twelve remains pending owner.
 
 **Citations.** Go paths are relative to dcrwallet at the parity pin
 `54b85b33` (`decred.org/dcrwallet/v5`). Repository paths are relative to
@@ -24,18 +24,18 @@ the repository root.
 
 | Question | In short | Status | Recommendation |
 |---|---|---|---|
-| OQ1 | Crate boundary: pure chain logic in `purse-chain` vs `Wallet` orchestration in `purse-wallet` | pending owner | (a) pure chain/validation/difficulty/sidechains/checkpoints/deployments in `purse-chain`, `Wallet`-bound methods in `purse-wallet` |
-| OQ2 | Cfilter account discovery: Go's broken halving probe vs true binary search (spec 09 Q-11, QK-0229) | pending owner | (b) fix to true binary search (Rule 7 — avoids missing accounts ≥ 20 on SPV restore), pinning Go's miss beside dcr-purse's find |
-| OQ3 | `cacheMissingCommitments` early `return nil` vs `continue` on >500 matching blocks (spec 09 Q-13, QK-0230) | pending owner | (b) fix to `continue` (Rule 7), pinned against Go |
-| OQ4 | Discovered accounts' address buffers starting at `lastUsed = 0` vs sentinel `0xFFFFFFFF` (spec 09 Q-12, QK-0232 / QK-0258) | pending owner | (a) reproduce `lastUsed = 0` (Rule 1 — no funds lost, `getnewaddress` right after discovery observes it) |
-| OQ5 | Stale `currentTxNtfn` accumulation after a failed `ChainSwitch` (spec 08 Q4, QK-0199; spec 09 Q-9, QK-0235) | pending owner | (b) discard accumulated notifications when `ChainSwitch`'s DB transaction rolls back (never emit notifications for a rolled-back reorg) |
-| OQ6 | `NotificationServer`: `NewBalances` (spec 08 Q13, QK-0208) and `RemovedTransactionNotifications` (spec 08 Q17, QK-0212) | pending owner | (a) compute `NewBalances` from `purse-store` running sums (O(accounts), sorted by account) and keep `RemovedTransactionNotifications` |
-| OQ7 | Short-chain ticket window in `ForUnspentUnexpiredTickets` (spec 07 Q-43 / spec 08 Q3, QK-0192 / QK-0198) and `TotalReceivedForAccounts` / `getreceivedbyaccount` (spec 08 Q2, QK-0197) | pending owner | (a) clamp `ForUnspentUnexpiredTickets`'s start height to `max(0, ...)` (keeping `GetTickets` negative-start semantics); keep `TotalReceivedForAccounts` LE order and fix Phase 7 `getreceivedbyaccount` lookup by `AccountNumber` |
-| OQ8 | `listunspent` tie order (spec 07 Q-13, QK-0175) | pending owner | (a) deterministic tie-break (raw tx hash ascending within same height/second, Rule 3(a)), rather than porting Go 1.27's unstable pdqsort |
-| OQ9 | Reorg back onto a detached transaction-less block stalling `RescanPoint` (spec 09 Q-21, QK-0231) | pending owner | (a) distinguish `Unscanned` (`None`) from `ScannedEmpty` (`Some(vec![])`) so re-attaching a detached empty block advances the marker |
-| OQ10 | Carry-overs: `GetMainChainCFilters` detached start block (QK-0751, Phase 3 Verdict item 1) and `InsertMinedTx` into a stake-invalidated block (`PARITY.md` `purse-udb` item (2)) | pending owner | (b) keep `purse-udb::get_main_chain_cfilters` reproducing Go and validate main-chain membership in discovery's callers; keep `purse-udb`'s `Invalid` refusal for `InsertMinedTx` into a stake-invalidated block |
-| OQ11 | Carry-over QK-0760 residual case: whether account 0 keeps legacy keys and rows after `UpgradeToSLIP0044CoinType` | pending owner | (a) keep the Phase 3 disposition (legacy key deleted and rows replaced, matching Go's post-upgrade filter behaviour) |
-| OQ12 | Four small spec 06/09 details: `FetchMissingCFilters` op string (Q11c, QK-0142), `BlockNode` hash check (Q-2, QK-0228), `SetBirthStateAndScan` (spec 09 #10), `account-<n>` name collision (Q-51, QK-0249) | pending owner | bare `wallet.FetchMissingCFilters`; recompute `header.block_hash()` in `BlockNode::new`; port `SetBirthStateAndScan`; reproduce `Exist` on `account-<n>` collision |
+| OQ1 | Crate boundary: pure chain logic in `purse-chain` vs `Wallet` orchestration in `purse-wallet` | decided (project owner, 2026-12-05): (a) | (a) pure chain/validation/difficulty/sidechains/checkpoints/deployments in `purse-chain`, `Wallet`-bound methods in `purse-wallet` |
+| OQ2 | Cfilter account discovery: Go's broken halving probe vs true binary search (spec 09 Q-11, QK-0229) | decided (project owner, 2026-12-05): (b) | (b) fix to true binary search (Rule 7 — avoids missing accounts ≥ 20 on SPV restore), pinning Go's miss beside dcr-purse's find |
+| OQ3 | `cacheMissingCommitments` early `return nil` vs `continue` on >500 matching blocks (spec 09 Q-13, QK-0230) | decided (project owner, 2026-12-05): (b) | (b) fix to `continue` (Rule 7), pinned against Go |
+| OQ4 | Discovered accounts' address buffers starting at `lastUsed = 0` vs sentinel `0xFFFFFFFF` (spec 09 Q-12, QK-0232 / QK-0258) | decided (project owner, 2026-12-05): (a) | (a) reproduce `lastUsed = 0` (Rule 1 — no funds lost, `getnewaddress` right after discovery observes it) |
+| OQ5 | Stale `currentTxNtfn` accumulation after a failed `ChainSwitch` (spec 08 Q4, QK-0199; spec 09 Q-9, QK-0235) | decided (project owner, 2026-12-05): (b) | (b) discard accumulated notifications when `ChainSwitch`'s DB transaction rolls back (never emit notifications for a rolled-back reorg) |
+| OQ6 | `NotificationServer`: `NewBalances` (spec 08 Q13, QK-0208) and `RemovedTransactionNotifications` (spec 08 Q17, QK-0212) | decided (project owner, 2026-12-05): (a) | (a) compute `NewBalances` from `purse-store` running sums (O(accounts), sorted by account) and keep `RemovedTransactionNotifications` |
+| OQ7 | Short-chain ticket window in `ForUnspentUnexpiredTickets` (spec 07 Q-43 / spec 08 Q3, QK-0192 / QK-0198) and `TotalReceivedForAccounts` / `getreceivedbyaccount` (spec 08 Q2, QK-0197) | decided (project owner, 2026-12-05): (a) for both | (a) clamp `ForUnspentUnexpiredTickets`'s start height to `max(0, ...)` (keeping `GetTickets` negative-start semantics); keep `TotalReceivedForAccounts` LE order and fix Phase 7 `getreceivedbyaccount` lookup by `AccountNumber` |
+| OQ8 | `listunspent` tie order (spec 07 Q-13, QK-0175) | decided (project owner, 2026-12-05): (a) | (a) deterministic tie-break (raw tx hash ascending within same height/second, Rule 3(a)), rather than porting Go 1.27's unstable pdqsort |
+| OQ9 | Reorg back onto a detached transaction-less block stalling `RescanPoint` (spec 09 Q-21, QK-0231) | decided (project owner, 2026-12-05): (a) | (a) distinguish `Unscanned` (`None`) from `ScannedEmpty` (`Some(vec![])`) so re-attaching a detached empty block advances the marker |
+| OQ10 | Carry-overs: `GetMainChainCFilters` detached start block (QK-0751, Phase 3 Verdict item 1) and `InsertMinedTx` into a stake-invalidated block (`PARITY.md` `purse-udb` item (2)) | decided (project owner, 2026-12-05): (b) and (a) | (b) keep `purse-udb::get_main_chain_cfilters` reproducing Go and validate main-chain membership in discovery's callers; keep `purse-udb`'s `Invalid` refusal for `InsertMinedTx` into a stake-invalidated block |
+| OQ11 | Carry-over QK-0760 residual case: whether account 0 keeps legacy keys and rows after `UpgradeToSLIP0044CoinType` | decided (project owner, 2026-12-05): (a) | (a) keep the Phase 3 disposition (legacy key deleted and rows replaced, matching Go's post-upgrade filter behaviour) |
+| OQ12 | Four small spec 06/09 details: `FetchMissingCFilters` op string (Q11c, QK-0142), `BlockNode` hash check (Q-2, QK-0228), `SetBirthStateAndScan` (spec 09 #10), `account-<n>` name collision (Q-51, QK-0249) | decided (project owner, 2026-12-05): all as recommended | bare `wallet.FetchMissingCFilters`; recompute `header.block_hash()` in `BlockNode::new`; port `SetBirthStateAndScan`; reproduce `Exist` on `account-<n>` collision |
 
 ---
 
@@ -46,7 +46,7 @@ the repository root.
 `checkpoints.go`, `validate`, and `deployments`, while Phase 4 placed
 `unmined.rs` (the header-less half of `chainntfns.go`) inside `purse-wallet`.
 
-**Status: pending owner.**
+**Status: decided (project owner, 2026-12-05): option (a).**
 
 Evidence:
 - `chainntfns.go`, `rescan.go`, and `discovery.go` are methods on `*Wallet`
@@ -84,7 +84,7 @@ search after account `2 * accountGapLimit`; it misses used accounts in
 unprobed ranges ≥ 20 (for example accounts 30–31 at the default gap limit
 of 10).
 
-**Status: pending owner.**
+**Status: decided (project owner, 2026-12-05): option (b).**
 
 Evidence:
 - `wallet/discovery.go:516-534`: after scanning `[0, 2 * acctGapLimit)`,
@@ -120,7 +120,7 @@ defects, and seed restore is dcr-purse's sole migration path. Work: slice P6.
 matching blocks and any 500-block chunk is already cached, Go returns `nil`
 instead of `continue`, skipping all remaining chunks.
 
-**Status: pending owner.**
+**Status: decided (project owner, 2026-12-05): option (b).**
 
 Evidence:
 - `wallet/discovery.go:70-84`: inside `for i := 0; i < len(include); i += wire.MaxBlocksPerMsg`
@@ -145,7 +145,7 @@ Work: slice P6.
 `lastUsed: 0` instead of the `^uint32(0)` sentinel, so an unused branch
 hands out child 1 instead of child 0 until restart.
 
-**Status: pending owner.**
+**Status: decided (project owner, 2026-12-05): option (a).**
 
 Evidence:
 - `wallet/discovery.go:811-815` constructs `addressBuffer{branchXpub: ...}`
@@ -178,7 +178,7 @@ transaction before checking whether the sidechain has strictly more work
 entries stay in `currentTxNtfn` and are emitted on the next successful
 `ChainSwitch`.
 
-**Status: pending owner.**
+**Status: decided (project owner, 2026-12-05): option (b).**
 
 Evidence:
 - `wallet/chainntfns.go:146-154`: `w.NtfnServer.notifyDetachedBlock(header)`
@@ -212,7 +212,7 @@ clean, localized divergence. Work: slices P4 and P5.
 unspent scan even though gRPC drops it, and exposes
 `RemovedTransactionNotifications` with no in-tree consumer.
 
-**Status: pending owner.**
+**Status: decided (project owner, 2026-12-05): option (a).**
 
 Evidence:
 - `wallet/notifications.go:183-204`, `:340`, `:349`: `totalBalances` scans
@@ -244,7 +244,7 @@ differential complete with no masked-out fields. Work: slice P4.
 *In short:* two upstream bugs in wallet queries with externally visible
 effects.
 
-**Status: pending owner.**
+**Status: decided (project owner, 2026-12-05): option (a) for both.**
 
 Evidence:
 1. **`ForUnspentUnexpiredTickets` (QK-0192, QK-0198):**
@@ -291,7 +291,7 @@ fix `getreceivedbyaccount`'s wrong-account lookup cleanly. Work: slice P3
 whose comparator treats different transactions in the same block (or
 unmined in the same second) as equal.
 
-**Status: pending owner.**
+**Status: decided (project owner, 2026-12-05): option (a).**
 
 Evidence:
 - `wallet/wallet.go:3435-3470`, `:3491`: `sort.Sort(sort.Reverse(creditSlice(unspent)))`
@@ -325,7 +325,7 @@ slice P3.
 and later reorging back onto it leaves `RelevantTxs == nil`, stalling the
 processed-blocks marker permanently until a manual rescan.
 
-**Status: pending owner.**
+**Status: decided (project owner, 2026-12-05): option (a).**
 
 Evidence:
 - `wallet/chainntfns.go:164-166`: detached nodes receive
@@ -355,7 +355,7 @@ representation in Rust (`Option<Vec<_>>`). Work: slice P5.
 *In short:* two Phase 3 `purse-udb` carry-overs explicitly deferred to
 Phase 5.
 
-**Status: pending owner.**
+**Status: decided (project owner, 2026-12-05): option (b) for QK-0751, option (a) for `InsertMinedTx`.**
 
 Evidence:
 1. **QK-0751 (`PHASE3-EXIT.md`, Verdict item 1, decided 2026-11-29 to
@@ -400,7 +400,7 @@ regular trees via `BlockMeta`, as Go does). Work: slices P5 and P6.
 `Wallet::upgrade_to_slip0044_coin_type`, discovery, and `watchHDAddrs` are
 all in place.
 
-**Status: pending owner.**
+**Status: decided (project owner, 2026-12-05): option (a).**
 
 Evidence:
 - Phase 3's `purse-udb` upgrade deletes the legacy coin-type key and
@@ -430,7 +430,7 @@ type. Work: slice P2.
 *In short:* four localized questions from specs 06 and 09 bundled for a
 single decision.
 
-**Status: pending owner.**
+**Status: decided (project owner, 2026-12-05): all four as recommended.**
 
 1. **`FetchMissingCFilters` op string (spec 06 Q11c, QK-0142).**
    `wallet/wallet.go:1423-1428` formats `wallet.FetchMissingCFilters(%v)`
@@ -459,9 +459,18 @@ single decision.
 
 ## Phase 5 work slices
 
+### What is built
+
+| Slice | Status | What landed |
+|---|---|---|
+| P0 | signed (`b22acbd`) | Open-question triage of specs 06–09 and carry-overs (`docs/PHASE5-QUESTIONS.md` + dated notes in specs 06–09 and brief); all 12 questions OQ1–OQ12 decided by project owner (2026-12-05, all recommendations accepted). |
+| P1 | built (pending signing) | `crates/purse-chain` (`validate`, `deployments`, `checkpoints`, `sidechains`, `difficulty`) + `tools/oracle/cmd/chain`: upstream `TestPruneChainFromSRT`, unit tests, and 7 live Go oracle differentials across `simnet`, `regnet`, `mainnet`, and `testnet3` (unmodified + scaled EMA→ASERT transitions). |
+
+### Planned slices
+
 - **P0:** Open-question triage of specs 06, 07, 08, 09 and carry-overs
   (this document + dated notes in specs 06–09).
-- **P1:** `crates/purse-chain` (pending OQ1): `validate`, `deployments`,
+- **P1:** `crates/purse-chain` (decided OQ1 (a)): `validate`, `deployments`,
   `checkpoints`, `sidechains` (`BlockNode`, `Forest`, upstream
   `TestPruneChainFromSRT`), and `difficulty` (EMA, ASERT via
   `dcroxide-standalone`, PoW V1/V2, PoS stake difficulty `DCP0001`), with

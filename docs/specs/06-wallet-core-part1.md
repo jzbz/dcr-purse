@@ -1962,7 +1962,7 @@ database layer, the address manager and the tx store expose the methods listed i
 
    *Triage (2026-11-29): not Phase 4; deferred to Phase 5 (the committed-filter fetch).*
 
-   *Triage for Phase 5 (2026-12-05): pending owner, OQ12 item 1 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0142; recommended: bare `wallet.FetchMissingCFilters`).*
+   *Triage for Phase 5 (2026-12-05): pending owner, OQ12 item 1 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0142; recommended: bare `wallet.FetchMissingCFilters`).* *Decided, project owner, 2026-12-05: bare `wallet.FetchMissingCFilters`.*
 
 7. **Split-output fee estimate (Q9a).** Reproducing 275 bytes keeps split transactions
    amount-identical to dcrwallet for the same inputs; correcting it changes the output value by

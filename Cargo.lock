@@ -723,6 +723,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "purse-chain"
+version = "0.1.0"
+dependencies = [
+ "dcroxide-chaincfg",
+ "dcroxide-chainhash",
+ "dcroxide-gcs",
+ "dcroxide-standalone",
+ "dcroxide-wire",
+ "purse-dcrutil",
+ "purse-errors",
+ "purse-testutil",
+]
+
+[[package]]
 name = "purse-dcrutil"
 version = "0.1.0"
 dependencies = [

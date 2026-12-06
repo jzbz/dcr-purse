@@ -2127,14 +2127,14 @@ backend traits exist.
 
    *Triage (2026-11-29): not Phase 4; deferred to Phase 5 (notifications and chain processing).*
 
-   *Triage for Phase 5 (2026-12-05): pending owner, OQ6 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0208; recommended: compute from `purse-store`'s running balance sums in O(accounts), sorted by account number).*
+   *Triage for Phase 5 (2026-12-05): pending owner, OQ6 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0208; recommended: compute from `purse-store`'s running balance sums in O(accounts), sorted by account number).* *Decided, project owner, 2026-12-05: option (a), as recommended.*
 
 3. **`RemovedTransactionNotifications`.** Keep the subscriber API for parity
    although nothing consumes it (Q17)?
 
    *Triage (2026-11-29): not Phase 4; deferred to Phase 5 (notifications and chain processing).*
 
-   *Triage for Phase 5 (2026-12-05): pending owner, OQ6 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0212; recommended: keep for full Phase 5 notification comparison parity — already wired in Phase 4's `NotificationSink`).*
+   *Triage for Phase 5 (2026-12-05): pending owner, OQ6 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0212; recommended: keep for full Phase 5 notification comparison parity — already wired in Phase 4's `NotificationSink`).* *Decided, project owner, 2026-12-05: option (a), as recommended.*
 
 4. **Q6 (WIF keys in error text).** Reproduce byte-for-byte or redact?
    Reproducing leaks caller-supplied keys back to the same caller; redacting
@@ -2155,14 +2155,14 @@ backend traits exist.
 
    *Triage (2026-11-29): not Phase 4; deferred to Phase 5 (notifications and chain processing).*
 
-   *Triage for Phase 5 (2026-12-05): pending owner, OQ7 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0197, QK-0198; recommended: clamp `ForUnspentUnexpiredTickets` start height to `0`, keep `TotalReceivedForAccounts` LE order and fix `getreceivedbyaccount` lookup by `AccountNumber` in Phase 7).*
+   *Triage for Phase 5 (2026-12-05): pending owner, OQ7 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0197, QK-0198; recommended: clamp `ForUnspentUnexpiredTickets` start height to `0`, keep `TotalReceivedForAccounts` LE order and fix `getreceivedbyaccount` lookup by `AccountNumber` in Phase 7).* *Decided, project owner, 2026-12-05: option (a) for both, as recommended.*
 
 7. **Q4 (stale accumulation after a failed chain switch).** Reproduce or clear
    on failure?
 
    *Triage (2026-11-29): not Phase 4; deferred to Phase 5 (notifications and chain processing).*
 
-   *Triage for Phase 5 (2026-12-05): pending owner, OQ5 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0199; recommended: discard accumulated notifications when `ChainSwitch`'s DB transaction fails or rolls back).*
+   *Triage for Phase 5 (2026-12-05): pending owner, OQ5 of [PHASE5-QUESTIONS.md](../PHASE5-QUESTIONS.md) (QK-0199; recommended: discard accumulated notifications when `ChainSwitch`'s DB transaction fails or rolls back).* *Decided, project owner, 2026-12-05: option (b), as recommended.*
 
 8. UNVERIFIED: whether the syncers can call `ChainSwitch` with a chain whose
    last block is already the wallet tip (the way to reach Q5): either two

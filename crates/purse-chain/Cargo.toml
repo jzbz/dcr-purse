@@ -1,0 +1,34 @@
+[package]
+name = "purse-chain"
+description = "dcrwallet's pure chain validation, deployments, checkpoints, sidechain forest, and PoW/PoS difficulty validation (brief Phase 5, OQ1 (a))"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Network parameters, consensus deployment vote IDs, and premine/subsidy constants.
+dcroxide-chaincfg.workspace = true
+# Block and transaction hashes.
+dcroxide-chainhash.workspace = true
+# Version-2 committed filters (`FilterV2`) carried by `BlockNode` and validated
+# against header commitments. Default features off, as purse-udb/purse-wallet.
+dcroxide-gcs.workspace = true
+# Merkle roots, inclusion proof verification, PoW checks, compact bits, work
+# calculation, ASERT difficulty (`calc_asert_diff`), and re-exported `BigInt`.
+dcroxide-standalone.workspace = true
+# BlockHeader, MsgBlock, MsgTx, and CurrencyNet.
+dcroxide-wire.workspace = true
+# `Amount` for stake difficulty (PoS ticket price).
+purse-dcrutil.workspace = true
+# Op/Kind error model and Go-compatible rendering (ADR-0011).
+purse-errors.workspace = true
+
+[dev-dependencies]
+# Go oracle runner harness and seeded PRNG for tests.
+purse-testutil.workspace = true
+
+[lints]
+workspace = true

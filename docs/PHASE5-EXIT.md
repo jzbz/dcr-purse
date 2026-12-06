@@ -10,6 +10,12 @@ that hold it, what they compare, the benchmark run of record, the owner
 decisions recorded during Phase 5 (OQ1–OQ12), the local and 4-platform CI
 runs cited, and what is left to later phases.
 
+*Closed by the project owner on 2026-12-06, on the terms under "Verdict"
+below: every exit clause, ADR-0014's Phase 5 performance row, all Phase 5
+upstream tests, and ADR-0002 open items 3 and 4 are held by the tests and
+runs cited; `purse-chain` is promoted to `pinned` in [PARITY.md](PARITY.md);
+and what section 8 lists as carried stays carried to the phases named.*
+
 The code is `crates/purse-chain` (OQ1 (a)), Phase 5's slice of
 `crates/purse-wallet` (over `purse-udb` and `purse-store`), ADR-0019 FB6's
 `[cfilters]` export projection in `crates/purse-export-check`, the Phase 5
@@ -359,3 +365,14 @@ No Phase 5 question remains pending owner. Closing Phase 5 on these terms
 — carrying the items listed in section 8 to the phases named (and deciding
 whether to promote `purse-chain` to `pinned` in `docs/PARITY.md` on the
 4-platform CI run cited) — is the project owner's call.
+
+**Closed (project owner, 2026-12-06).** Phase 5 is closed on these terms:
+each clause of the brief's Phase 5 exit, ADR-0014's Phase 5 performance
+row, all Phase 5 upstream tests, and ADR-0002 open items 3 and 4 are held
+by the tests and runs named above, in the local run of record (`1,174`
+workspace tests + `tools/mempool-dcroxide`, `tools/oracle`, `tools/pinmove`)
+and in GitHub Actions run `47606249777` at `6eeb505` (all 15 jobs green
+across Linux x86-64, Linux arm64, macOS, and Windows); `purse-chain` is
+promoted to **`pinned`** in [PARITY.md](PARITY.md) (`purse-wallet` stays
+`in progress` until Phases 9 and 11); and what section 8 lists as left or
+deferred stays carried to the phases named.

@@ -3061,6 +3061,11 @@ themselves are out of scope and dominate the JSON-RPC effort overall.
 
 ## 13. Open questions
 
+*Triage (2026-12-06, Phase 7 start):* every item below (O1–O11 and D1–D9) is
+now triaged — either answered by an accepted ADR, verified/pinned by the
+Phase 7 Go JSON-RPC oracle, or placed before the project owner in
+[PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md) (**OQ1–OQ10**).
+
 O1. **`ReadTimeout` versus long POST requests** (7.3). Source analysis of
 Go `net/http` says a POST handler's context is cancelled about 10 s after
 the request starts, which would abort long calls such as `rescanwallet`,
@@ -3071,46 +3076,80 @@ pin (for example `rescanwallet` on a wallet with enough history) and
 recording whether the `Canceled RPC method` warning appears and what the
 client receives. The answer determines whether the Rust server must
 implement the same 10 s cancellation.
+*(Triage, 2026-12-06: paired with D5 and put to the owner as **OQ2** in
+[PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md); the Go HTTP POST behaviour is
+also pinned by a Phase 7 oracle test.)*
 
 O2. **HTTP/2 and exact response framing** (Q18, 4.11). Derived, not probed.
 Settle with a TLS probe (ALPN offer of `h2`) and by capturing replies below
 and above 2 KiB.
+*(Triage, 2026-12-06: **oracle-verified in Phase 7 slice P2/P7**; HTTP/1.1
+only per brief §6/§8, ALPN and framing captured directly against the Go
+oracle server.)*
 
 O3. **Which wallet operations return `Locked`** for the `K` rows of 4.9.
 The classification comes from the wallet method each handler calls;
 the wallet-core and per-method specs must confirm each one (notably
 `setaccountpassphrase`, `sendtomultisig`, `sendfromtreasury`,
 `discoverusage`, and the mixing calls).
+*(Triage, 2026-12-06: **settled by Phase 4/5 `purse-wallet` and Phase 7
+golden oracle** — each handler calls the corresponding `purse-wallet` method
+and its locked-wallet error exit is captured verbatim against Go in the
+Phase 7 golden suite.)*
 
 O4. **`dcroxide-dcrjson::parse_params` and `null`.** Confirm (by test, not
 by reading) that it leaves optional fields nil without applying defaults
 and accepts `null` for required fields, as Go does (4.3).
+*(Triage, 2026-12-06: **test-verified in Phase 7 slice P1** when building
+`purse-rpctypes` over `dcroxide-dcrjson` at pin `1587ca1` — see **OQ1** in
+[PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md); any delta from Go `dcrjson`
+v4 is handled in `purse-rpctypes` descriptors and recorded in `SKEW.md`.)*
 
 O5. **`getpeerinfo` under an offline backend** returns `null`
 (`methods.go:2500-2509`); confirm against the SPV/sync spec that
 `OfflineNetworkBackend` is the only third backend type.
+*(Triage, 2026-12-06: **answered** — confirmed across specs 14, 15, and 17:
+dcrwallet has only three `NetworkBackend` implementations (`dcrd`, `spv`,
+and `OfflineNetworkBackend`), and `getpeerinfo` falls through to JSON `null`
+when the backend is neither `dcrd` nor `spv`. Preserved in Phase 7.)*
 
 O6. **Version identity** reported under the `dcrwallet` key of `version`
 (Decision D1).
+*(Triage, 2026-12-06: **answered by ADR-0005** (addendum of 2026-11-19):
+`version` keeps the `dcrwallet` key with `versionstring`
+`2.2.0-pre+dcr-purse.0.1.0` / `buildmetadata` `dcr-purse.0.1.0`, keeps
+`dcrwalletjsonrpcapi` at `11.0.0`, and adds a `dcr-purse` key; the shape of
+the value under `dcr-purse` is put to the owner as **OQ5** in
+[PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 
 O7. **`http.Error` header set** for the text replies depends on the Go
 release (newer releases also strip certain pre-set headers); capture the
 exact header lists from the Go binary built with the pinned toolchain if
 header-level parity is wanted.
+*(Triage, 2026-12-06: **answered by ADR-0011 + Phase 7 oracle** — exact
+status codes, `Content-Type`, and `X-Content-Type-Options: nosniff` headers
+are captured against Go `1.27.4` in Phase 7 slice P2.)*
 
 O8. **Relative certificate/key path with no directory component** (Quirk
 Q32). Settle by starting the Go binary with `--rpccert=rpc.cert
 --rpckey=rpc.key` from an empty working directory and recording the
 error.
+*(Triage, 2026-12-06: **deferred to Phase 8** — `rpccert`/`rpckey` path
+resolution and self-signed cert generation belong to daemon assembly
+(spec 21 §5.3.5); `purse-jsonrpc` receives already-loaded TLS config.)*
 
 O9. **Keep-alive after 429 and after `/ws` handshake failures** (4.11,
 item 26 of section 9). Settle by sending two requests on one connection
 to a throttled server and observing whether the second is read.
+*(Triage, 2026-12-06: **oracle-verified in Phase 7 slice P2** against the
+Go `net/http` JSON-RPC server at `go1.27.4`.)*
 
 O10. **Sender-failure behaviour of a websocket session** (Quirk Q28).
 Settle with a client that stops reading until a server write times out and
 then sends `walletlock` and `stop`, observing wallet state and process
 lifetime.
+*(Triage, 2026-12-06: paired with D8 and put to the owner as **OQ3** in
+[PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 
 O11. **dcrd-side shape of passthrough parameters.** The wallet hands the
 raw parameter values to its dcrd client unchanged (5.5.1 step 3). The
@@ -3121,35 +3160,60 @@ and the wsrpc request struct declares
 dcrd with the `params` member **absent** (neither `[]` nor `null`). The
 rest of the dcrd-side envelope (id allocation, `jsonrpc` value) is outside
 this scope and was not read for it.
+*(Triage, 2026-12-06: **answered by Phase 6 (`purse-wsrpc` /
+`purse-dcrd-client`)** — `purse-wsrpc` already implements the exact
+`wsrpc/v2` envelope (`id >= 1`, `jsonrpc: "1.0"`, `params` omitted when
+empty), verified against Go in Phase 6.)*
 
 ### Decisions needed
 
 D1. What `version` reports for key `dcrwallet` (keep `2.2.0-pre` + build
 metadata of the parity pin, or the Rust project's own version) while
 keeping `dcrwalletjsonrpcapi` at `11.0.0`.
+*(Triage, 2026-12-06: **answered by ADR-0005** — see O6 above; the shape of
+the `dcr-purse` key value is **OQ5** in
+[PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 
 D2. Websocket session termination: reproduce Go's "stop answering, leave
 the socket open" (Q3) or close the connection with a close frame.
+*(Triage, 2026-12-06: put to the owner as **OQ3** in
+[PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 
 D3. `--noservertls` + `--jsonrpcauthtype=clientcert`: reproduce the
 unauthenticated server (Q5) or refuse to start.
+*(Triage, 2026-12-06: put to the owner as **OQ4** in
+[PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 
 D4. Reproduce `-32600` for the eight dead method names (Q1) and for all
 parameter errors (Q2), or return the evidently intended `-1` / `-32602`.
 Parity says reproduce.
+*(Triage, 2026-12-06: **answered by ADR-0012 Rule 1 and ADR-0018 item 4** —
+reproduce `-32600` for parameter errors and for the 7 remaining dead method
+names; `backupwallet` is implemented per ADR-0018 item 4 and kept out of
+`help` via `noHelp`.)*
 
 D5. Whether to reproduce the 10 s POST cancellation if O1 confirms it.
+*(Triage, 2026-12-06: put to the owner as **OQ2** in
+[PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 
 D6. Whether id types rejected by dcrjson (bool/array/object) keep the
 "execute, then fail to answer" behaviour (Q9) or are rejected before
 execution.
+*(Triage, 2026-12-06: put to the owner as **OQ3** in
+[PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 
 D7. Whether help strings are embedded as extracted data (recommended) or
 regenerated at build time from ported descriptions.
+*(Triage, 2026-12-06: put to the owner as **OQ6** in
+[PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 
 D8. Whether a websocket session whose sender has failed keeps executing
 requests (Q28) or is torn down. Tearing it down is not observable to a
 well-behaved client.
+*(Triage, 2026-12-06: put to the owner as **OQ3** in
+[PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 
 D9. Whether zero/negative client limits keep meaning "reject everything"
 (Q36) or are rejected at configuration time.
+*(Triage, 2026-12-06: put to the owner as **OQ4** in
+[PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*

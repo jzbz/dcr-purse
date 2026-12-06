@@ -45,7 +45,9 @@ release-v2.1.7` and `dcroxide 1587ca1`, live testnet3 M2 account-by-account
 against Go `dcrwallet 54b85b33`, ADR-0014 Phase 6 run of record met, and
 `purse-wsrpc`, `purse-dcrd-client`, and `purse-rpcsync` promoted to
 `pinned`; [PHASE6-QUESTIONS.md](docs/PHASE6-QUESTIONS.md)). Phase 7
-(JSON-RPC server) is next.
+(JSON-RPC server) open-question triage is written
+([PHASE7-QUESTIONS.md](docs/PHASE7-QUESTIONS.md), OQ1 to OQ10 pending
+owner).
 
 ## What "drop-in" means
 

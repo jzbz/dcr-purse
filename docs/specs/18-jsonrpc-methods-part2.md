@@ -2797,36 +2797,73 @@ implemented.
 
 ## 13. Open questions
 
+*Triage (2026-12-06, Phase 7 start):* every item below (1–11 and D1–D8) is
+now triaged — either answered by an accepted ADR / earlier phase,
+oracle-verified in Phase 7, deferred to Phases 9/10, or placed before the
+project owner in [PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md)
+(**OQ6–OQ10**).
+
 1. **Q-B7 reachability.** Confirm by oracle that `spendoutputs` panics
    when no change output results. If confirmed, upstream effectively
    never returns success in that case, so any non-crashing behaviour is
    compatible.
+   *(Triage, 2026-12-06: **answered by ADR-0012 Rule 2 + oracle-verified in
+   Phase 7** — skip change randomization and succeed when `change_index < 0`,
+   pinning Go's behaviour in the Phase 7 oracle and recording in
+   `PARITY.md`.)*
 2. **Q-B6 reachability.** Confirm the out-of-range index panics in
    `FetchOutput` and `SignTransaction`.
+   *(Triage, 2026-12-06: **answered by ADR-0012 Rule 2 + oracle-verified in
+   Phase 7** — return `-8` (`ErrRPCInvalidParameter`) on out-of-range index
+   instead of panicking, recording in `PARITY.md`.)*
 3. **Q-B26.** Can a wallet contain a ticket-shaped transaction without
    a ticket record (for example a ticket where the wallet holds only a
    commitment address)? Needs spec 04 / an oracle database.
+   *(Triage, 2026-12-06: **oracle-verified in Phase 7** against a prepared
+   commitment-only ticket state in the golden suite.)*
 4. **Q-R10 / 4.1.3.** Confirm that trailing data after a serialized
    transaction is ignored by `hex.NewDecoder` + `Deserialize`, and the
    exact error strings for truncated input and odd-length input.
+   *(Triage, 2026-12-06: **oracle-verified in Phase 7** — pinned in the
+   golden suite for `signrawtransaction`, `signrawtransactions`, and
+   `sendrawtransaction`.)*
 5. **Exact error text for `wire` deserialization failures** returned
    with `-22` (depends on `wire@v1.8.0` message error formatting; not
    enumerated here).
+   *(Triage, 2026-12-06: **answered by ADR-0011 + Phase 7 oracle** — exact
+   code `-22`, wire error wording pinned against Go where practical and
+   stdlib/wire leaves documented in `PARITY.md`.)*
 6. **`walletpubpassphrasechange` raw error text** for a wrong old
    passphrase (address-manager wording; spec 02).
+   *(Triage, 2026-12-06: **answered in Phase 3 + Phase 7 golden oracle** —
+   comes verbatim from `purse-udb` / `purse-wallet`; disposition of Q-B8
+   also included in **OQ7** of
+   [PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 7. **`PurchaseTickets` with `dontsigntx`**: whether `SplitTx` can be
    nil (which would make step 12 of 5.14 dereference nil) — spec 11.
+   *(Triage, 2026-12-06: **deferred to Phase 9 (Staking)** — `purchaseticket`
+   success path closes in Phase 9; see **OQ9** in
+   [PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 8. **`sendmany` with an empty `amounts` object**: behaviour of
    `SendOutputs` with zero outputs — spec 10.
+   *(Triage, 2026-12-06: **settled by Phase 4 `purse-wallet` + Phase 7
+   golden oracle** — verified directly against Go in the `sendmany` golden
+   test.)*
 9. **SPV `PublishTransactions` failure modes** as seen by
    `sendrawtransaction`, `sendfromtreasury`, `signrawtransactions`
    (no peers, rejection) — spec 14.
+   *(Triage, 2026-12-06: **deferred to Phase 10 (SPV)** — see **OQ9** in
+   [PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 10. **Q-B36 error text.** The exact message for a WIF with an unknown
     suite byte (8.2) was composed from the stdaddr and secp256k1
     sources, not observed; confirm by oracle.
+    *(Triage, 2026-12-06: **oracle-verified in Phase 7** in the
+    `signrawtransaction` / `importprivkey` golden suite.)*
 11. **`help` mutex across the dcrd call (Q-B41).** Reproduce the
     serialization (not observable except as latency) or release the
     lock before the round trip? Recommended: release it.
+    *(Triage, 2026-12-06: put to the owner as **OQ6** in
+    [PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 
 ### Decisions needed
 
@@ -2834,28 +2871,46 @@ implemented.
   Recommended: return an error (`-8` for a bad index; for
   `spendoutputs` without change, skip the randomisation and succeed),
   and record the divergence.
+  *(Triage, 2026-12-06: **answered by ADR-0012 Rule 2** — never panic;
+  return `-8` for bad index and skip change randomization in `spendoutputs`
+  when `change_index < 0`, recording in `PARITY.md`.)*
 - **D2.** Reproduce the malformed mainnet error of
   `setdisapprovepercent` (Q-B1) byte-for-byte? Recommended: yes; it is
   cheap and observable.
+  *(Triage, 2026-12-06: put to the owner in **OQ7** of
+  [PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 - **D3.** Reproduce `walletpubpassphrasechange`'s raw error text
   (Q-B8)? Recommended: yes (code `-14` is what clients match on, and
   the message must come from the wallet layer anyway).
+  *(Triage, 2026-12-06: put to the owner in **OQ7** of
+  [PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 - **D4.** Float-to-int overflow in `NewAmount` (Q-R1): follow amd64
   (most deployments; out-of-range becomes `i64::MIN`, i.e. rejected as
   negative) or Rust's saturation? Recommended: emulate amd64.
+  *(Triage, 2026-12-06: **answered in Phase 1** — already implemented and
+  pinned in `purse-dcrutil::Amount::from_btc`.)*
 - **D5.** Deterministic ordering for map-ordered outputs (Q-R2):
   recommended sorted by address / key / agenda ID for results, and
   input order as received for transaction outputs is **not** available
   for `sendmany` (JSON object) — choose sorted-by-address or a CSPRNG
   shuffle; shuffle is closer to upstream's privacy properties.
+  *(Triage, 2026-12-06: put to the owner as **OQ8** in
+  [PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 - **D6.** `redeemmultisigouts` off-by-one and zero-valued tail (Q-B5):
   reproduce exactly (recommended, it is observable and harmless) or
   fix.
+  *(Triage, 2026-12-06: put to the owner in **OQ7** of
+  [PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md), together with Phase 3's
+  carried `QK-0054`.)*
 - **D7.** Whether to keep `signrawtransactions` publishing directly to
   the backend without recording (Q-B9) and `sendfromtreasury` likewise
   (Q-B18). Recommended: reproduce; recording would change wallet
   balances seen by other calls.
+  *(Triage, 2026-12-06: put to the owner in **OQ7** of
+  [PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 - **D8.** `listunspent` `null` on empty (Q-B2): reproduce
   (recommended; clients written against dcrwallet already handle it,
   and switching to `[]` is a byte-level change).
+  *(Triage, 2026-12-06: put to the owner in **OQ7** of
+  [PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 

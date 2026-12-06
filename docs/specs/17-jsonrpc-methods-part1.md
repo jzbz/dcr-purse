@@ -2961,49 +2961,95 @@ available behind a trait.
 
 ## 13. Open questions
 
+*Triage (2026-12-06, Phase 7 start):* every item below (1–11) is now triaged
+— either answered by an accepted ADR / earlier phase decision, verified by
+the Phase 7 Go JSON-RPC oracle, deferred to Phase 10 (SPV), or placed before
+the project owner in [PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md)
+(**OQ7–OQ10**).
+
 1. **Reproduce or fix the defects?** `addmultisigaddress` returning `{}`
    (Q2), `getreceivedbyaccount` mis-indexing (Q4), `gettransaction.type`
    empty (Q11), the `auditreuse` nil dereference (Q3) and the
    non-finite `syncstatus` (Q14). A byte-compatible port reproduces Q2,
    Q4 and Q11; Q3 and Q14 are crashes with no useful behaviour to
    preserve. Needs a project-level rule.
+   *(Triage, 2026-12-06: **partially answered, remainder put to owner** —
+   Q3 (`auditreuse` nil deref) and Q14 (`syncstatus` non-finite) are
+   answered by ADR-0012 Rule 2 (return an error, never panic / emit
+   unmarshalable float); Q4 (`getreceivedbyaccount` `QK-0197`) is already
+   decided by Phase 5 OQ7 (a) (look up by `AccountNumber`); Q2
+   (`addmultisigaddress` `{}`) and Q11 (`gettransaction.type` empty) are
+   put to the owner in **OQ7** of
+   [PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 2. **`createrawtransaction` output order** (Q6): Go is random. Candidates:
    JSON document order (what callers expect) or sorted by address. Either
    is within Go's observable behaviour.
+   *(Triage, 2026-12-06: put to the owner as **OQ8** in
+   [PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 3. **Exactness of error messages built from Go library errors** (Q33):
    byte-identical (requires a Go-text table and oracle coverage) or
    code-identical with best-effort text.
+   *(Triage, 2026-12-06: **answered by ADR-0011** — byte-exact for
+   dcrwallet-authored strings, exact code + best-effort text for Go stdlib
+   leaves, with deviations recorded in `PARITY.md` and pinned by the
+   Phase 7 golden oracle.)*
 4. **Float-to-integer overflow in amounts** (Q8): replicate amd64 Go
    (`i64::MIN`) or saturate.
+   *(Triage, 2026-12-06: **answered in Phase 1** — `purse-dcrutil::Amount::from_btc`
+   already reproduces amd64 Go's `NewAmount` overflow semantics, verified
+   against Go in Phase 1.)*
 5. **UNVERIFIED: exact dcrd handling of forwarded `null` optional
    parameters** for `getblock`, `getblockheader`, `gettxout`. The wallet
    forwards `null` verbatim; what dcrd answers is defined by dcrd (and by
    dcroxide), not by this scope. Settled by a dcrd oracle run.
+   *(Triage, 2026-12-06: **oracle-verified in Phase 7** against `dcrd
+   release-v2.1.7` / `dcroxide 1587ca1` during the `dcrctl` and passthrough
+   tests.)*
 6. **UNVERIFIED: the complete list of error kinds and texts produced
    inside wallet-core calls** (`Consolidate`, `NewUnsignedTransaction`,
    `DiscoverActiveAddresses`, `FetchP2SHMultiSigOutput`,
    `ImportedAddresses`, the address manager's private-key path). This spec
    quotes those read during the deep dive; the owning specs (02, 04, 06 to
    10) are authoritative and should be cross-checked with the oracle.
+   *(Triage, 2026-12-06: **settled by Phases 3–5 + Phase 7 golden oracle**
+   — all owning wallet-core methods are implemented in `purse-udb` and
+   `purse-wallet`, and every handler error exit is captured verbatim against
+   Go in the Phase 7 golden suite.)*
 7. **UNVERIFIED: `importprivkey` with a non-ECDSA or unknown-type WIF.**
    `dcrutil.DecodeWIF` succeeds for Ed25519 and Schnorr keys and returns
    an empty key for an unknown signature-type byte
    (`dcrd/dcrutil/v4@v4.0.3/wif.go:137-160`); the outcome depends on
    `udb.Manager.ImportPrivateKey` (spec 02) and should be pinned with the
    oracle.
+   *(Triage, 2026-12-06: **oracle-verified in Phase 7** — pinned in the
+   Phase 7 `importprivkey` golden test against Go.)*
 8. **SPV `getblock` for unknown hashes** (Q13): keep the unbounded retry or
    add a timeout. A timeout changes behaviour only for requests that
    currently never complete.
+   *(Triage, 2026-12-06: **deferred to Phase 10 (SPV)** — SPV backend
+   behaviour is owned by Phase 10; see **OQ9** in
+   [PHASE7-QUESTIONS.md](../PHASE7-QUESTIONS.md).)*
 9. **Websocket panic policy**: Go aborts the process on a handler panic
    over websocket and drops the connection over POST. The Rust server
    needs a single documented policy (suggested: catch, log, reply
    `-32603`), which is a deliberate divergence.
+   *(Triage, 2026-12-06: **answered by ADR-0008 item 5 and ADR-0012 Rule 2**
+   — release builds keep `panic = "abort"` (`catch_unwind` is not recovery),
+   and every external input/handler path returns a typed RPC error instead
+   of panicking.)*
 10. **UNVERIFIED: can an SPV peer deliver a block with an empty regular
     tree to `getblock`?** (Q38). If yes, the Go panics at
     `methods.go:1464`; the port needs a defined answer (suggested:
     `-32603`). Settled by the block-receipt path in spec 14.
+    *(Triage, 2026-12-06: **answered by ADR-0012 Rule 2; SPV receipt
+    deferred to Phase 10** — `getblock` checks `transactions.is_empty()` and
+    returns `-32603` instead of indexing `[0]` and panicking.)*
 11. **Third backend kind** (Q41): if dcr-purse ever has a backend that is
     neither the dcrd-RPC syncer nor the SPV syncer, `getpeerinfo` (JSON
     `null` in Go), `getblock` (Go would call `Blocks` on it),
     `getblockheader` and `gettxout` (wallet-data path) need explicit
     rules.
+    *(Triage, 2026-12-06: **answered** — matches Go's exact `NetworkBackend`
+    dispatch: `getpeerinfo` returns JSON `null`; `getblock` calls
+    `backend.blocks`; `getblockheader` and `gettxout` fall back to the
+    wallet-data path.)*

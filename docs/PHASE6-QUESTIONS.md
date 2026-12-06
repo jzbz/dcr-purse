@@ -10,22 +10,25 @@ the project owner, **OQ1 to OQ9**, each with a short summary, verified
 source evidence at dcrwallet `54b85b33` and dcroxide `1587ca1`, options,
 and a recommendation, followed by the Phase 6 slice plan.
 
-**Status.** OQ1 to OQ9 are **pending project owner** (2026-12-06). Code
-work begins once they are decided.
+**Status.** All nine questions (OQ1 to OQ9) are **decided (project owner,
+2026-12-06)**, each as recommended below ("accept all recommendations").
+The owner also noted that no synced testnet3 node is currently running, so
+one will be synced locally when reaching slice P6. None of the nine remains
+pending owner.
 
 ## Summary
 
 | Question | In short | Status | Recommendation |
 |---|---|---|---|
-| OQ1 | Crate layout (`purse-wsrpc`, `purse-dcrd-client`, `purse-rpcsync`) and pure-Rust websocket client without bumping dcroxide pin (spec 15 §13.13) | pending owner | (a) three separate crates matching brief §6 and `PARITY.md`; self-contained RFC 6455 client in `purse-wsrpc` over `rustls` + `dcroxide-tlscrypto` + `dcroxide-gotls` + `crossbeam-channel` with pluggable `Dial` |
-| OQ2 | Websocket handshake: `permessage-deflate` offer and `User-Agent` header (spec 15 §13.1, §13.2) | pending owner | (a) omit `permessage-deflate` (no `flate2` dep; dcrd/dcroxide never accept it) and send `User-Agent: dcr-purse/0.1.0` (consistent with ADR-0005) |
-| OQ3 | `winningtickets` winner order (Q7) and lenient vs safe decoding (Q8/Q9/Q10/Q46; spec 15 §13.3, §13.4) | pending owner | (a) sort `winningtickets` keys numerically (lexicographic fallback, matching dcrd's `"0","1",...` indices); keep `json_test.go` codec parity while returning `Kind::Encoding` errors instead of panicking on Q9/Q46 null/missing replies |
-| OQ4 | `dcrd.RPC.StakeDifficulty` JSON key typo (`nextstakedifficulty` vs `next`, Q1; spec 15 §13.5) | pending owner | (a) reproduce Go's `(0, nil)` on the dead pre-DCP0001 path (ADR-0012 Rule 1) — or (b) decode `"next"` and pin Go's zero return in an oracle test |
-| OQ5 | Client certificate without CA file (Q11; spec 15 §13.6) | pending owner | (a) install `ClientCert`/`ClientKey` whenever non-empty (rather than silently dropping mTLS auth when `CA` is empty) |
-| OQ6 | Shutdown hang on `notifymixmessages` failure (Q16), waiting for in-flight handler (Q17), and queued notifications on failure (Q35; spec 15 §13.7, §13.14) | pending owner | (a) close websocket unconditionally on `Run` exit (fixing Q16 hang), drop still-queued notifications deterministically on client failure (Q35), and wait for any active handler to finish before `Run` returns (Q17) |
-| OQ7 | `wss://` with empty `CA` / system trust store fallback (Q44; spec 15 §13.16) | pending owner | (a) require an explicit `CA` PEM for `wss://` in Phase 6 (`Kind::Invalid` if empty) and defer optional platform root-store loading to Phase 12 (`gRPC RpcSync`) if needed |
-| OQ8 | Milestone M2 live-node acceptance (`dcrd release-v2.1.7`, `dcroxide 1587ca1`, Go `dcrwallet 54b85b33`) on simnet and testnet3 | pending owner | (a) automated mock-dcrd websocket tests in 4-platform CI + live simnet harness spawning `dcrd release-v2.1.7` and `dcroxide 1587ca1` locally (artifacts dir) + testnet3 account-by-account comparison against a local/owner testnet3 node (and confirm whether a synced testnet3 node is already available) |
-| OQ9 | Voting and mixing hooks on `purse-rpcsync::Syncer` before Phases 9 and 11 | pending owner | (a) optional `VotingHook` / `MixingHook` traits on `Syncer` (plus lightweight `TSpendCache` on `Wallet`) so Phase 6 builds and tests all 5 notification paths without premature Phase 9/11 code in `purse-wallet` |
+| OQ1 | Crate layout (`purse-wsrpc`, `purse-dcrd-client`, `purse-rpcsync`) and pure-Rust websocket client without bumping dcroxide pin (spec 15 §13.13) | decided (project owner, 2026-12-06): (a) | (a) three separate crates matching brief §6 and `PARITY.md`; self-contained RFC 6455 client in `purse-wsrpc` over `rustls` + `dcroxide-tlscrypto` + `dcroxide-gotls` + `crossbeam-channel` with pluggable `Dial` |
+| OQ2 | Websocket handshake: `permessage-deflate` offer and `User-Agent` header (spec 15 §13.1, §13.2) | decided (project owner, 2026-12-06): (a) | (a) omit `permessage-deflate` (no `flate2` dep; dcrd/dcroxide never accept it) and send `User-Agent: dcr-purse/0.1.0` (consistent with ADR-0005) |
+| OQ3 | `winningtickets` winner order (Q7) and lenient vs safe decoding (Q8/Q9/Q10/Q46; spec 15 §13.3, §13.4) | decided (project owner, 2026-12-06): (a) | (a) sort `winningtickets` keys numerically (lexicographic fallback, matching dcrd's `"0","1",...` indices); keep `json_test.go` codec parity while returning `Kind::Encoding` errors instead of panicking on Q9/Q46 null/missing replies |
+| OQ4 | `dcrd.RPC.StakeDifficulty` JSON key typo (`nextstakedifficulty` vs `next`, Q1; spec 15 §13.5) | decided (project owner, 2026-12-06): (a) | (a) reproduce Go's `(0, nil)` on the dead pre-DCP0001 path (ADR-0012 Rule 1) — or (b) decode `"next"` and pin Go's zero return in an oracle test |
+| OQ5 | Client certificate without CA file (Q11; spec 15 §13.6) | decided (project owner, 2026-12-06): (a) | (a) install `ClientCert`/`ClientKey` whenever non-empty (rather than silently dropping mTLS auth when `CA` is empty) |
+| OQ6 | Shutdown hang on `notifymixmessages` failure (Q16), waiting for in-flight handler (Q17), and queued notifications on failure (Q35; spec 15 §13.7, §13.14) | decided (project owner, 2026-12-06): (a) | (a) close websocket unconditionally on `Run` exit (fixing Q16 hang), drop still-queued notifications deterministically on client failure (Q35), and wait for any active handler to finish before `Run` returns (Q17) |
+| OQ7 | `wss://` with empty `CA` / system trust store fallback (Q44; spec 15 §13.16) | decided (project owner, 2026-12-06): (a) | (a) require an explicit `CA` PEM for `wss://` in Phase 6 (`Kind::Invalid` if empty) and defer optional platform root-store loading to Phase 12 (`gRPC RpcSync`) if needed |
+| OQ8 | Milestone M2 live-node acceptance (`dcrd release-v2.1.7`, `dcroxide 1587ca1`, Go `dcrwallet 54b85b33`) on simnet and testnet3 | decided (project owner, 2026-12-06): (a); sync testnet3 node locally at P6 | (a) automated mock-dcrd websocket tests in 4-platform CI + live simnet harness spawning `dcrd release-v2.1.7` and `dcroxide 1587ca1` locally (artifacts dir) + testnet3 account-by-account comparison against a local/owner testnet3 node (and confirm whether a synced testnet3 node is already available) |
+| OQ9 | Voting and mixing hooks on `purse-rpcsync::Syncer` before Phases 9 and 11 | decided (project owner, 2026-12-06): (a) | (a) optional `VotingHook` / `MixingHook` traits on `Syncer` (plus lightweight `TSpendCache` on `Wallet`) so Phase 6 builds and tests all 5 notification paths without premature Phase 9/11 code in `purse-wallet` |
 
 ---
 

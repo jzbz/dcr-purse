@@ -30,6 +30,7 @@ require (
 	github.com/decred/slog v1.2.0
 	github.com/decred/vspd/client/v4 v4.0.2
 	github.com/decred/vspd/types/v3 v3.0.0
+	github.com/gorilla/websocket v1.5.1
 	github.com/jrick/bitset v1.0.0
 	github.com/jrick/logrotate v1.0.0
 	go.etcd.io/bbolt v1.3.12
@@ -46,7 +47,6 @@ require (
 	github.com/decred/dcrd/database/v3 v3.0.3 // indirect
 	github.com/decred/dcrd/dcrec/edwards/v2 v2.0.4 // indirect
 	github.com/decred/dcrd/dcrjson/v4 v4.2.0 // indirect
-	github.com/gorilla/websocket v1.5.1 // indirect
 	github.com/jrick/wsrpc/v2 v2.3.8 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.8 // indirect
 	golang.org/x/sys v0.48.0 // indirect

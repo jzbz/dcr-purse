@@ -247,7 +247,7 @@ Phases are ordered by dependency and sized S/M/L/XL including tests. Every exit 
 
 - `purse-wsrpc` (websocket client, JSON-RPC 2.0 framing), `purse-dcrd-client` (the 25 dcrd methods and 5 notifications), `purse-rpcsync`.
 - **Exit — milestone M2:** (ADR-0013 Open point 6, decided as proposed, project owner, 2026-11-22; until then Proposed), replacing "imports a Go-created simnet wallet": dcr-purse restores a Go-created simnet wallet from its seed, syncs through dcrd **and** through dcroxide, tracks sends and receives, survives dcrd restarts and reorgs, and agrees on balances and history with a Go dcrwallet restored from the same seed against the same chain. The scenario wallet holds only seed-derived state within the default gap limits, so both also agree on balances and mined history with the Go wallet the seed came from. Then the same on testnet3, compared account by account with Go.
-- **Status (2026-12-06):** open-question triage for spec 15 (`docs/specs/15-dcrd-rpc-sync.md` §13) and Phase 6 exit/hook questions is recorded as dated notes of 2026-12-06 in spec 15 §13 and in [PHASE6-QUESTIONS.md](PHASE6-QUESTIONS.md) (OQ1–OQ9, pending project owner). Code work starts once OQ1–OQ9 are decided.
+- **Status (2026-12-06):** open-question triage for spec 15 (`docs/specs/15-dcrd-rpc-sync.md` §13) and Phase 6 exit/hook questions is recorded as dated notes of 2026-12-06 in spec 15 §13 and in [PHASE6-QUESTIONS.md](PHASE6-QUESTIONS.md); all nine questions (OQ1 to OQ9) are **decided (project owner, 2026-12-06)**, each as recommended ("accept all recommendations"; a local testnet3 node will be synced when reaching slice P6). Slice P1 (`crates/purse-wsrpc`) starting.
 
 ### Phase 7 — JSON-RPC server *(XL)* — specs 16, 17, 18
 

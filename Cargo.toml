@@ -18,30 +18,47 @@ repository = "https://github.com/jzbz/dcr-purse"
 # Every dcroxide crate names the same `rev`; move them together.
 [workspace.dependencies]
 dcroxide-base58 = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
+dcroxide-certgen = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-crypto = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-dcrec = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-dcrjson = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-gcs = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa", default-features = false }
+dcroxide-gotls = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-stake = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa", default-features = false }
 dcroxide-standalone = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
+dcroxide-tlscrypto = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 
+purse-ctx = { path = "crates/purse-ctx" }
 purse-dcrutil = { path = "crates/purse-dcrutil" }
 purse-errors = { path = "crates/purse-errors" }
 purse-testutil = { path = "crates/purse-testutil" }
 purse-txauthor = { path = "crates/purse-txauthor" }
 purse-txrules = { path = "crates/purse-txrules" }
 
+# ADR-0008 channel primitive for synchronous OS-thread orchestration.
+crossbeam-channel = "0.5"
+# Pure-Rust TLS matching dcroxide-gotls's exact feature set (no ring/aws-lc).
+rustls = { version = "0.23.46", default-features = false, features = [
+    "std",
+    "tls12",
+    "logging",
+    "custom-provider",
+] }
+rustls-webpki = { version = "0.103.16", default-features = false, features = ["std"] }
 # The wallet store's engine (ADR-0003 Decision item 1): one exact release,
 # moved in step with dcroxide (ADR-0006 rule 5), whose lock resolves 5.0.0 at
 # the pinned revision.  `std` is redb's only default feature and is needed
 # for file-backed databases.
 redb = "=5.0.0"
 
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1 = "0.11"
+zeroize = "1.9"
 
 # redb is built with optimisations in test builds too: the store's
 # power-loss, migration and model suites reopen thousands of images, and

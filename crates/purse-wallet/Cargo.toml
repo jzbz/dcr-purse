@@ -48,6 +48,8 @@ dcroxide-txscript.workspace = true
 # MsgTx, MsgBlock, OutPoint and the mixing messages a NetworkBackend
 # carries.
 dcroxide-wire.workspace = true
+# Shared cancellation context (`Ctx`, `Cancel`, `CANCELED`; ADR-0008).
+purse-ctx.workspace = true
 # Amount: the relay fee and `StakeDifficulty`.
 purse-dcrutil.workspace = true
 # Op/Kind and the rendering of every error the wallet returns (ADR-0011).

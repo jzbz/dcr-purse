@@ -1,0 +1,30 @@
+[package]
+name = "purse-wsrpc"
+description = "Pure-Rust JSON-RPC 2.0 over WebSocket client mirroring jrick/wsrpc/v2 (brief Phase 6, spec 15)"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+dcroxide-gotls.workspace = true
+dcroxide-tlscrypto.workspace = true
+getrandom = "0.4"
+purse-ctx.workspace = true
+purse-errors.workspace = true
+rustls.workspace = true
+rustls-webpki.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sha1.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+dcroxide-certgen.workspace = true
+purse-testutil.workspace = true
+
+[lints]
+workspace = true

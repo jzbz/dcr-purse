@@ -177,6 +177,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-channel"
+version = "0.5.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "crossbeam-deque"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -691,6 +700,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "purse-ctx"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "purse-errors",
+]
+
+[[package]]
 name = "purse-dcrutil"
 version = "0.1.0"
 dependencies = [
@@ -857,6 +874,7 @@ dependencies = [
  "dcroxide-txscript",
  "dcroxide-wire",
  "purse-chain",
+ "purse-ctx",
  "purse-dcrutil",
  "purse-errors",
  "purse-hdkeychain",

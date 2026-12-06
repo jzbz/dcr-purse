@@ -1,0 +1,16 @@
+[package]
+name = "purse-ctx"
+description = "Shared cancellation context (`Ctx`, `Cancel`, `CANCELED`) across dcr-purse crates (ADR-0008)"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+purse-errors.workspace = true
+
+[lints]
+workspace = true

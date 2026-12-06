@@ -1,0 +1,19 @@
+[package]
+name = "purse-rpctypes"
+description = "Wallet JSON-RPC command, result, and help definitions mirroring dcrwallet's rpc/jsonrpc/types and internal/rpchelp packages"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+dcroxide-dcrjson.workspace = true
+dcroxide-rpctypes.workspace = true
+
+[dev-dependencies]
+purse-testutil.workspace = true
+
+[lints]
+workspace = true

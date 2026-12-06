@@ -415,6 +415,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dcroxide-rpctypes"
+version = "0.1.0"
+source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+dependencies = [
+ "dcroxide-dcrjson",
+]
+
+[[package]]
 name = "dcroxide-secp256k1-vartime"
 version = "0.1.0"
 source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
@@ -1086,6 +1094,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
+]
+
+[[package]]
+name = "purse-rpctypes"
+version = "0.1.0"
+dependencies = [
+ "dcroxide-dcrjson",
+ "dcroxide-rpctypes",
+ "purse-testutil",
 ]
 
 [[package]]

@@ -1061,6 +1061,7 @@ dependencies = [
  "dcroxide-chainhash",
  "dcroxide-gcs",
  "dcroxide-stake",
+ "dcroxide-standalone",
  "dcroxide-txscript",
  "dcroxide-wire",
  "purse-chain",
@@ -1068,12 +1069,14 @@ dependencies = [
  "purse-dcrd-client",
  "purse-dcrutil",
  "purse-errors",
+ "purse-snacl",
  "purse-store",
  "purse-udb",
  "purse-wallet",
  "purse-wsrpc",
  "redb",
  "serde_json",
+ "sha1",
 ]
 
 [[package]]

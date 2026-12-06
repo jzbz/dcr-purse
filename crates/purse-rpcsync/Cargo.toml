@@ -30,5 +30,8 @@ serde_json = { workspace = true, features = ["raw_value"] }
 
 [dev-dependencies]
 dcroxide-chaincfg.workspace = true
+dcroxide-standalone.workspace = true
+purse-snacl = { path = "../purse-snacl" }
 purse-udb = { path = "../purse-udb" }
 redb.workspace = true
+sha1.workspace = true

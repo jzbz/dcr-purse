@@ -57,8 +57,11 @@ use crate::wallet::Wallet;
 /// Go's `wire.MaxBlocksPerMsg` (`wallet/discovery.go:70`, `:318`).
 const MAX_BLOCKS_PER_MSG: usize = 500;
 
-/// Go's `filterBlocks` batch size (`wallet/discovery.go:395`).
-const FILTER_BLOCKS_BATCH: usize = 2000;
+/// Maximum total probe scripts combined per R2 batched filter pass in
+/// `find_addrs_cfilters` (ADR-0014 §3 R2), bounding GCS false-positive rate
+/// (`Q / 784_931`) while still collapsing the entire ~27-step `"not found"`
+/// binary-search chain into 1–3 passes for typical account counts.
+const R2_MAX_PROBE_SCRIPTS: usize = 4096;
 
 /// Go's `SyncAccountToAddrIndex` chunk size during discovery persistence
 /// (`wallet/discovery.go:854`).
@@ -168,13 +171,6 @@ struct AccountUsage {
     int_hi: u32,
 }
 
-#[derive(Clone, Copy)]
-struct ScriptPath {
-    usage_index: usize,
-    branch: u32,
-    index: u32,
-}
-
 struct AddrFinder {
     gap_limit: u32,
     segments: u32,
@@ -261,55 +257,56 @@ impl Wallet {
         })
     }
 
-    /// Go's `filterBlocks` (`wallet/discovery.go:363-416`): scans all
-    /// main-chain cfilters from `start_block` to tip, returning every block
-    /// hash whose v2 committed filter matches any script in `data`.
-    ///
-    /// Uses [`Wallet::load_main_chain_cfilters`], which validates main-chain
-    /// membership (OQ10 (b) / QK-0751) and fetches missing below-birthday
+    /// Loads all main-chain committed filters from `start_block` to tip once
+    /// into `cached_filters` (ADR-0014 §3 R1), validating main-chain
+    /// membership (OQ10 (b) / QK-0751) and fetching any missing below-birthday
     /// filters on demand (ADR-0019 FB2).
-    fn filter_blocks(
+    fn ensure_main_chain_cfilters<'a>(
         &self,
         ctx: &Ctx,
         n: &dyn NetworkBackend,
         start_block: &Hash,
-        data: &[Vec<u8>],
-    ) -> Result<Vec<Hash>, AnyError> {
-        if data.is_empty() {
-            return Ok(Vec::new());
+        cached_filters: &'a mut Option<Vec<MainChainFilter>>,
+    ) -> Result<&'a [MainChainFilter], AnyError> {
+        if cached_filters.is_none() {
+            let span_len: usize = self.store().view(|tx| -> Result<usize, AnyError> {
+                let mut r = tx;
+                let (in_main, _) = self
+                    .tx_store()
+                    .block_in_main_chain(&mut r, &purse_store::Hash32(start_block.0))?;
+                if !in_main {
+                    return Err(e!(
+                        Kind::NotExist,
+                        errorf!("starting block {start_block} is not in main chain")
+                    )
+                    .into());
+                }
+                let raw_hdr = self
+                    .tx_store()
+                    .get_block_header(&mut r, &purse_store::Hash32(start_block.0))?;
+                let start_h = purse_udb::txstore::extract_block_header_height(&raw_hdr);
+                let (_, tip_h) = self.tx_store().main_chain_tip(&mut r)?;
+                let count = tip_h.saturating_sub(start_h).saturating_add(1);
+                Ok(usize::try_from(count).unwrap_or(0))
+            })?;
+            let loaded = self.load_main_chain_cfilters(ctx, n, start_block, true, span_len)?;
+            *cached_filters = Some(loaded);
         }
-        let data_refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
-        let mut matches = Vec::new();
-        let mut start_hash = *start_block;
-        let mut inclusive = true;
-
-        loop {
-            if let Some(err) = ctx.err() {
-                return Err(err);
-            }
-            let filters =
-                self.load_main_chain_cfilters(ctx, n, &start_hash, inclusive, FILTER_BLOCKS_BATCH)?;
-            if filters.is_empty() {
-                break;
-            }
-            let last_hash = filters[filters.len().saturating_sub(1)].block_hash;
-            match_filters_into(&filters, &data_refs, &mut matches);
-            start_hash = last_hash;
-            inclusive = false;
-        }
-        Ok(matches)
+        Ok(cached_filters.as_deref().unwrap_or(&[]))
     }
 
     /// Go's `findLastUsedAccount` (cfilter variant, `wallet/discovery.go:418-535`)
-    /// with **OQ2 (b) (QK-0229)** fixed: after the linear scan of `[0, 2 *
-    /// acct_gap_limit)`, runs a true binary search (`lo = mid + 1` on used
-    /// segments, `hi = mid - 1` on unused segments) instead of Go's broken
-    /// halving probe.
+    /// with **OQ2 (b) (QK-0229)** fixed and **ADR-0014 R1/R3** filter reuse:
+    /// after the linear scan of `[0, 2 * acct_gap_limit)`, runs a true binary
+    /// search (`lo = mid + 1` on used segments, `hi = mid - 1` on unused
+    /// segments) instead of Go's broken halving probe.
+    #[allow(clippy::too_many_arguments, reason = "internal discovery helper")]
     fn find_last_used_account_cfilters(
         &self,
         ctx: &Ctx,
         n: &dyn NetworkBackend,
         block_cache: &mut BlockCommitmentCache,
+        cached_filters: &mut Option<Vec<MainChainFilter>>,
         coin_type_xpriv: &ExtendedKey,
         gap_limit: u32,
         start_block: &Hash,
@@ -320,6 +317,8 @@ impl Wallet {
             .ok_or_else(|| {
                 AnyError::from(e!(Kind::Invalid, "account gap limit must be positive"))
             })?;
+
+        let fs = self.ensure_main_chain_cfilters(ctx, n, start_block, cached_filters)?;
 
         let mut last_used_in_range = |begin: u32, end: u32| -> Result<Option<u32>, AnyError> {
             let capped_end = if end >= HARDENED_KEY_START {
@@ -358,19 +357,25 @@ impl Wallet {
                 }
             }
 
-            let search_blocks = self.filter_blocks(ctx, n, start_block, &addr_scripts)?;
+            let mut search_blocks = Vec::new();
+            if !addr_scripts.is_empty() {
+                let data_refs: Vec<&[u8]> = addr_scripts.iter().map(Vec::as_slice).collect();
+                // Skip blocks already cached in `block_cache`, then check all
+                // cached commitments against `addr_scripts` (O(1) per script).
+                match_uncached_filters_into(fs, block_cache, &data_refs, &mut search_blocks);
+            }
             cache_missing_commitments(ctx, n, block_cache, &search_blocks)?;
 
+            let all_committed: HashSet<&[u8]> = block_cache
+                .values()
+                .flat_map(|s| s.iter().map(Vec::as_slice))
+                .collect();
             let mut found: Option<u32> = None;
-            for b in &search_blocks {
-                if let Some(commitments) = block_cache.get(b) {
-                    for script in &addr_scripts {
-                        if commitments.contains(script)
-                            && let Some(&acct) = addr_script_accts.get(script)
-                        {
-                            found = Some(found.map_or(acct, |cur| cur.max(acct)));
-                        }
-                    }
+            for script in &addr_scripts {
+                if all_committed.contains(script.as_slice())
+                    && let Some(&acct) = addr_script_accts.get(script)
+                {
+                    found = Some(found.map_or(acct, |cur| cur.max(acct)));
                 }
             }
             Ok(found)
@@ -551,143 +556,151 @@ impl Wallet {
     }
 
     /// Go's `addrFinder.find` (`wallet/discovery.go:185-359`): synchronized
-    /// binary search over all accounts' branches using main-chain cfilters
-    /// loaded via [`Wallet::load_main_chain_cfilters`] (OQ10 (b) + ADR-0019
-    /// FB2).
+    /// binary search over all accounts' branches using cached main-chain
+    /// cfilters (ADR-0014 R1, R2, R3; OQ10 (b); ADR-0019 FB2).
+    ///
+    /// Applies **ADR-0014 R2**: for each active branch, batches its remaining
+    /// `"not found"` binary-search chain (capped so total probe scripts stay
+    /// within [`R2_MAX_PROBE_SCRIPTS`]) into a single parallel filter pass,
+    /// fetches commitments for any matching blocks, and replays each branch's
+    /// exact bisection decisions in memory — yielding identical `last_used`
+    /// results to Go in `1 + F` passes instead of ~27.
     fn find_addrs_cfilters(
         &self,
         ctx: &Ctx,
         n: &dyn NetworkBackend,
         start_block: &Hash,
+        cached_filters: &mut Option<Vec<MainChainFilter>>,
         finder: &mut AddrFinder,
     ) -> Result<(), AnyError> {
-        // Compute total main-chain blocks from start_block to tip (and validate
-        // main-chain membership via load_main_chain_cfilters).
-        let span_len: usize = self.store().view(|tx| -> Result<usize, AnyError> {
-            let mut r = tx;
-            let raw_hdr = self
-                .tx_store()
-                .get_block_header(&mut r, &purse_store::Hash32(start_block.0))?;
-            let start_h = purse_udb::txstore::extract_block_header_height(&raw_hdr);
-            let (_, tip_h) = self.tx_store().main_chain_tip(&mut r)?;
-            let count = tip_h.saturating_sub(start_h).saturating_add(1);
-            Ok(usize::try_from(count).unwrap_or(0))
-        })?;
-        let fs = self.load_main_chain_cfilters(ctx, n, start_block, true, span_len)?;
+        let fs = self.ensure_main_chain_cfilters(ctx, n, start_block, cached_filters)?;
+        let gap = finder.gap_limit;
+        let segments = finder.segments;
+
+        struct BranchProbeChain {
+            usage_idx: usize,
+            branch: u32,
+            /// Each entry is `(mid, begin_idx, start_in_data, len_in_data)`.
+            steps: Vec<(u32, u32, usize, usize)>,
+        }
 
         loop {
             if let Some(err) = ctx.err() {
                 return Err(err);
             }
 
+            let active_branches = finder
+                .usage
+                .iter()
+                .map(|u| {
+                    usize::from(u.ext_lo <= u.ext_hi && u.ext_hi < segments)
+                        .saturating_add(usize::from(u.int_lo <= u.int_hi && u.int_hi < segments))
+                })
+                .sum::<usize>();
+            if active_branches == 0 {
+                return Ok(());
+            }
+
+            let per_step_scripts =
+                active_branches.saturating_mul(usize::try_from(gap).unwrap_or(1));
+            let max_chain_steps = R2_MAX_PROBE_SCRIPTS
+                .checked_div(per_step_scripts.max(1))
+                .unwrap_or(1)
+                .clamp(1, 32);
+
             let mut data: Vec<Vec<u8>> = Vec::new();
-            let mut scr_paths: HashMap<Vec<u8>, ScriptPath> = HashMap::new();
+            let mut chains: Vec<BranchProbeChain> = Vec::with_capacity(active_branches);
 
             for (usage_idx, u) in finder.usage.iter().enumerate() {
-                let mut add_branch = |branch_pub: &ExtendedKey,
-                                      branch: u32,
-                                      lo: u32,
-                                      hi: u32|
+                let mut build_chain = |branch_pub: &ExtendedKey,
+                                       branch: u32,
+                                       lo: u32,
+                                       hi: u32|
                  -> Result<(), AnyError> {
-                    if lo > hi || hi >= finder.segments {
+                    if lo > hi || hi >= segments {
                         return Ok(());
                     }
-                    let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
-                    let begin = mid.saturating_mul(finder.gap_limit);
-                    let addrs = derive_child_addresses(
-                        branch_pub,
-                        begin,
-                        finder.gap_limit,
-                        self.chain_params(),
-                    )
-                    .map_err(AnyError::foreign)?;
-                    for (i, addr) in addrs.into_iter().enumerate() {
-                        let (_, scr) = addr.payment_script();
-                        let i_u32 = u32::try_from(i).unwrap_or(u32::MAX);
-                        scr_paths.insert(
-                            scr.clone(),
-                            ScriptPath {
-                                usage_index: usage_idx,
-                                branch,
-                                index: begin.wrapping_add(i_u32),
-                            },
-                        );
-                        data.push(scr);
+                    let mut steps = Vec::new();
+                    let mut cur_hi = hi;
+                    for _ in 0..max_chain_steps {
+                        if lo > cur_hi || cur_hi >= segments {
+                            break;
+                        }
+                        let mid = lo.saturating_add(cur_hi.saturating_sub(lo) / 2);
+                        let begin = mid.saturating_mul(gap);
+                        let addrs =
+                            derive_child_addresses(branch_pub, begin, gap, self.chain_params())
+                                .map_err(AnyError::foreign)?;
+                        let start_off = data.len();
+                        for addr in addrs {
+                            let (_, scr) = addr.payment_script();
+                            data.push(scr);
+                        }
+                        steps.push((mid, begin, start_off, data.len().saturating_sub(start_off)));
+                        if mid == 0 || mid == lo {
+                            break;
+                        }
+                        cur_hi = mid.saturating_sub(1);
+                    }
+                    if !steps.is_empty() {
+                        chains.push(BranchProbeChain {
+                            usage_idx,
+                            branch,
+                            steps,
+                        });
                     }
                     Ok(())
                 };
 
-                add_branch(&u.ext_key, EXTERNAL_BRANCH, u.ext_lo, u.ext_hi)?;
-                add_branch(&u.int_key, INTERNAL_BRANCH, u.int_lo, u.int_hi)?;
+                build_chain(&u.ext_key, EXTERNAL_BRANCH, u.ext_lo, u.ext_hi)?;
+                build_chain(&u.int_key, INTERNAL_BRANCH, u.int_lo, u.int_hi)?;
             }
 
             if data.is_empty() {
                 return Ok(());
             }
 
-            // Match against all filters not already cached, then fetch and
-            // cache newly matched blocks in chunks of MAX_BLOCKS_PER_MSG.
+            // Single parallel pass across all uncached filters for all batched
+            // probe scripts (ADR-0014 R2 + R3), then fetch newly matched blocks.
             let data_refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
             let mut to_fetch = Vec::new();
-            match_uncached_filters_into(&fs, &finder.commitments, &data_refs, &mut to_fetch);
+            match_uncached_filters_into(fs, &finder.commitments, &data_refs, &mut to_fetch);
             cache_missing_commitments(ctx, n, &mut finder.commitments, &to_fetch)?;
 
-            // Check cached commitments against this iteration's scripts.
-            for commitments in finder.commitments.values() {
-                for scr in &data {
-                    if !commitments.contains(scr) {
-                        continue;
-                    }
-                    if let Some(&path) = scr_paths.get(scr) {
-                        let u = &mut finder.usage[path.usage_index];
-                        match path.branch {
-                            EXTERNAL_BRANCH
-                                if u.ext_last_used == u32::MAX || path.index > u.ext_last_used =>
-                            {
-                                u.ext_last_used = path.index;
-                            }
-                            INTERNAL_BRANCH
-                                if u.int_last_used == u32::MAX || path.index > u.int_last_used =>
-                            {
-                                u.int_last_used = path.index;
-                            }
-                            _ => {}
+            // Flatten all cached block commitments once per round for O(1) script lookups.
+            let all_committed: HashSet<&[u8]> = finder
+                .commitments
+                .values()
+                .flat_map(|s| s.iter().map(Vec::as_slice))
+                .collect();
+
+            // Replay each branch's exact bisection steps in Go order.
+            for chain in chains {
+                let u = &mut finder.usage[chain.usage_idx];
+                let (lo_ref, hi_ref, last_used_ref) = match chain.branch {
+                    EXTERNAL_BRANCH => (&mut u.ext_lo, &mut u.ext_hi, &mut u.ext_last_used),
+                    _ => (&mut u.int_lo, &mut u.int_hi, &mut u.int_last_used),
+                };
+                for (mid, begin, start_off, len) in chain.steps {
+                    let mut highest_hit: Option<u32> = None;
+                    for (i, scr) in data[start_off..start_off.saturating_add(len)]
+                        .iter()
+                        .enumerate()
+                    {
+                        if all_committed.contains(scr.as_slice()) {
+                            let i_u32 = u32::try_from(i).unwrap_or(u32::MAX);
+                            let idx = begin.wrapping_add(i_u32);
+                            highest_hit = Some(highest_hit.map_or(idx, |cur| cur.max(idx)));
                         }
                     }
-                }
-            }
-
-            // Advance binary search bounds for next iteration.
-            for u in &mut finder.usage {
-                if u.ext_lo <= u.ext_hi && u.ext_hi < finder.segments {
-                    let mid = u
-                        .ext_lo
-                        .saturating_add(u.ext_hi.saturating_sub(u.ext_lo) / 2);
-                    let begin = mid.saturating_mul(finder.gap_limit);
-                    let end = begin.saturating_add(finder.gap_limit);
-                    if u.ext_last_used != u32::MAX
-                        && u.ext_last_used >= begin
-                        && u.ext_last_used < end
-                    {
-                        u.ext_lo = mid.saturating_add(1);
-                    } else {
-                        u.ext_hi = mid.wrapping_sub(1);
+                    if let Some(hit_idx) = highest_hit {
+                        if *last_used_ref == u32::MAX || hit_idx > *last_used_ref {
+                            *last_used_ref = hit_idx;
+                        }
+                        *lo_ref = mid.saturating_add(1);
+                        break;
                     }
-                }
-                if u.int_lo <= u.int_hi && u.int_hi < finder.segments {
-                    let mid = u
-                        .int_lo
-                        .saturating_add(u.int_hi.saturating_sub(u.int_lo) / 2);
-                    let begin = mid.saturating_mul(finder.gap_limit);
-                    let end = begin.saturating_add(finder.gap_limit);
-                    if u.int_last_used != u32::MAX
-                        && u.int_last_used >= begin
-                        && u.int_last_used < end
-                    {
-                        u.int_lo = mid.saturating_add(1);
-                    } else {
-                        u.int_hi = mid.wrapping_sub(1);
-                    }
+                    *hi_ref = mid.wrapping_sub(1);
                 }
             }
         }
@@ -701,7 +714,8 @@ impl Wallet {
     ///
     /// If the wallet is on the legacy coin type, no usage is found, and
     /// `disable_coin_type_upgrades` is `false`, upgrades to SLIP0044 and runs
-    /// discovery a second time.
+    /// discovery a second time, reusing already-loaded main-chain cfilters and
+    /// cached block commitments (ADR-0014 §3 R1).
     ///
     /// # Errors
     ///
@@ -713,6 +727,30 @@ impl Wallet {
         start_block: &Hash,
         discover_accts: bool,
         gap_limit: u32,
+    ) -> Result<(), AnyError> {
+        let mut cached_filters: Option<Vec<MainChainFilter>> = None;
+        let mut block_addresses = BlockCommitmentCache::new();
+        self.discover_active_addresses_inner(
+            ctx,
+            n,
+            start_block,
+            discover_accts,
+            gap_limit,
+            &mut cached_filters,
+            &mut block_addresses,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "internal R1 cache threading")]
+    fn discover_active_addresses_inner(
+        &self,
+        ctx: &Ctx,
+        n: &dyn NetworkBackend,
+        start_block: &Hash,
+        discover_accts: bool,
+        gap_limit: u32,
+        cached_filters: &mut Option<Vec<MainChainFilter>>,
+        block_addresses: &mut BlockCommitmentCache,
     ) -> Result<(), AnyError> {
         const OP: Op = Op::new("wallet.DiscoverActiveAddresses");
         let (_, slip0044_coin_type) = udb_coin_types(&ChainParams::from(self.chain_params()));
@@ -728,8 +766,6 @@ impl Wallet {
                 }
             })
             .map_err(wrap(OP))?;
-
-        let mut block_addresses = BlockCommitmentCache::new();
 
         // 1. Account discovery (seed restore).
         if discover_accts {
@@ -747,7 +783,8 @@ impl Wallet {
                 self.find_last_used_account_cfilters(
                     ctx,
                     n,
-                    &mut block_addresses,
+                    block_addresses,
+                    cached_filters,
                     &coin_type_priv_key,
                     gap_limit,
                     start_block,
@@ -809,7 +846,7 @@ impl Wallet {
 
         // 2. Address discovery within every known account.
         let mut finder = self
-            .new_addr_finder(gap_limit, block_addresses)
+            .new_addr_finder(gap_limit, std::mem::take(block_addresses))
             .map_err(wrap(OP))?;
         let prior_last_used: Vec<(u32, u32)> = finder
             .usage
@@ -817,13 +854,13 @@ impl Wallet {
             .map(|u| (u.ext_last_used, u.int_last_used))
             .collect();
 
-        if let Some(rpc) = n.used_addresses_querier() {
+        let find_res = if let Some(rpc) = n.used_addresses_querier() {
             self.find_addrs_exists(ctx, rpc, &mut finder)
-                .map_err(wrap(OP))?;
         } else {
-            self.find_addrs_cfilters(ctx, n, start_block, &mut finder)
-                .map_err(wrap(OP))?;
-        }
+            self.find_addrs_cfilters(ctx, n, start_block, cached_filters, &mut finder)
+        };
+        *block_addresses = std::mem::take(&mut finder.commitments);
+        find_res.map_err(wrap(OP))?;
 
         // 3. Persist discovered addresses + gap_limit buffer in 256-child chunks
         //    and update last_used / cursor without moving cursors backwards.
@@ -907,100 +944,30 @@ impl Wallet {
             return Ok(());
         }
 
-        // Perform address discovery a second time using the upgraded coin type.
-        self.discover_active_addresses(ctx, n, start_block, discover_accts, gap_limit)
+        // Perform address discovery a second time using the upgraded coin type,
+        // reusing the already-loaded main-chain cfilters and block cache (R1).
+        self.discover_active_addresses_inner(
+            ctx,
+            n,
+            start_block,
+            discover_accts,
+            gap_limit,
+            cached_filters,
+            block_addresses,
+        )
     }
 }
 
 /// Matches a slice of `MainChainFilter`s against `data_refs` (parallelizing on
-/// large batches via `std::thread::scope`) and appends matching block hashes
-/// in block order.
-fn match_filters_into(filters: &[MainChainFilter], data_refs: &[&[u8]], out: &mut Vec<Hash>) {
-    if filters.len() < 128 {
-        for cf in filters {
-            if cf.filter.n() > 0 && cf.filter.matches_any(cf.key, data_refs) {
-                out.push(cf.block_hash);
-            }
-        }
-        return;
-    }
-
-    let workers = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-        .min(filters.len());
-    let chunk_size = filters.len().div_ceil(workers);
-    let partial: Vec<Vec<Hash>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(workers);
-        for chunk in filters.chunks(chunk_size) {
-            handles.push(s.spawn(move || {
-                let mut local = Vec::new();
-                for cf in chunk {
-                    if cf.filter.n() > 0 && cf.filter.matches_any(cf.key, data_refs) {
-                        local.push(cf.block_hash);
-                    }
-                }
-                local
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
-    });
-    for local in partial {
-        out.extend(local);
-    }
-}
-
-/// Same as [`match_filters_into`], skipping blocks already in `cache`.
+/// large batches via `std::thread::scope`, skipping blocks already in `cache`)
+/// and appends matching block hashes in block order.
 fn match_uncached_filters_into(
     filters: &[MainChainFilter],
     cache: &BlockCommitmentCache,
     data_refs: &[&[u8]],
     out: &mut Vec<Hash>,
 ) {
-    if filters.len() < 128 {
-        for cf in filters {
-            if cf.filter.n() > 0
-                && !cache.contains_key(&cf.block_hash)
-                && cf.filter.matches_any(cf.key, data_refs)
-            {
-                out.push(cf.block_hash);
-            }
-        }
-        return;
-    }
-
-    let workers = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-        .min(filters.len());
-    let chunk_size = filters.len().div_ceil(workers);
-    let partial: Vec<Vec<Hash>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(workers);
-        for chunk in filters.chunks(chunk_size) {
-            handles.push(s.spawn(move || {
-                let mut local = Vec::new();
-                for cf in chunk {
-                    if cf.filter.n() > 0
-                        && !cache.contains_key(&cf.block_hash)
-                        && cf.filter.matches_any(cf.key, data_refs)
-                    {
-                        local.push(cf.block_hash);
-                    }
-                }
-                local
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
-    });
-    for local in partial {
-        out.extend(local);
-    }
+    crate::gcs_fast::match_cfilters_v2_into(filters, Some(cache), data_refs, out);
 }
 
 /// Go's chunked `SyncAccountToAddrIndex` loop (`wallet/discovery.go:854-891`)

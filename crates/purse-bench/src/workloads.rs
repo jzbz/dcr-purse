@@ -109,6 +109,7 @@ pub fn run_all<W: Write>(h: &mut Harness<W>) {
     mix(h);
     sign(h);
     createtx(h);
+    crate::restore::run(h);
 }
 
 /// SHA-256 over the lines, each followed by a newline, in hex.

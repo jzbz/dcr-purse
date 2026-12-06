@@ -69,6 +69,9 @@
 //! | `createtx.send_1` | end-to-end `SendOutputs` selecting 1 input from 200 UTXOs (selection, change derivation, signing, script validation, durable disk record, publish) | — (Phase 4's `createtx` clause: no slower than Go) |
 //! | `createtx.send_16` | end-to-end `SendOutputs` selecting all 16 inputs from a 16-UTXO wallet (selection, change derivation, 16-input signing and validation, durable disk record, publish) | — (Phase 4's `createtx` clause: no slower than Go) |
 //! | `createtx.send_treasury` | end-to-end `SendOutputsToTreasury` (v3 `OP_TADD` + treasury change) selecting 1 input from 200 UTXOs | — (Phase 4's `createtx` clause: no slower than Go) |
+//! | `restore.discovery` (once) | `DiscoverActiveAddresses` from genesis across 50,000 blocks / 200 wallet transactions across 3 SLIP0044 accounts (legacy→SLIP0044 auto-upgrade + cfilter discovery) | — (Phase 5's restore clause: no slower than Go) |
+//! | `restore.rescan` (once) | `Rescan` from genesis over those 50,000 blocks using an in-memory SPV-style cfilter backend | — (Phase 5's restore clause: no slower than Go) |
+//! | `restore.discovery_rescan` (once) | `DiscoverActiveAddresses` followed by `Rescan` from genesis (local work only; emits `restore_peak_rss_anon_kib` and `restore_vm_hwm_kib` on Linux) | — (Phase 5's restore clause: ≥ 3× faster than Go, peak anonymous RSS no higher than Go) |
 //!
 //! The base58 workloads (`crypto.base58check_*` and the two `hd.*xpub*`)
 //! take a different string, or the input of a different string, on every
@@ -116,13 +119,27 @@
 //! the timed interval by `AbandonTransaction`, so every call sees the exact
 //! same UTXO count and database size regardless of calibration iterations.
 //!
+//! The restore workloads (`restore.*`, ADR-0014's Phase 5 row, slice P9) run
+//! `purse-wallet` against dcrwallet's upstream wallet package on a seeded
+//! 50,000-block simnet chain (200 wallet transactions spread across 3 SLIP0044
+//! accounts, 8 synthetic P2PKH scripts per block filter, non-wallet
+//! false-positive blocks synthesized lazily from headers) served from memory.
+//! A base wallet database containing all 50,000 headers and v2 cfilters is
+//! built once outside the timed region and copied into a fresh directory per
+//! repetition (also outside the timed region) so each measurement starts from
+//! an identical un-discovered wallet. On Linux, `/proc/self/status` `RssAnon`
+//! is sampled every 2 ms across the `restore.*` workloads and emitted as
+//! `META <side> restore_peak_rss_anon_kib` alongside `restore_vm_hwm_kib`.
+//!
 //! Smoke mode reduces 20,000 addresses to 200, the extended keys the
 //! `hd.*xpub*` workloads cycle through to 256 (the 16,384 addresses of the
 //! base58check workloads are not reduced), scrypt's N to 1024, Argon2id's
 //! memory to 1 MiB, the solver's degrees to 4, 8 and 32, the signing
 //! workloads' 16 inputs (and addresses and funding transactions) to 4
-//! (`sign.tx_4`), and the `createtx.*` pool from 200 to 32 UTXOs and 16
-//! inputs to 4 (`createtx.send_4`).
+//! (`sign.tx_4`), the `createtx.*` pool from 200 to 32 UTXOs and 16
+//! inputs to 4 (`createtx.send_4`), and the `restore.*` chain from 50,000
+//! blocks / 200 transactions across 3 accounts to 500 blocks / 20
+//! transactions across 2 accounts.
 //!
 //! # Output
 //!
@@ -141,4 +158,5 @@
 pub mod drive;
 pub mod harness;
 pub mod report;
+pub mod restore;
 pub mod workloads;

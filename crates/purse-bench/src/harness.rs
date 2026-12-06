@@ -152,6 +152,36 @@ impl<W: Write> Harness<W> {
         self.report(name, &v, 1);
     }
 
+    /// Times whole single operations whose setup and teardown must run outside
+    /// the timed interval: one untimed warm-up (skipped in smoke mode), then
+    /// `reps` timed calls of `op(&mut state)` with `setup(rep_index)` before
+    /// and `teardown(state)` after each call.
+    pub fn bench_once_with_setup<T>(
+        &mut self,
+        name: &str,
+        mut setup: impl FnMut(&str) -> T,
+        mut op: impl FnMut(&mut T, usize) -> u64,
+        mut teardown: impl FnMut(T),
+    ) {
+        if !self.selected(name) {
+            return;
+        }
+        if !self.cfg.smoke {
+            let mut st = setup(&format!("{name}-warm"));
+            self.sink ^= black_box(op(&mut st, usize::MAX));
+            teardown(st);
+        }
+        let mut v = Vec::with_capacity(self.cfg.reps);
+        for r in 0..self.cfg.reps {
+            let mut st = setup(&format!("{name}-r{r}"));
+            let start = Instant::now();
+            self.sink ^= black_box(op(&mut st, r));
+            v.push(start.elapsed().as_nanos() as f64);
+            teardown(st);
+        }
+        self.report(name, &v, 1);
+    }
+
     /// Times `op()` when each operation mutates state that `teardown(t)` must
     /// restore outside the timed interval: warms up and calibrates `iters`
     /// as [`bench`](Self::bench) does (1 op in smoke mode), then runs `reps`

@@ -696,6 +696,7 @@ dependencies = [
  "dcroxide-base58",
  "dcroxide-chaincfg",
  "dcroxide-chainhash",
+ "dcroxide-gcs",
  "dcroxide-txscript",
  "dcroxide-wire",
  "hmac",
@@ -708,6 +709,7 @@ dependencies = [
  "purse-testutil",
  "purse-txauthor",
  "purse-txrules",
+ "purse-udb",
  "purse-wallet",
  "sha2",
 ]

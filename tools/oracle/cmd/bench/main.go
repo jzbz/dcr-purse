@@ -325,6 +325,7 @@ func main() {
 	mix()
 	signWorkloads()
 	createtxWorkloads()
+	restoreWorkloads()
 	meta("sink", sink&1)
 }
 

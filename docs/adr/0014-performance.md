@@ -67,6 +67,12 @@
   every gated clause of Phase 4's row (`sign.tx_2` 0.629×, `sign.tx_16`
   0.625× against ≤1.15×; all five `createtx.*` workloads 0.312× to 0.738×
   against ≤1.00×): the addendum "Phase 4's run of record".*
+  *2026-12-05: Phase 5's dedicated-machine run of record was made on the
+  quiet desktop (`machine d1`) on the project owner's go-ahead, meeting
+  every clause of Phase 5's row (`restore.discovery` 0.231× / 4.34× faster,
+  `restore.rescan` 0.162× / 6.16× faster, `restore.discovery_rescan` 0.223× /
+  4.49× faster against ≥3×, peak anonymous RSS 0.961×): the addendum
+  "Phase 5's run of record".*
 - **Date:** 2026-11-19
 
 ## Context
@@ -372,6 +378,13 @@ At 40,002 addresses, R3, R6 and R7 are estimated to take the rescan from
 
   Phase 5 runs both sides on a mainnet-scale scripted backend; served from
   memory it gates local work, and the wire gains are gated at Phase 10.
+  *2026-12-05, run of record: made on the quiet desktop (`machine d1`) on
+  the project owner's go-ahead (`docs/bench-ledger.md`, "2026-12-05 — Phase 5
+  restore (`discovery`, `rescan`, `discovery + rescan`, peak memory) on the
+  dedicated machine"; addendum "Phase 5's run of record"). Every clause is
+  met: `restore.discovery` 0.231× (4.34× faster), `restore.rescan` 0.162×
+  (6.16× faster), `restore.discovery_rescan` 0.223× (4.49× faster against
+  ≥3×), and peak anonymous RSS 0.961× (53,956 vs 56,128 KiB).*
 - **Regressions.** CI gates exactly only deterministic counters (filter
   passes, filters decoded, commits, fsyncs, bytes written), request counts
   by bounds, and micro ratios at a 2x regression. The 15%-warn and 25%-fail
@@ -1067,3 +1080,35 @@ No 15%-warn or 25%-fail regression gate was applied because this is the
 first dedicated-machine run over `sign.*` and `createtx.*`; this entry is
 their reference baseline. This addendum records a measurement; it decides
 nothing.
+
+## Addendum (2026-12-05) — Phase 5's run of record
+
+The dedicated-machine run of record for ADR-0014 §4's Phase 5 row
+(`discovery`, `rescan`, and peak memory no slower/higher than Go;
+`discovery + rescan` from genesis ≥ 3× faster than Go on local work only)
+was made on `machine d1` while quiet on the project owner's go-ahead, at
+clean commit `f29f3f6` (`dcroxide 1587ca1`, `redb 5.0.0`, Rust 1.100.0
+release profile) against `dcrwallet 54b85b33` over bbolt (`Go 1.27.4`),
+five alternating runs per side pinned to `taskset -c 12-15` (`--runs 5
+--reps 1 --only restore.`). Full figures, load averages, `top` snapshots,
+and binary SHA-256 are in `docs/bench-ledger.md` ("2026-12-05 — Phase 5
+restore (`discovery`, `rescan`, `discovery + rescan`, peak memory) on the
+dedicated machine").
+
+Every clause is met, with all 3 `CHECK` outputs (`restore.fixture_sha256`,
+`restore.discovery_state`, and `restore.rescan_state`) equal across all ten
+processes on the 50,000-block / 200-transaction / 3-account scripted chain:
+
+- **Discovery (≤ 1.00× Go):** `restore.discovery` 0.231× (945.30 ms vs
+  4.100 s, **4.34× faster**).
+- **Rescan (≤ 1.00× Go):** `restore.rescan` 0.162× (100.19 ms vs 617.36 ms,
+  **6.16× faster**).
+- **Discovery + rescan from genesis, local work only (≥ 3× faster / ≤ 0.333× Go):**
+  `restore.discovery_rescan` 0.223× (1.051 s vs 4.715 s, **4.49× faster**).
+- **Peak memory (anonymous RSS ≤ 1.00× Go):** `restore_peak_rss_anon_kib`
+  0.961× (53,956 KiB vs 56,128 KiB); `restore_vm_hwm_kib` reported at 0.445×
+  (60,324 KiB vs 135,708 KiB).
+
+No 15%-warn or 25%-fail regression gate was applied because this is the
+first dedicated-machine run over `restore.*`; this entry is their reference
+baseline. This addendum records a measurement; it decides nothing.

@@ -1539,3 +1539,112 @@ applied because this is the first dedicated-machine run for `sign.*` and
 Raw: `s1/` (`run-1-rust.txt` to `run-5-go.txt`, `table.md`, `purse-bench-go`),
 `state.txt` (before/after load averages, `top` snapshots, CPU governor, and
 Rust binary SHA-256).
+
+---
+
+### 2026-12-05 — Phase 5 restore (`discovery`, `rescan`, `discovery + rescan`, peak memory) on the dedicated machine
+
+Run of record for ADR-0014 §4's Phase 5 row (no slower than Go on
+`discovery`, `rescan`, and peak memory; ≥ 3× faster than Go on
+`discovery + rescan` from genesis, local work only), made on the project
+owner's go-ahead while the desktop was quiet.
+
+- **Machine:** `machine d1` — AMD Ryzen 9 7950X3D (16 cores, 32 threads),
+  96 GB RAM, Linux 7.3.7-2-cachyos x86-64. Quiet on the owner's word: a `top`
+  snapshot before the session showed the processors 99.1% idle (desktop
+  compositor, browser, editor, a kernel worker, and `top` at 4.8% of one CPU
+  each, and no other process above 0.0%); one after the session showed 99.1%
+  idle (browser, editor, and `top` at 4.8% of one CPU each, and no other
+  process above 0.0%). Frequency governor: `powersave` (read, not changed).
+  One-minute load average 0.76 at start (five- and fifteen-minute 1.65 and
+  1.55) and 2.65 at end (2.19 and 1.78, reflecting the four-thread benchmark
+  run). Pinned with `taskset -c 12-15` (four cores of one die; their SMT
+  siblings not reserved). 2026-12-06, 03:53:25 to 03:55:54 UTC (2026-12-05
+  local).
+- **Commits:** dcr-purse `f29f3f6`, a clean checkout (0 uncommitted or
+  untracked paths), containing slice P9a (`restore.*` workloads, ADR-0014 R1
+  cfilter/commitment cache reuse, R2 batched not-found bisection, and
+  `PreparedFilterScripts` / `match_cfilters_v2_into` fast GCS v2 matcher);
+  dcroxide `1587ca1`; redb 5.0.0; Rust 1.100.0 (`rustc 1.100.0
+  (0ef1bc386 2026-11-09)`), workspace release profile (thin LTO, single
+  codegen unit, `purse-bench` built before the timed session, binary SHA-256
+  `81069746e31ce0cabe5e440c5960afaa5f8c751a7246a2692b144b8c4b618711`). Go:
+  dcrwallet `54b85b33`
+  (`decred.org/dcrwallet/v5@v5.0.1-0.20261105142009-54b85b336077`) over bbolt
+  (`bdb` driver), built with Go 1.27.4 (`go1.27.4-X:nodwarf5`), no build tags.
+- **Workloads:** the three workloads of `restore.*` in
+  `crates/purse-bench/src/restore.rs` and `tools/oracle/cmd/bench/restore.go`:
+  a seeded 50,000-block simnet chain with 200 wallet transactions spread
+  across 3 SLIP0044 accounts (8 synthetic P2PKH scripts per block filter,
+  non-wallet false-positive blocks synthesized lazily from headers) served
+  from memory. A base wallet database holding all 50,000 headers and v2
+  committed filters is built once outside the timed region and copied into a
+  fresh directory per repetition (also outside the timer) so each measured
+  call starts from an identical un-discovered wallet on disk (`redb` on Rust,
+  `bbolt` on Go). `restore.discovery` runs `DiscoverActiveAddresses` from
+  genesis (including legacy-to-SLIP0044 auto-upgrade and cfilter discovery);
+  `restore.rescan` runs SPV-style cfilter `Rescan` from genesis on an
+  already-discovered copy; `restore.discovery_rescan` runs both back to back
+  from genesis. On Linux, `/proc/self/status` `RssAnon` is sampled every 2 ms
+  across the `restore.*` workloads (`restore_peak_rss_anon_kib`) alongside
+  `VmHWM` (`restore_vm_hwm_kib`). All 3 `CHECK` outputs
+  (`restore.fixture_sha256`, `restore.discovery_state`, and
+  `restore.rescan_state`) were equal in every run of both sides.
+- **Command:**
+
+  ```text
+  cargo build --release -p purse-bench --locked
+  target/release/purse-bench drive --runs 5 --reps 1 \
+      --cpus 12-15 --only restore. --out <session directory>
+  ```
+
+  Five alternating runs per side (10 processes total: Rust then Go in odd
+  runs, Go then Rust in even runs), one warm-up plus one measured repetition
+  per workload per process (setup and database copy outside the timer).
+  Medians, ranges, and unrounded ratios below were recomputed directly from
+  the ten `run-*.txt` files.
+
+| workload / metric | Go median (range), 5 processes | Rust median (range), 5 processes | Rust/Go | Phase 5 criterion | verdict |
+|---|---|---|---|---|---|
+| `restore.discovery` | 4.100 s (4.095–4.107 s) | 945.30 ms (939.94–971.62 ms) | 0.231 | discovery ≤ 1.00 | **met** (4.34× faster) |
+| `restore.rescan` | 617.36 ms (607.06–621.81 ms) | 100.19 ms (98.61–106.17 ms) | 0.162 | rescan ≤ 1.00 | **met** (6.16× faster) |
+| `restore.discovery_rescan` | 4.715 s (4.704–4.747 s) | 1.051 s (1.044–1.067 s) | 0.223 | ≥ 3× faster (≤ 0.333) | **met** (4.49× faster) |
+| `restore_peak_rss_anon_kib` | 56,128 KiB (55,612–57,908 KiB) | 53,956 KiB (53,952–53,984 KiB) | 0.961 | peak memory ≤ 1.00 | **met** (3.9% lower) |
+| `restore_vm_hwm_kib` *(reported)* | 135,708 KiB (132,536–136,552 KiB) | 60,324 KiB (60,280–60,356 KiB) | 0.445 | reported only | — |
+
+**Phase 5's row: met on every clause.** Ranges across all five processes are
+tight (under 3.5% on timing, under 0.1% on Rust anonymous RSS) and never
+overlap between Go and Rust:
+
+- *Discovery (no slower than Go):* 0.231× Go (**4.34× faster**), combining
+  ADR-0014 R1 (single main-chain cfilter load and shared block-commitment
+  cache across account discovery, address discovery, and legacy-to-SLIP0044
+  upgrade), R2 (batched not-found bisection replay), R3 (parallel matching
+  across the four pinned cores), and `PreparedFilterScripts` (4-way unrolled
+  SipHash-2-4 with stack-decoded Golomb-Rice pre-filters eliminating the
+  per-block `Vec<u64>` allocation and `O(Q log Q)` sort).
+- *Rescan (no slower than Go):* 0.162× Go (**6.16× faster**), combining
+  ADR-0014 R4 (single read transaction per batch via
+  `load_main_chain_cfilters`), R3 parallel matching, and
+  `PreparedFilterScripts`.
+- *Discovery + rescan from genesis, local work only (≥ 3× faster than Go):*
+  0.223× Go (**4.49× faster**), clearing the 3.00× (≤ 0.333×) exit threshold
+  by 49%.
+- *Peak memory (anonymous RSS, no higher than Go):* 53,956 KiB vs Go's
+  56,128 KiB (**0.961× Go**), with `VmHWM` at 60,324 KiB vs Go's 135,708 KiB
+  (0.445× Go).
+
+**What this entry does not show.** Live P2P wire latency, multi-peer block
+fetching, and real mainnet block/filter distributions (>128 filter entries
+per block fall back to `FilterV2::matches_any`; Phase 10 gates full SPV sync
+over 20–150 ms links and public testnet3/mainnet); chains of 1M+ blocks
+(50,000 blocks is scaled to keep 10-process sessions practical while still
+exercising full cfilter scans and R2 batching); exists-address-index
+discovery (RPC-backed, gated in Phase 6/8); multi-session pooling; other
+machines, processors, architectures (ARM), operating systems (macOS,
+Windows), and file systems. No 15%-warn or 25%-fail regression gate was
+applied because this is the first dedicated-machine run for `restore.*`.
+
+Raw: `s1/` (`run-1-rust.txt` to `run-5-go.txt`, `table.md`, `purse-bench-go`),
+`state.txt` (before/after load averages, `top` snapshots, CPU governor, and
+Rust binary SHA-256).

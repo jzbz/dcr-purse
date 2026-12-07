@@ -688,18 +688,26 @@ pub fn render_help(
         &["  -h, --help"]
     };
 
-    let column = options
+    // Match go-flags v1.5.0 `alignmentInfo.descriptionStart() + paddingBeforeOption`
+    // (`help.go:24-45, 188`): the description column depends only on `max_long_len`
+    // and `has_short`, NOT on whether Windows uses `/` (1 byte) vs POSIX `--` (2 bytes).
+    // On Windows this leaves 2 spaces after the longest `/...:` prefix (column 47 on
+    // both POSIX and Windows).
+    let max_long_len = options
         .iter()
-        .map(|o| base(o).chars().count())
-        .chain(
-            after_parse
-                .then(|| help_prefixes.iter().map(|p| p.chars().count()))
-                .into_iter()
-                .flatten(),
-        )
+        .map(|o| o.long.chars().count())
+        .chain(after_parse.then_some(4)) // "help"
         .max()
-        .unwrap_or(0)
-        .saturating_add(2);
+        .unwrap_or(0);
+    let has_short = after_parse || options.iter().any(|o| o.short.is_some());
+    let mut desc_start = max_long_len.saturating_add(2); // distanceBetweenOptionAndDescription
+    if has_short {
+        desc_start = desc_start.saturating_add(2);
+    }
+    if max_long_len > 0 {
+        desc_start = desc_start.saturating_add(4);
+    }
+    let column = desc_start.saturating_add(2); // paddingBeforeOption
 
     let mut out = Vec::with_capacity(4096);
     out.extend_from_slice(b"Usage:\n");
@@ -851,5 +859,11 @@ mod tests {
         assert!(help.contains("  /C, /configfile:"));
         assert!(help.contains("  /? "));
         assert!(help.contains("  /h, /help "));
+        // go-flags v1.5.0 keeps column 47 on Windows as well as POSIX, leaving
+        // two spaces after `/ticketbuyer.balancetomaintainabsolute:` (45 cols).
+        assert!(
+            help.contains("      /ticketbuyer.balancetomaintainabsolute:  Amount"),
+            "unexpected Windows column alignment:\n{help}"
+        );
     }
 }

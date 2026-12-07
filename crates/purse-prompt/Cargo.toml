@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 dcroxide-chaincfg.workspace = true
 purse-errors.workspace = true
-purse-hdkeychain.workspace = true
+purse-hdkeychain = { workspace = true, features = ["chaincfg"] }
 purse-seed.workspace = true
 zeroize.workspace = true
 

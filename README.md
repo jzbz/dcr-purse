@@ -16,7 +16,7 @@ reproduced or deliberately not, [bench-ledger.md](docs/bench-ledger.md)
 records the performance measurements, and [UPSTREAM.md](docs/UPSTREAM.md)
 holds dated notes on what dcrwallet has done past the pin.
 
-**Status: pre-release (Milestone M3 implemented; do not hold mainnet funds).**
+**Status: pre-release (Milestone M3 closed; do not hold mainnet funds).**
 The `dcr-purse` wallet daemon binary, JSON-RPC server, RPC-mode chain sync,
 configuration/CLI/logging/IPC/prompt/loader stack, and standalone
 `purse-backup` tool are implemented and interoperating live with `dcrd`,
@@ -53,14 +53,15 @@ responses + 67 live `dcrctl release-v2.1.7` commands & simnet passthrough
 against `dcrd release-v2.1.7` and `dcroxide 1587ca1`, ADR-0014 Phase 7 run of
 record met across all 48 metrics at `0.243×` peak anonymous RSS,
 `jsonrpc_parse` fuzz target, and `purse-rpctypes` and `purse-jsonrpc` promoted
-to `pinned`; [PHASE7-QUESTIONS.md](docs/PHASE7-QUESTIONS.md)). Phase 8 (daemon assembly — milestone M3) has passed all exit gates
-([PHASE8-EXIT.md](docs/PHASE8-EXIT.md), [PHASE8-QUESTIONS.md](docs/PHASE8-QUESTIONS.md)):
-15/15 4-platform CI run `47761333635` at `1f62453` green (including Windows
-`oracle_config` help parity and ADR-0018 Open point 7 live `purse-backup`
-verify/restore), live `dcrctl release-v2.1.7 --wallet` + paired-daemon
-simnet/testnet3 acceptance passed, and ADR-0014 Phase 8 `open to RPC ready`
-run of record met on quiet `machine d1` (`0.442×` on fresh simnet, `0.694×` on
-2.06M-block testnet3), ready for formal project owner closure.
+to `pinned`; [PHASE7-QUESTIONS.md](docs/PHASE7-QUESTIONS.md)). Phase 8 (daemon assembly — milestone M3) was closed on 2026-12-07 on the terms
+of its exit record ([PHASE8-EXIT.md](docs/PHASE8-EXIT.md),
+[PHASE8-QUESTIONS.md](docs/PHASE8-QUESTIONS.md)): 15/15 4-platform CI run
+`47761333635` at `1f62453` green (including Windows `oracle_config` 80-col
+help parity and ADR-0018 Open point 7 live `purse-backup` verify/restore),
+live `dcrctl release-v2.1.7 --wallet` + paired-daemon simnet/testnet3
+acceptance passed, ADR-0014 Phase 8 `open to RPC ready` run of record met on
+quiet `machine d1` (`0.442×` on fresh simnet, `0.694×` on 2.06M-block
+testnet3, recorded in `04eef88`), and `purse-config` promoted to `pinned`.
 
 ## What "drop-in" means
 
@@ -125,7 +126,7 @@ cost not yet measured.
 | `purse-rpcsync` | dcrwallet `chain`: `Syncer`, `RpcOptions`, `Callbacks`, `semver_compatible` (upstream `semver_test.go`), `wait_rpc_sync`, `get_headers` (pipelined `getcfilterv2` + ADR-0019 FB1/FB11/FB13 below-birthday filter skip), `get_missing_headers`, all 5 notification handlers with OQ9 (a) `VotingHook`/`MixingHook`, `NetworkBackend` + capability traits, zero-thread `WrapContext`, and `rpc_sync_loop` | **pinned** (2026-12-06, [PHASE6-EXIT.md](docs/PHASE6-EXIT.md), 4-platform CI run `47626470337` green): mock-`dcrd` 4-platform CI suite + live Milestone M2 simnet acceptance against both `dcrd release-v2.1.7` and `dcroxide 1587ca1` + live testnet3 account-by-account acceptance against Go `dcrwallet 54b85b33` green |
 | `purse-rpctypes` | dcrwallet `rpc/jsonrpc/types` and `internal/rpchelp`: all 104 Go command descriptors (85 wallet + 18 shared `dcrd` via `dcroxide-rpctypes` + `authenticate`), all 35 wallet result descriptors, ADR-0018 `backupwallet` (`noHelp`), and `en_US` help descriptions over `dcroxide-dcrjson` (zero `serde`) | **pinned** (2026-12-07, [PHASE7-EXIT.md](docs/PHASE7-EXIT.md), 4-platform CI run `47734328425` green): upstream `TestCmds`, `TestWalletResultTypes`, and `TestMethodHelp` ported; byte-for-byte differential against Go (`tools/oracle/cmd/rpctypes`) across all 104 registrations and 103 `GenerateHelp` texts |
 | `purse-jsonrpc` | dcrwallet `internal/rpc/jsonrpc`: pure-Rust HTTP/1.1 POST + RFC 6455 WebSocket server over `std::net` + `dcroxide-gotls` (zero `serde`), Basic & mTLS `clientcert` auth, `dcrd` passthrough, lock-free `help`, `version`, `QK-0137` timeout cancellation, ADR-0018 `backupwallet`, all 104 registered wallet handlers (with Phase 9/11 staking/mixing stubs at the backend boundary), and `jsonrpc_parse` fuzz target | **pinned** (2026-12-07, [PHASE7-EXIT.md](docs/PHASE7-EXIT.md), 4-platform CI run `47734328425` green + `d9a5565`): raw-byte Go golden-capture differential (`tools/oracle/cmd/jsonrpc`), 18-shape `3,498`-query + funded sweep, live `dcrctl release-v2.1.7` 67-command sweep + simnet passthrough against `dcrd release-v2.1.7` and `dcroxide 1587ca1`, and ADR-0014 Phase 7 concurrency run of record (48/48 metrics met, `0.243×` peak anonymous RSS) |
-| `purse-config` | dcrwallet `config.go`, `internal/cfgutil`, `internal/netparams`, `version`, SOCKS5/Tor dialer, and TLS certificate generation: go-flags v1.5.0 parser & POSIX/Windows help renderer, all 81 options, 39-step `load_config` pipeline, 13-subsystem `--debuglevel`, SOCKS5 + Tor stream isolation/circuit pool, and 4-curve server + `--issueclientcert` cert generation | ported (Phase 8, [PHASE8-EXIT.md](docs/PHASE8-EXIT.md)): differential against verbatim pinned `dcrwallet 54b85b33` `config.go` (`tools/oracle/cmd/config`) across 80+ CLI/INI/39-step cases and byte-exact 80-column `-h`/`--help` |
+| `purse-config` | dcrwallet `config.go`, `internal/cfgutil`, `internal/netparams`, `version`, SOCKS5/Tor dialer, and TLS certificate generation: go-flags v1.5.0 parser & POSIX/Windows help renderer, all 81 options, 39-step `load_config` pipeline, 13-subsystem `--debuglevel`, SOCKS5 + Tor stream isolation/circuit pool, and 4-curve server + `--issueclientcert` cert generation | **pinned** (2026-12-07, [PHASE8-EXIT.md](docs/PHASE8-EXIT.md), 4-platform CI run `47761333635` green): differential against verbatim pinned `dcrwallet 54b85b33` `config.go` (`tools/oracle/cmd/config`) across 80+ CLI/INI/39-step cases and byte-exact 80-column `-h`/`--help` on POSIX and Windows |
 | `purse-logging` | dcrwallet `log.go`, `internal/loggers`: 13-subsystem `slog` v1.2.0 logger, `LOGFLAGS` (`UTC`, `nodatetime`), Unix TZif / Windows timezone offset, and pure-Rust gzip `logrotate` | ported (Phase 8, [PHASE8-EXIT.md](docs/PHASE8-EXIT.md)) |
 | `purse-ipc` | dcrwallet `ipc.go`: v1 parent/child `--pipetx`/`--piperx` protocol (`jsonrpclistener`, `grpclistener`, `issuedclientcertificate`) with unsafe-free inherited fd/handle adoption | ported (Phase 8, [PHASE8-EXIT.md](docs/PHASE8-EXIT.md)): real OS pipe roundtrips |
 | `purse-prompt` | dcrwallet `internal/prompt` & `promptHDPublicKey`: injectable `PromptIo` with safe Unix `rustix::termios` `Drop` echo-restore guard and Windows `readpass`, fixing quirk 14 non-terminal EOF spin | ported (Phase 8, [PHASE8-EXIT.md](docs/PHASE8-EXIT.md)): scripted `--create` and `--createwatchingonly` transcripts byte-for-byte identical to Go `dcrwallet 54b85b33` |

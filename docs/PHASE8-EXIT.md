@@ -22,9 +22,11 @@ The brief's Phase 8 exit (section 6, Phase 8, and Milestone M3) requires:
 5. ADR-0014 §4's Phase 8 performance clause (`open to RPC ready ≤ 1.00× Go`)
    measured on quiet `machine d1`.
 
-*Status: **all exit gates met (15/15 4-platform CI run `47761333635` at
-`1f62453` green; quiet `machine d1` ADR-0014 Phase 8 run of record met); ready
-for formal project owner closure.***
+*Status: **closed (project owner, 2026-12-07)** — all exit gates met
+(15/15 4-platform CI run `47761333635` at `1f62453` green; quiet `machine d1`
+ADR-0014 Phase 8 run of record met and recorded in `04eef88`; `purse-config`
+promoted to `pinned`; Milestone M3 reached). Carried items stay assigned to
+Phases 9–13 in §6 below.*
 
 Parity pin: `dcrwallet 54b85b33` (`54b85b336077587eaf20112dc695355ce06fc76e`).
 `dcroxide` revision: `1587ca1` (`1587ca1917c120f18e9be40917b1ebc6f3b197fa`).

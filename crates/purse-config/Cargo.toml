@@ -9,6 +9,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+dcroxide-certgen.workspace = true
 dcroxide-chaincfg.workspace = true
 getrandom = "0.4"
 purse-ctx.workspace = true
@@ -21,7 +22,9 @@ purse-wsrpc.workspace = true
 rustix = { version = "1.1.4", default-features = false, features = ["std", "termios", "stdio"] }
 
 [dev-dependencies]
+dcroxide-gotls.workspace = true
 purse-testutil.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"

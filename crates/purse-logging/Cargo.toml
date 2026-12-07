@@ -1,0 +1,22 @@
+[package]
+name = "purse-logging"
+description = "13-subsystem slog logger and gzip log rotator for dcr-purse"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+purse-config.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+dcroxide-winsvc.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

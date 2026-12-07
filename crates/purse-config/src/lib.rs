@@ -12,6 +12,7 @@ pub mod goflags;
 pub mod gostd;
 pub mod netparams;
 pub mod socks;
+pub mod tlscert;
 pub mod version;
 
 pub use config::{

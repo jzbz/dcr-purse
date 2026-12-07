@@ -1,0 +1,1516 @@
+// SPDX-License-Identifier: ISC
+//! JSON-RPC 1.0/2.0 HTTP POST and WebSocket server (`internal/rpc/jsonrpc/server.go`
+//! and core dispatch/handlers from `methods.go`).
+
+#![allow(clippy::arithmetic_side_effects)]
+
+use std::collections::BTreeMap;
+use std::io;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
+use dcroxide_chaincfg::Params;
+use dcroxide_dcrjson::{
+    CmdInstance, GoValue, RPCError, Registry, RpcId, codes, err_rpc_invalid_request, gojson,
+    parse_params,
+};
+use dcroxide_gotls::GoServerConfigs;
+use dcroxide_rpctypes::chainsvrresults::version_result;
+use purse_ctx::Ctx;
+use purse_rpctypes::{method, wallet_registry_with_extensions};
+use purse_store::{BackupInfo, check_backup_name};
+use purse_wallet::{Timeout, Wallet};
+
+use crate::auth::{AuthCheck, AuthConfig, BasicAuthenticator, TlsConfig};
+use crate::errors::{
+    PassthroughError, convert_any_error, err_rpc_client_not_connected, err_unimplemented,
+    err_unloaded_wallet, rpc_error,
+};
+use crate::help::HelpCache;
+use crate::json_wire::{
+    RawRequest, encode_json_string, is_valid_rpc_id, marshal_bare_response, marshal_rpc_response,
+    parse_raw_request,
+};
+use crate::transport::{
+    BodyReadError, MAX_REQUEST_SIZE, SocketCloser, TransportReader, TransportWriter,
+    WS_WRITE_DEADLINE, WsIncoming, accept_transport, read_http_body, read_http_head,
+    write_http_error, write_http_json_ok, ws_read_next, ws_upgrade_handshake, ws_write_close,
+    ws_write_pong, ws_write_text,
+};
+
+/// JSON-RPC API semantic version matching dcrwallet `methods.go:55-60`.
+pub const JSONRPC_SEMVER_STRING: &str = "11.0.0";
+/// JSON-RPC API major version.
+pub const JSONRPC_SEMVER_MAJOR: u32 = 11;
+/// JSON-RPC API minor version.
+pub const JSONRPC_SEMVER_MINOR: u32 = 0;
+/// JSON-RPC API patch version.
+pub const JSONRPC_SEMVER_PATCH: u32 = 0;
+
+/// Subsystem logger interface mirroring Go `jsonrpc.Loggers` (`config.go:34-42`).
+pub trait Loggers: Send + Sync {
+    /// Return all application logging subsystem names.
+    fn subsystems(&self) -> Vec<String>;
+    /// Apply a debug level specification (e.g. `"info"` or `"WLLT=debug"`).
+    fn set_levels(&self, level_spec: &str) -> Result<(), String>;
+}
+
+/// Raw JSON-RPC passthrough client for forwarding unknown methods, `help`, and
+/// `version` to a connected `dcrd` / `dcroxide` consensus node.
+pub trait PassthroughCaller: Send + Sync {
+    /// Call `method` on `dcrd` with raw JSON parameter values and return the
+    /// raw JSON `result` payload.
+    fn call_raw(
+        &self,
+        ctx: &Ctx,
+        method: &str,
+        raw_params: &[String],
+    ) -> Result<String, PassthroughError>;
+}
+
+/// Backend kind reported by [`WalletSource::backend_kind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendKind {
+    /// No network backend attached.
+    None,
+    /// Connected to a `dcrd` / `dcroxide` RPC node (supports passthrough).
+    DcrdRpc,
+    /// SPV peer-to-peer backend (no `dcrd` passthrough).
+    Spv,
+    /// Offline or other non-RPC backend.
+    Other,
+}
+
+/// Loader/environment abstraction supplied to [`Server`], decoupling the
+/// JSON-RPC server from Phase 8's daemon loader while supporting dynamic
+/// wallet load/unload and backend attachment.
+pub trait WalletSource: Send + Sync {
+    /// Return the currently loaded wallet, if any.
+    fn loaded_wallet(&self) -> Option<Arc<Wallet>>;
+
+    /// Return the current network backend kind.
+    fn backend_kind(&self) -> BackendKind {
+        if self.passthrough_caller().is_some() {
+            BackendKind::DcrdRpc
+        } else {
+            BackendKind::None
+        }
+    }
+
+    /// Return the `dcrd` RPC passthrough caller when running in RPC sync mode.
+    fn passthrough_caller(&self) -> Option<Arc<dyn PassthroughCaller>> {
+        None
+    }
+
+    /// Directory where ADR-0018 `backupwallet` writes snapshots
+    /// (`<appdata>/<net>/backups/`).
+    fn backup_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Current Unix timestamp (nanoseconds) for ADR-0018 backup metadata records
+    /// (override in tests for deterministic backup timestamps).
+    fn now_unix_nanos(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0)
+    }
+}
+
+/// Static [`WalletSource`] helper for tests and single-wallet embeddings.
+pub struct StaticWalletSource {
+    wallet: Mutex<Option<Arc<Wallet>>>,
+    passthrough: Mutex<Option<Arc<dyn PassthroughCaller>>>,
+    backend_kind: Mutex<BackendKind>,
+    backup_dir: Option<PathBuf>,
+    fixed_time: Option<i64>,
+}
+
+impl StaticWalletSource {
+    /// Create a source holding an optional loaded wallet.
+    pub fn new(wallet: Option<Arc<Wallet>>) -> Self {
+        Self {
+            wallet: Mutex::new(wallet),
+            passthrough: Mutex::new(None),
+            backend_kind: Mutex::new(BackendKind::None),
+            backup_dir: None,
+            fixed_time: None,
+        }
+    }
+
+    /// Attach a `dcrd` passthrough caller (and mark backend as [`BackendKind::DcrdRpc`]).
+    pub fn with_passthrough(self, caller: Arc<dyn PassthroughCaller>) -> Self {
+        *self
+            .passthrough
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(caller);
+        *self
+            .backend_kind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = BackendKind::DcrdRpc;
+        self
+    }
+
+    /// Override the backend kind (e.g. [`BackendKind::Spv`] or [`BackendKind::Other`]).
+    pub fn with_backend_kind(self, kind: BackendKind) -> Self {
+        *self
+            .backend_kind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = kind;
+        self
+    }
+
+    /// Configure the directory for ADR-0018 `backupwallet` snapshots.
+    pub fn with_backup_dir(mut self, dir: PathBuf) -> Self {
+        self.backup_dir = Some(dir);
+        self
+    }
+
+    /// Fix the timestamp (Unix nanoseconds) written into ADR-0018 backup records (tests).
+    pub fn with_fixed_time_nanos(mut self, unix_nanos: i64) -> Self {
+        self.fixed_time = Some(unix_nanos);
+        self
+    }
+
+    /// Replace the loaded wallet at runtime.
+    pub fn set_wallet(&self, wallet: Option<Arc<Wallet>>) {
+        *self.wallet.lock().unwrap_or_else(PoisonError::into_inner) = wallet;
+    }
+}
+
+impl WalletSource for StaticWalletSource {
+    fn loaded_wallet(&self) -> Option<Arc<Wallet>> {
+        self.wallet
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn backend_kind(&self) -> BackendKind {
+        *self
+            .backend_kind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn passthrough_caller(&self) -> Option<Arc<dyn PassthroughCaller>> {
+        self.passthrough
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn backup_dir(&self) -> Option<PathBuf> {
+        self.backup_dir.clone()
+    }
+
+    fn now_unix_nanos(&self) -> i64 {
+        self.fixed_time.unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as i64)
+                .unwrap_or(0)
+        })
+    }
+}
+
+/// Version identity reported by JSON-RPC `version` (ADR-0005 + Phase 7 OQ5 (a)).
+#[derive(Clone, Debug)]
+pub struct VersionInfo {
+    /// `dcr-purse` major version (e.g. `0`).
+    pub major: u32,
+    /// `dcr-purse` minor version (e.g. `1`).
+    pub minor: u32,
+    /// `dcr-purse` patch version (e.g. `0`).
+    pub patch: u32,
+    /// `dcr-purse` pre-release label (empty on release).
+    pub prerelease: String,
+    /// Optional git revision / build metadata for the `dcr-purse` key.
+    pub build_metadata: String,
+}
+
+impl Default for VersionInfo {
+    fn default() -> Self {
+        Self {
+            major: 0,
+            minor: 1,
+            patch: 0,
+            prerelease: String::new(),
+            build_metadata: String::new(),
+        }
+    }
+}
+
+impl VersionInfo {
+    /// Full semantic version string for `dcr-purse` (e.g. `"0.1.0"` or
+    /// `"0.1.0+<rev>"`).
+    pub fn purse_version_string(&self) -> String {
+        let mut s = format!("{}.{}.{}", self.major, self.minor, self.patch);
+        if !self.prerelease.is_empty() {
+            s.push('-');
+            s.push_str(&self.prerelease);
+        }
+        if !self.build_metadata.is_empty() {
+            s.push('+');
+            s.push_str(&self.build_metadata);
+        }
+        s
+    }
+
+    /// Build metadata string placed under the `"dcrwallet"` key per ADR-0005
+    /// (e.g. `"dcr-purse.0.1.0"`).
+    pub fn dcrwallet_build_metadata(&self) -> String {
+        format!("dcr-purse.{}.{}.{}", self.major, self.minor, self.patch)
+    }
+
+    /// `versionstring` placed under the `"dcrwallet"` key per ADR-0005
+    /// (e.g. `"2.2.0-pre+dcr-purse.0.1.0"`).
+    pub fn dcrwallet_version_string(&self) -> String {
+        format!("2.2.0-pre+{}", self.dcrwallet_build_metadata())
+    }
+}
+
+/// Configuration for [`Server`] mirroring Go's `jsonrpc.Options` (`config.go`).
+pub struct ServerConfig {
+    /// Authentication mode (`Basic`, `ClientCert`, or `None`).
+    pub auth: AuthConfig,
+    /// Optional TLS configuration (required when `auth` is [`AuthConfig::ClientCert`]).
+    pub tls: Option<TlsConfig>,
+    /// Maximum concurrent HTTP POST clients (`<= 0` rejects all with HTTP 429,
+    /// matching Go Q36 / Phase 7 OQ4 (a)).
+    pub max_post_clients: i64,
+    /// Maximum concurrent WebSocket clients (`<= 0` rejects all with HTTP 429).
+    pub max_websocket_clients: i64,
+    /// Active Decred network parameters.
+    pub active_net: Params,
+    /// Version identity for JSON-RPC `version` and ADR-0018 backups.
+    pub version: VersionInfo,
+    /// Optional mixing configuration.
+    pub mixing_enabled: bool,
+    /// Mixing account name.
+    pub mix_account: String,
+    /// Mixing branch.
+    pub mix_branch: u32,
+    /// Unmixed change account name.
+    pub mix_change_account: String,
+    /// Ticket split account name.
+    pub ticket_split_account: String,
+    /// Configured VSP host string (reported by `walletinfo`).
+    pub vsp_host: String,
+    /// Configured VSP public key.
+    pub vsp_pubkey: String,
+    /// Optional subsystem logger controller for `debuglevel`.
+    pub loggers: Option<Arc<dyn Loggers>>,
+}
+
+impl ServerConfig {
+    /// Sensible defaults for a network with no TLS and no auth (suitable for
+    /// tests; callers set `auth` and `tls` as needed).
+    pub fn new(active_net: Params) -> Self {
+        Self {
+            auth: AuthConfig::None,
+            tls: None,
+            max_post_clients: 10,
+            max_websocket_clients: 25,
+            active_net,
+            version: VersionInfo::default(),
+            mixing_enabled: false,
+            mix_account: String::new(),
+            mix_branch: 0,
+            mix_change_account: String::new(),
+            ticket_split_account: String::new(),
+            vsp_host: String::new(),
+            vsp_pubkey: String::new(),
+            loggers: None,
+        }
+    }
+}
+
+/// Wait-group primitive tracking active server threads for graceful `stop()`.
+pub(crate) struct WaitGroup {
+    count: Mutex<usize>,
+    cvar: Condvar,
+}
+
+impl WaitGroup {
+    fn new() -> Self {
+        Self {
+            count: Mutex::new(0),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn add(&self, n: usize) {
+        let mut c = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        *c += n;
+    }
+
+    fn done(&self) {
+        let mut c = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        *c = c.saturating_sub(1);
+        if *c == 0 {
+            self.cvar.notify_all();
+        }
+    }
+
+    fn wait(&self) {
+        let mut c = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        while *c > 0 {
+            c = self.cvar.wait(c).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+struct ActiveGuard<'a>(&'a AtomicI64);
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct WgGuard(Arc<WaitGroup>);
+
+impl Drop for WgGuard {
+    fn drop(&mut self) {
+        self.0.done();
+    }
+}
+
+/// Shared state accessed by accept loops, POST handlers, and WebSocket sessions.
+pub(crate) struct ServerInner {
+    pub(crate) registry: Registry,
+    pub(crate) help_cache: HelpCache,
+    pub(crate) auth: BasicAuthenticator,
+    pub(crate) tls: Option<Arc<GoServerConfigs>>,
+    pub(crate) max_post_clients: i64,
+    pub(crate) max_ws_clients: i64,
+    pub(crate) active_post: AtomicI64,
+    pub(crate) active_ws: AtomicI64,
+    pub(crate) wallet_source: Arc<dyn WalletSource>,
+    pub(crate) active_net: Params,
+    pub(crate) version: VersionInfo,
+    pub(crate) loggers: Option<Arc<dyn Loggers>>,
+    pub(crate) backup_mu: Mutex<()>,
+    pub(crate) base_ctx: Ctx,
+    pub(crate) quit: AtomicBool,
+    pub(crate) quit_tx: Sender<()>,
+    pub(crate) quit_rx: Receiver<()>,
+    pub(crate) shutdown_tx: Sender<()>,
+    pub(crate) wg: Arc<WaitGroup>,
+    pub(crate) active_closers: Mutex<Vec<(usize, SocketCloser)>>,
+    pub(crate) next_conn_id: AtomicUsize,
+}
+
+impl ServerInner {
+    fn register_closer(&self, closer: SocketCloser) -> usize {
+        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self
+            .active_closers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.push((id, closer));
+        id
+    }
+
+    fn unregister_closer(&self, id: usize) {
+        let mut guard = self
+            .active_closers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|(cid, _)| *cid != id);
+    }
+
+    fn close_all_conns(&self) {
+        let closers: Vec<SocketCloser> = {
+            let mut guard = self
+                .active_closers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.drain(..).map(|(_, c)| c).collect()
+        };
+        for c in closers {
+            c.close();
+        }
+    }
+
+    pub(crate) fn request_process_shutdown(&self) {
+        let _ = self.shutdown_tx.try_send(());
+    }
+}
+
+/// Running JSON-RPC 1.0/2.0 server serving HTTP POST (`/`) and WebSocket
+/// (`/ws`) connections on OS threads (ADR-0008).
+pub struct Server {
+    inner: Arc<ServerInner>,
+    addrs: Vec<SocketAddr>,
+    accept_handles: Mutex<Vec<JoinHandle<()>>>,
+    shutdown_rx: Receiver<()>,
+}
+
+impl Server {
+    /// Start a new JSON-RPC server over the provided bound TCP listeners.
+    ///
+    /// Returns an error if configuration is invalid (notably if
+    /// [`AuthConfig::ClientCert`] is combined with `tls: None`, per Phase 7
+    /// OQ4 (a) / ADR-0012 Rule 6/7).
+    pub fn start(
+        base_ctx: Ctx,
+        cfg: ServerConfig,
+        wallet_source: Arc<dyn WalletSource>,
+        listeners: Vec<TcpListener>,
+    ) -> Result<Self, String> {
+        let auth = BasicAuthenticator::new(&cfg.auth, cfg.tls.is_some())?;
+        let tls = cfg.tls.map(|t| t.configs);
+        let (quit_tx, quit_rx) = unbounded();
+        let (shutdown_tx, shutdown_rx) = bounded(1);
+
+        let mut addrs = Vec::with_capacity(listeners.len());
+        for lis in &listeners {
+            let addr = lis
+                .local_addr()
+                .map_err(|e| format!("listener local_addr: {e}"))?;
+            // Non-blocking accept with short poll allows clean cross-platform
+            // shutdown on Linux, macOS, and Windows without self-connect hacks.
+            lis.set_nonblocking(true)
+                .map_err(|e| format!("listener set_nonblocking: {e}"))?;
+            addrs.push(addr);
+        }
+
+        let inner = Arc::new(ServerInner {
+            registry: wallet_registry_with_extensions(),
+            help_cache: HelpCache::new(),
+            auth,
+            tls,
+            max_post_clients: cfg.max_post_clients,
+            max_ws_clients: cfg.max_websocket_clients,
+            active_post: AtomicI64::new(0),
+            active_ws: AtomicI64::new(0),
+            wallet_source,
+            active_net: cfg.active_net,
+            version: cfg.version,
+            loggers: cfg.loggers,
+            backup_mu: Mutex::new(()),
+            base_ctx,
+            quit: AtomicBool::new(false),
+            quit_tx,
+            quit_rx,
+            shutdown_tx,
+            wg: Arc::new(WaitGroup::new()),
+            active_closers: Mutex::new(Vec::new()),
+            next_conn_id: AtomicUsize::new(1),
+        });
+
+        let mut handles = Vec::with_capacity(listeners.len());
+        for lis in listeners {
+            let srv = Arc::clone(&inner);
+            let h = thread::Builder::new()
+                .name("jsonrpc-accept".to_string())
+                .spawn(move || accept_loop(srv, lis))
+                .map_err(|e| format!("spawn jsonrpc accept thread: {e}"))?;
+            handles.push(h);
+        }
+
+        Ok(Self {
+            inner,
+            addrs,
+            accept_handles: Mutex::new(handles),
+            shutdown_rx,
+        })
+    }
+
+    /// Return the local socket addresses of all bound listeners.
+    pub fn listen_addrs(&self) -> &[SocketAddr] {
+        &self.addrs
+    }
+
+    /// Channel signaled when an authorized client invokes the `stop` RPC
+    /// (`Server.RequestProcessShutdown` in Go `server.go:623-625`).
+    pub fn request_process_shutdown(&self) -> &Receiver<()> {
+        &self.shutdown_rx
+    }
+
+    /// Dispatch a single parsed [`RawRequest`] directly (in-process helper for
+    /// unit tests and golden-capture tooling).
+    pub fn dispatch_request(&self, ctx: &Ctx, req: &RawRequest) -> Result<String, RPCError> {
+        dispatch_method(&self.inner, ctx, req)
+    }
+
+    /// Gracefully stop all listeners, close active connections cleanly (with
+    /// RFC 6455 close frames on WebSockets per OQ3 (a)), and wait for every
+    /// server thread to exit.
+    pub fn stop(&self) {
+        if self.inner.quit.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Wake every select waiting on quit_rx by dropping a flood or sending.
+        // We send up to a generous bound and also close sockets.
+        for _ in 0..1024 {
+            let _ = self.inner.quit_tx.try_send(());
+        }
+        // Join accept threads first so no new connections arrive.
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self
+                .accept_handles
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.drain(..).collect()
+        };
+        for h in handles {
+            let _ = h.join();
+        }
+        // Shut down any lingering connections and wait for active handlers.
+        self.inner.close_all_conns();
+        self.inner.wg.wait();
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn accept_loop(srv: Arc<ServerInner>, lis: TcpListener) {
+    while !srv.quit.load(Ordering::SeqCst) {
+        match lis.accept() {
+            Ok((stream, _peer)) => {
+                let _ = stream.set_nonblocking(false);
+                srv.wg.add(1);
+                let srv_conn = Arc::clone(&srv);
+                let spawned = thread::Builder::new()
+                    .name("jsonrpc-conn".to_string())
+                    .spawn(move || {
+                        let _guard = WgGuard(Arc::clone(&srv_conn.wg));
+                        handle_connection(srv_conn, stream);
+                    });
+                if spawned.is_err() {
+                    // ADR-0008 item 3/4: OS refused thread -> drop connection.
+                    srv.wg.done();
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if srv.quit.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+fn handle_connection(srv: Arc<ServerInner>, tcp: TcpStream) {
+    let Ok((mut reader, mut writer, closer)) = accept_transport(tcp, srv.tls.as_ref()) else {
+        return;
+    };
+    let conn_id = srv.register_closer(closer.clone());
+
+    let head = match read_http_head(&mut reader) {
+        Ok(Some(h)) => h,
+        Ok(None) | Err(_) => {
+            srv.unregister_closer(conn_id);
+            closer.close();
+            return;
+        }
+    };
+
+    if head.path == "/ws" {
+        handle_ws_route(&srv, &head, reader, writer, closer.clone());
+    } else {
+        handle_post_route(&srv, &head, &mut reader, &mut writer);
+        closer.close();
+    }
+
+    srv.unregister_closer(conn_id);
+}
+
+fn send_auth_fail(writer: &mut TransportWriter) {
+    let _ = write_http_error(
+        writer,
+        401,
+        "Unauthorized",
+        &[("WWW-Authenticate", r#"Basic realm="dcrwallet RPC""#)],
+        "401 Unauthorized",
+    );
+}
+
+fn handle_post_route(
+    srv: &Arc<ServerInner>,
+    head: &crate::transport::HttpRequestHead,
+    reader: &mut TransportReader,
+    writer: &mut TransportWriter,
+) {
+    let current = srv.active_post.fetch_add(1, Ordering::SeqCst) + 1;
+    let _active_guard = ActiveGuard(&srv.active_post);
+    if current > srv.max_post_clients {
+        let _ = write_http_error(
+            writer,
+            429,
+            "Too Many Requests",
+            &[],
+            "429 Too Many Requests",
+        );
+        return;
+    }
+
+    if srv.auth.check_header(head.header("authorization")) != AuthCheck::Ok {
+        send_auth_fail(writer);
+        return;
+    }
+
+    // OQ2 (a): 10 s ReadTimeout applies strictly to reading HTTP headers/body;
+    // once the body is read we clear the read timeout so long-running POST
+    // handlers (rescanwallet, discoverusage, importprivkey, backupwallet) are
+    // not cancelled after 10 s.
+    let body = match read_http_body(reader, head, MAX_REQUEST_SIZE) {
+        Ok(b) => b,
+        Err(BodyReadError::TooLarge) => {
+            let _ = write_http_error(
+                writer,
+                413,
+                "Request Entity Too Large",
+                &[],
+                "413 Request Too Large",
+            );
+            return;
+        }
+        Err(BodyReadError::Io) => {
+            let _ = write_http_error(
+                writer,
+                500,
+                "Internal Server Error",
+                &[],
+                "Request read failed",
+            );
+            return;
+        }
+    };
+    let _ = reader.set_read_timeout(None);
+
+    let req = match parse_raw_request(&body) {
+        Ok(r) => r,
+        Err(err) => {
+            let inv = err_rpc_invalid_request();
+            let id = if is_valid_rpc_id(&err.id) {
+                err.id
+            } else {
+                RpcId::Null
+            };
+            match marshal_rpc_response(&err.jsonrpc, &id, None, Some(&inv)) {
+                Ok(resp) => {
+                    let _ = write_http_json_ok(writer, resp.as_bytes());
+                }
+                Err(_) => {
+                    let _ = write_http_error(
+                        writer,
+                        500,
+                        "Internal Server Error",
+                        &[],
+                        "500 Internal Server Error",
+                    );
+                }
+            }
+            return;
+        }
+    };
+
+    // OQ3 (a) / Q9: reject invalid JSON-RPC id types (bool/array/object)
+    // BEFORE dispatching the handler.
+    if !is_valid_rpc_id(&req.id) {
+        let inv = err_rpc_invalid_request();
+        if let Ok(resp) = marshal_rpc_response(&req.jsonrpc, &RpcId::Null, None, Some(&inv)) {
+            let _ = write_http_json_ok(writer, resp.as_bytes());
+        }
+        return;
+    }
+
+    // Special cases matching Go server.go:584-596:
+    // - "authenticate" over HTTP POST is dropped (empty 200 OK).
+    // - "stop" returns "dcrwallet stopping" (no trailing period) and signals shutdown.
+    let mut stop = false;
+    let outcome: Result<String, RPCError> = match req.method.as_str() {
+        "authenticate" => {
+            let _ = write_http_json_ok(writer, b"");
+            return;
+        }
+        "stop" => {
+            stop = true;
+            Ok(encode_json_string("dcrwallet stopping"))
+        }
+        _ => dispatch_method(srv, &srv.base_ctx, &req),
+    };
+
+    let mresp = match &outcome {
+        Ok(res_json) => marshal_rpc_response(&req.jsonrpc, &req.id, Some(res_json), None),
+        Err(rpc_err) => marshal_rpc_response(&req.jsonrpc, &req.id, None, Some(rpc_err)),
+    };
+    match mresp {
+        Ok(resp) => {
+            let _ = write_http_json_ok(writer, resp.as_bytes());
+        }
+        Err(_) => {
+            let _ = write_http_error(
+                writer,
+                500,
+                "Internal Server Error",
+                &[],
+                "500 Internal Server Error",
+            );
+            return;
+        }
+    }
+
+    if stop {
+        srv.request_process_shutdown();
+    }
+}
+
+enum WsOutFrame {
+    Text(Vec<u8>),
+    Pong(Vec<u8>),
+}
+
+fn handle_ws_route(
+    srv: &Arc<ServerInner>,
+    head: &crate::transport::HttpRequestHead,
+    mut reader: TransportReader,
+    mut writer: TransportWriter,
+    closer: SocketCloser,
+) {
+    let current = srv.active_ws.fetch_add(1, Ordering::SeqCst) + 1;
+    let _active_guard = ActiveGuard(&srv.active_ws);
+    if current > srv.max_ws_clients {
+        let _ = write_http_error(
+            &mut writer,
+            429,
+            "Too Many Requests",
+            &[],
+            "429 Too Many Requests",
+        );
+        closer.close();
+        return;
+    }
+
+    let authenticated = match srv.auth.check_header(head.header("authorization")) {
+        AuthCheck::Ok => true,
+        AuthCheck::Missing => false,
+        AuthCheck::Invalid => {
+            send_auth_fail(&mut writer);
+            closer.close();
+            return;
+        }
+    };
+
+    if ws_upgrade_handshake(head, &mut writer).is_err() {
+        closer.close();
+        return;
+    }
+
+    // Clear the 10 s handshake read timeout for long-lived WebSocket sessions.
+    let _ = reader.set_read_timeout(None);
+
+    let (session_ctx, session_cancel) = srv.base_ctx.with_cancel();
+    let session_cancel = Arc::new(Mutex::new(Some(session_cancel)));
+    let cancel_session = |slot: &Arc<Mutex<Option<purse_ctx::Cancel>>>| {
+        if let Some(c) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            c.cancel();
+        }
+    };
+    let (in_tx, in_rx) = unbounded::<WsIncoming>();
+    let (out_tx, out_rx) = unbounded::<WsOutFrame>();
+    let (send_done_tx, send_done_rx) = bounded::<()>(1);
+    let session_wg = Arc::new(WaitGroup::new());
+
+    // Reader thread: reads masked client frames and forwards messages/pings.
+    let closer_read = closer.clone();
+    let cancel_read = Arc::clone(&session_cancel);
+    let read_handle = thread::Builder::new()
+        .name("jsonrpc-ws-read".to_string())
+        .spawn(move || {
+            loop {
+                match ws_read_next(&mut reader) {
+                    Ok(WsIncoming::Close) => {
+                        let _ = in_tx.send(WsIncoming::Close);
+                        break;
+                    }
+                    Ok(ev) => {
+                        if in_tx.send(ev).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            cancel_session(&cancel_read);
+            closer_read.close();
+        });
+
+    let Ok(read_handle) = read_handle else {
+        closer.close();
+        return;
+    };
+
+    // Sender thread: writes unmasked text/pong frames with 2 s deadline.
+    // Per OQ3 (a):
+    // - On normal exit (out_rx closed or server quit), writes a WebSocket Close
+    //   frame (1000) before closing the socket (fixes Q3).
+    // - On write failure, closes the socket and cancels the session immediately
+    //   so the reader stops executing further RPCs (fixes Q28).
+    let srv_send = Arc::clone(srv);
+    let closer_send = closer.clone();
+    let cancel_send = Arc::clone(&session_cancel);
+    let send_handle = thread::Builder::new()
+        .name("jsonrpc-ws-send".to_string())
+        .spawn(move || {
+            let mut write_failed = false;
+            loop {
+                select! {
+                    recv(out_rx) -> msg => match msg {
+                        Ok(WsOutFrame::Text(bytes)) => {
+                            if ws_write_text(&mut writer, &bytes, WS_WRITE_DEADLINE).is_err() {
+                                write_failed = true;
+                                break;
+                            }
+                        }
+                        Ok(WsOutFrame::Pong(payload)) => {
+                            if ws_write_pong(&mut writer, &payload, WS_WRITE_DEADLINE).is_err() {
+                                write_failed = true;
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    recv(srv_send.quit_rx) -> _ => break,
+                }
+            }
+            if !write_failed {
+                let _ = ws_write_close(&mut writer, WS_WRITE_DEADLINE);
+            }
+            // OQ3 (a) Q28: tear down reader & session immediately on sender exit.
+            cancel_session(&cancel_send);
+            closer_send.close();
+            let _ = send_done_tx.try_send(());
+        });
+
+    let Ok(send_handle) = send_handle else {
+        closer.close();
+        let _ = read_handle.join();
+        return;
+    };
+
+    // Responder loop runs on the current connection thread.
+    let mut is_authed = authenticated;
+    loop {
+        if srv.quit.load(Ordering::SeqCst) || closer.closed_flag().load(Ordering::SeqCst) {
+            break;
+        }
+        select! {
+            recv(in_rx) -> ev => match ev {
+                Ok(WsIncoming::Close) | Err(_) => break,
+                Ok(WsIncoming::Ping(payload)) => {
+                    if out_tx.send(WsOutFrame::Pong(payload)).is_err() {
+                        break;
+                    }
+                }
+                Ok(WsIncoming::Message(req_bytes)) => {
+                    let req = match parse_raw_request(&req_bytes) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            if !is_authed {
+                                break;
+                            }
+                            let inv = err_rpc_invalid_request();
+                            let id = if is_valid_rpc_id(&err.id) { err.id } else { RpcId::Null };
+                            let mresp = marshal_bare_response(&id, None, Some(&inv));
+                            if out_tx.send(WsOutFrame::Text(mresp.into_bytes())).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+
+                    if req.method == "authenticate" {
+                        if is_authed || !check_ws_authenticate(srv, &req) {
+                            break;
+                        }
+                        is_authed = true;
+                        let id = if is_valid_rpc_id(&req.id) { req.id } else { RpcId::Null };
+                        let mresp = marshal_bare_response(&id, None, None);
+                        if out_tx.send(WsOutFrame::Text(mresp.into_bytes())).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    if !is_authed {
+                        break;
+                    }
+
+                    // OQ3 (a) Q9: validate id type BEFORE executing handler.
+                    if !is_valid_rpc_id(&req.id) {
+                        let inv = err_rpc_invalid_request();
+                        if let Ok(mresp) = marshal_rpc_response(&req.jsonrpc, &RpcId::Null, None, Some(&inv))
+                            && out_tx.send(WsOutFrame::Text(mresp.into_bytes())).is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    if req.method == "stop" {
+                        // Go server.go:429-441: bare response with trailing period!
+                        let mresp = marshal_bare_response(
+                            &req.id,
+                            Some(&encode_json_string("dcrwallet stopping.")),
+                            None,
+                        );
+                        let _ = out_tx.send(WsOutFrame::Text(mresp.into_bytes()));
+                        srv.request_process_shutdown();
+                        break;
+                    }
+
+                    // Execute handler on a worker thread (falling back to inline on
+                    // responder thread if OS refuses thread per ADR-0008 item 3).
+                    struct WsJob {
+                        srv: Arc<ServerInner>,
+                        ctx: Ctx,
+                        req: RawRequest,
+                        out: Sender<WsOutFrame>,
+                        wg: Arc<WaitGroup>,
+                    }
+                    let job = Arc::new(WsJob {
+                        srv: Arc::clone(srv),
+                        ctx: session_ctx.clone(),
+                        req,
+                        out: out_tx.clone(),
+                        wg: Arc::clone(&session_wg),
+                    });
+                    session_wg.add(1);
+                    let job_spawn = Arc::clone(&job);
+                    let run = |j: Arc<WsJob>| {
+                        let _g = WgGuard(Arc::clone(&j.wg));
+                        let outcome = dispatch_method(&j.srv, &j.ctx, &j.req);
+                        let mresp = match &outcome {
+                            Ok(res_json) => marshal_rpc_response(
+                                &j.req.jsonrpc,
+                                &j.req.id,
+                                Some(res_json),
+                                None,
+                            ),
+                            Err(rpc_err) => marshal_rpc_response(
+                                &j.req.jsonrpc,
+                                &j.req.id,
+                                None,
+                                Some(rpc_err),
+                            ),
+                        };
+                        if let Ok(resp) = mresp {
+                            let _ = j.out.send(WsOutFrame::Text(resp.into_bytes()));
+                        }
+                    };
+                    if thread::Builder::new()
+                        .name("jsonrpc-ws-req".to_string())
+                        .spawn(move || run(job_spawn))
+                        .is_err()
+                    {
+                        run(job);
+                    }
+                }
+            },
+            recv(send_done_rx) -> _ => break,
+            recv(srv.quit_rx) -> _ => break,
+        }
+    }
+
+    // Wait for all in-flight request threads, then close out_tx so sender sends
+    // the RFC 6455 close frame (OQ3 (a) Q3) and closes the TCP socket cleanly.
+    session_wg.wait();
+    drop(out_tx);
+    let _ = send_handle.join();
+    closer.close();
+    let _ = read_handle.join();
+}
+
+fn check_ws_authenticate(srv: &ServerInner, req: &RawRequest) -> bool {
+    if !srv.auth.is_basic_enabled() {
+        return false;
+    }
+    let param_refs: Vec<&str> = req.params.iter().map(String::as_str).collect();
+    let Ok(cmd) = parse_params(&srv.registry, &method("authenticate"), &param_refs) else {
+        return false;
+    };
+    let [GoValue::String(user), GoValue::String(pass)] = cmd.fields.as_slice() else {
+        return false;
+    };
+    srv.auth.check_user_pass(user, pass)
+}
+
+// -----------------------------------------------------------------------------
+// Dispatch, passthrough, and core P2 handlers
+// -----------------------------------------------------------------------------
+
+/// Methods registered in Go's `handlers` map (`methods.go:85-200`) plus
+/// ADR-0018 `backupwallet`. Unknown methods fall through to `dcrd` passthrough.
+fn is_wallet_handler(name: &str) -> bool {
+    matches!(
+        name,
+        "abandontransaction"
+            | "accountaddressindex"
+            | "accountsyncaddressindex"
+            | "accountunlocked"
+            | "addmultisigaddress"
+            | "addtransaction"
+            | "auditreuse"
+            | "backupwallet"
+            | "consolidate"
+            | "createmultisig"
+            | "createnewaccount"
+            | "createrawtransaction"
+            | "createsignature"
+            | "debuglevel"
+            | "disapprovepercent"
+            | "discoverusage"
+            | "dumpprivkey"
+            | "dumpwallet"
+            | "encryptwallet"
+            | "fundrawtransaction"
+            | "getaccount"
+            | "getaccountaddress"
+            | "getaddressesbyaccount"
+            | "getbalance"
+            | "getbestblock"
+            | "getbestblockhash"
+            | "getblock"
+            | "getblockcount"
+            | "getblockhash"
+            | "getblockheader"
+            | "getcfilterv2"
+            | "getcoinjoinsbyacct"
+            | "getcurrentnet"
+            | "getinfo"
+            | "getmasterpubkey"
+            | "getmultisigoutinfo"
+            | "getnewaddress"
+            | "getpeerinfo"
+            | "getrawchangeaddress"
+            | "getreceivedbyaccount"
+            | "getreceivedbyaddress"
+            | "getstakeinfo"
+            | "gettickets"
+            | "gettransaction"
+            | "gettxout"
+            | "getunconfirmedbalance"
+            | "getvotechoices"
+            | "getwalletfee"
+            | "getwalletinfo"
+            | "help"
+            | "importcfiltersv2"
+            | "importprivkey"
+            | "importpubkey"
+            | "importscript"
+            | "importwallet"
+            | "importxpub"
+            | "listaccounts"
+            | "listaddressgroupings"
+            | "listaddresstransactions"
+            | "listalltransactions"
+            | "listlockunspent"
+            | "listreceivedbyaccount"
+            | "listreceivedbyaddress"
+            | "listsinceblock"
+            | "listtransactions"
+            | "listunspent"
+            | "lockaccount"
+            | "lockunspent"
+            | "mixaccount"
+            | "mixoutput"
+            | "move"
+            | "processunmanagedticket"
+            | "purchaseticket"
+            | "redeemmultisigout"
+            | "redeemmultisigouts"
+            | "renameaccount"
+            | "rescanwallet"
+            | "sendfrom"
+            | "sendfromtreasury"
+            | "sendmany"
+            | "sendrawtransaction"
+            | "sendtoaddress"
+            | "sendtomultisig"
+            | "sendtotreasury"
+            | "setaccount"
+            | "setaccountpassphrase"
+            | "setdisapprovepercent"
+            | "settreasurypolicy"
+            | "settspendpolicy"
+            | "settxfee"
+            | "setvotechoice"
+            | "signmessage"
+            | "signrawtransaction"
+            | "signrawtransactions"
+            | "spendoutputs"
+            | "sweepaccount"
+            | "syncstatus"
+            | "ticketinfo"
+            | "treasurypolicy"
+            | "tspendpolicy"
+            | "unlockaccount"
+            | "validateaddress"
+            | "validatepredcp0005cf"
+            | "verifymessage"
+            | "version"
+            | "walletinfo"
+            | "walletislocked"
+            | "walletlock"
+            | "walletpassphrase"
+            | "walletpassphrasechange"
+            | "walletpubpassphrasechange"
+    )
+}
+
+/// Dispatch a parsed request following Go's `lazyApplyHandler`
+/// (`methods.go:229-279`).
+pub(crate) fn dispatch_method(
+    srv: &ServerInner,
+    ctx: &Ctx,
+    req: &RawRequest,
+) -> Result<String, RPCError> {
+    if !is_wallet_handler(&req.method) {
+        return handle_passthrough(srv, ctx, req);
+    }
+
+    // ParseParams against the wallet registry.
+    // Note (Spec 16 D4 / ADR-0012 Rule 1): the 7 dead method names
+    // (getwalletinfo, importwallet, listaddressgroupings, dumpwallet,
+    // encryptwallet, move, setaccount) are in `is_wallet_handler` but NOT in
+    // `registry`, so `parse_params` returns UnregisteredMethod -> -32600
+    // "Invalid request", matching Go `methods.go:263-266` verbatim.
+    // All parameter count/type errors also return -32600 "Invalid request".
+    let param_refs: Vec<&str> = req.params.iter().map(String::as_str).collect();
+    let cmd = parse_params(&srv.registry, &method(&req.method), &param_refs)
+        .map_err(|_| err_rpc_invalid_request())?;
+
+    match req.method.as_str() {
+        "help" => handle_help(srv, ctx, &cmd),
+        "version" => handle_version(srv, ctx),
+        "debuglevel" => handle_debug_level(srv, &cmd),
+        "getcurrentnet" => handle_get_current_net(srv),
+        "walletislocked" => handle_wallet_is_locked(srv),
+        "walletlock" => handle_wallet_lock(srv),
+        "walletpassphrase" => handle_wallet_passphrase(srv, &cmd),
+        "backupwallet" => handle_backup_wallet(srv, &cmd),
+        // Remaining wallet handlers are filled in by Phase 7 slices P3 and P4.
+        _ => Err(err_unimplemented()),
+    }
+}
+
+fn handle_passthrough(srv: &ServerInner, ctx: &Ctx, req: &RawRequest) -> Result<String, RPCError> {
+    match srv.wallet_source.backend_kind() {
+        BackendKind::None => return Err(err_rpc_client_not_connected()),
+        BackendKind::Spv | BackendKind::Other => {
+            return Err(rpc_error(
+                codes::CLIENT_NOT_CONNECTED,
+                "RPC passthrough requires dcrd RPC synchronization",
+            ));
+        }
+        BackendKind::DcrdRpc => {}
+    }
+    let Some(caller) = srv.wallet_source.passthrough_caller() else {
+        return Err(err_rpc_client_not_connected());
+    };
+    let res = caller.call_raw(ctx, &req.method, &req.params);
+    if let Some(cancel_err) = ctx.err() {
+        return Err(rpc_error(codes::MISC, cancel_err.to_string()));
+    }
+    res.map_err(PassthroughError::into_rpc_error)
+}
+
+fn handle_help(srv: &ServerInner, ctx: &Ctx, cmd: &CmdInstance) -> Result<String, RPCError> {
+    let command = match cmd.fields.first() {
+        Some(GoValue::String(s)) if !s.is_empty() => Some(s.as_str()),
+        _ => None,
+    };
+    let passthrough = if srv.wallet_source.backend_kind() == BackendKind::DcrdRpc {
+        srv.wallet_source.passthrough_caller()
+    } else {
+        None
+    };
+
+    let Some(cmd_name) = command else {
+        let wallet_usages = srv.help_cache.request_usages(&srv.registry);
+        if let Some(caller) = passthrough {
+            let raw = caller
+                .call_raw(ctx, "help", &[])
+                .map_err(PassthroughError::into_rpc_error)?;
+            let chain_usage = decode_json_string(&raw).unwrap_or_default();
+            if !chain_usage.is_empty() {
+                let combined = format!(
+                    "Chain server usage:\n\n{chain_usage}\n\n\
+                     Wallet server usage (overrides chain requests):\n\n\
+                     {wallet_usages}"
+                );
+                return Ok(encode_json_string(&combined));
+            }
+        }
+        return Ok(encode_json_string(&wallet_usages));
+    };
+
+    // OQ6 (a) / Q-B41: help_cache.method_help releases its mutex immediately
+    // before any dcrd round trip.
+    if let Some(help_text) = srv.help_cache.method_help(&srv.registry, cmd_name) {
+        return Ok(encode_json_string(&help_text));
+    }
+
+    if let Some(caller) = passthrough {
+        let param = encode_json_string(cmd_name);
+        let raw = caller
+            .call_raw(ctx, "help", &[param])
+            .map_err(PassthroughError::into_rpc_error)?;
+        let chain_help = decode_json_string(&raw).unwrap_or_default();
+        if !chain_help.is_empty() {
+            return Ok(encode_json_string(&chain_help));
+        }
+    }
+
+    Err(rpc_error(
+        codes::INVALID_PARAMETER,
+        format!("no help for method {}", gojson::go_quote(cmd_name)),
+    ))
+}
+
+fn handle_version(srv: &ServerInner, ctx: &Ctx) -> Result<String, RPCError> {
+    let mut entries: BTreeMap<String, GoValue> = BTreeMap::new();
+
+    if srv.wallet_source.backend_kind() == BackendKind::DcrdRpc
+        && let Some(caller) = srv.wallet_source.passthrough_caller()
+    {
+        let raw = caller
+            .call_raw(ctx, "version", &[])
+            .map_err(PassthroughError::into_rpc_error)?;
+        let map_type = dcroxide_dcrjson::GoType::Map(
+            Box::new(dcroxide_dcrjson::GoType::String),
+            Box::new(version_result()),
+        );
+        if let Ok(GoValue::Map(pairs)) = gojson::decode(&map_type, &raw) {
+            for (k, v) in pairs {
+                entries.insert(k, v);
+            }
+        }
+    }
+
+    // ADR-0005 + Phase 7 OQ5 (a):
+    // - "dcrwallet": 2.2.0-pre+dcr-purse.0.1.0
+    // - "dcrwalletjsonrpcapi": 11.0.0
+    // - "dcr-purse": VersionResult object with 0.1.0 (+ git rev metadata)
+    entries.insert(
+        "dcrwallet".to_string(),
+        make_version_val(
+            &srv.version.dcrwallet_version_string(),
+            2,
+            2,
+            0,
+            "pre",
+            &srv.version.dcrwallet_build_metadata(),
+        ),
+    );
+    entries.insert(
+        "dcrwalletjsonrpcapi".to_string(),
+        make_version_val(
+            JSONRPC_SEMVER_STRING,
+            JSONRPC_SEMVER_MAJOR,
+            JSONRPC_SEMVER_MINOR,
+            JSONRPC_SEMVER_PATCH,
+            "",
+            "",
+        ),
+    );
+    entries.insert(
+        "dcr-purse".to_string(),
+        make_version_val(
+            &srv.version.purse_version_string(),
+            srv.version.major,
+            srv.version.minor,
+            srv.version.patch,
+            &srv.version.prerelease,
+            &srv.version.build_metadata,
+        ),
+    );
+
+    let map_type = dcroxide_dcrjson::GoType::Map(
+        Box::new(dcroxide_dcrjson::GoType::String),
+        Box::new(version_result()),
+    );
+    let val = GoValue::Map(entries.into_iter().collect());
+    Ok(gojson::encode(&map_type, &val))
+}
+
+fn make_version_val(
+    version_string: &str,
+    major: u32,
+    minor: u32,
+    patch: u32,
+    prerelease: &str,
+    build_metadata: &str,
+) -> GoValue {
+    GoValue::Struct(vec![
+        GoValue::String(version_string.to_string()),
+        GoValue::Uint(u64::from(major)),
+        GoValue::Uint(u64::from(minor)),
+        GoValue::Uint(u64::from(patch)),
+        GoValue::String(prerelease.to_string()),
+        GoValue::String(build_metadata.to_string()),
+    ])
+}
+
+fn handle_debug_level(srv: &ServerInner, cmd: &CmdInstance) -> Result<String, RPCError> {
+    let level_spec = match cmd.fields.first() {
+        Some(GoValue::String(s)) => s.as_str(),
+        _ => return Err(err_rpc_invalid_request()),
+    };
+    let Some(loggers) = &srv.loggers else {
+        if level_spec == "show" {
+            return Ok(encode_json_string("Supported subsystems []"));
+        }
+        return Ok(encode_json_string("Done."));
+    };
+    if level_spec == "show" {
+        let subs = loggers.subsystems();
+        return Ok(encode_json_string(&format!(
+            "Supported subsystems [{}]",
+            subs.join(" ")
+        )));
+    }
+    loggers.set_levels(level_spec).map_err(|e| {
+        rpc_error(
+            codes::INVALID_PARAMETER,
+            format!("invalid debug level {level_spec}: {e}"),
+        )
+    })?;
+    Ok(encode_json_string("Done."))
+}
+
+fn handle_get_current_net(srv: &ServerInner) -> Result<String, RPCError> {
+    Ok(srv.active_net.net.0.to_string())
+}
+
+fn handle_wallet_is_locked(srv: &ServerInner) -> Result<String, RPCError> {
+    let w = srv
+        .wallet_source
+        .loaded_wallet()
+        .ok_or_else(err_unloaded_wallet)?;
+    Ok(if w.locked() { "true" } else { "false" }.to_string())
+}
+
+fn handle_wallet_lock(srv: &ServerInner) -> Result<String, RPCError> {
+    let w = srv
+        .wallet_source
+        .loaded_wallet()
+        .ok_or_else(err_unloaded_wallet)?;
+    // Cancels any armed unlock timeout (Phase 4 OQ10 / QK-0137).
+    w.lock();
+    Ok("null".to_string())
+}
+
+fn handle_wallet_passphrase(srv: &ServerInner, cmd: &CmdInstance) -> Result<String, RPCError> {
+    let w = srv
+        .wallet_source
+        .loaded_wallet()
+        .ok_or_else(err_unloaded_wallet)?;
+    let (passphrase, timeout_secs) = match cmd.fields.as_slice() {
+        [GoValue::String(p), GoValue::Int(t)] => (p.as_bytes(), *t),
+        _ => return Err(err_rpc_invalid_request()),
+    };
+
+    let timeout = if timeout_secs == 0 {
+        None
+    } else if timeout_secs < 0 {
+        // Go `time.After(negative)` fires immediately, locking right away.
+        Some(Timeout::from_fn(|| {}))
+    } else {
+        let dur = Duration::from_secs(timeout_secs as u64);
+        Some(Timeout::from_fn(move || thread::sleep(dur)))
+    };
+
+    w.unlock(passphrase, timeout)
+        .map_err(|e| convert_any_error(&e))?;
+    Ok("null".to_string())
+}
+
+/// ADR-0018 item 4: `backupwallet "name"` — atomic snapshot copy + compaction
+/// into `<appdata>/<net>/backups/<name>`, serialized one at a time, ignoring
+/// request context cancellation, returning the absolute path written.
+fn handle_backup_wallet(srv: &ServerInner, cmd: &CmdInstance) -> Result<String, RPCError> {
+    let w = srv
+        .wallet_source
+        .loaded_wallet()
+        .ok_or_else(err_unloaded_wallet)?;
+    let name = match cmd.fields.first() {
+        Some(GoValue::String(s)) => s.as_str(),
+        _ => return Err(err_rpc_invalid_request()),
+    };
+    check_backup_name(name).map_err(|e| rpc_error(codes::INVALID_PARAMETER, e.to_string()))?;
+
+    let backup_dir = srv.wallet_source.backup_dir().ok_or_else(|| {
+        rpc_error(
+            codes::WALLET,
+            "backup directory is not configured for this server",
+        )
+    })?;
+
+    // Serialize backups one at a time (ADR-0018 item 1 & 3).
+    let _backup_guard = srv.backup_mu.lock().unwrap_or_else(PoisonError::into_inner);
+
+    std::fs::create_dir_all(&backup_dir).map_err(|e| {
+        rpc_error(
+            codes::WALLET,
+            format!("cannot create backups directory: {e}"),
+        )
+    })?;
+
+    let final_path = backup_dir.join(name);
+    if final_path.exists() {
+        return Err(rpc_error(
+            codes::INVALID_PARAMETER,
+            format!("backup file {name:?} already exists"),
+        ));
+    }
+
+    let net_name = srv.active_net.name;
+    let ver_str = srv.version.purse_version_string();
+    let now = srv.wallet_source.now_unix_nanos();
+    let info = BackupInfo {
+        network: net_name,
+        version: &ver_str,
+        time: now,
+    };
+
+    // Runs to publication or failure regardless of request context cancellation
+    // (ADR-0018 item 4).
+    let backup = w.store().backup(&backup_dir, name, &info).map_err(|e| {
+        if e.kind() == purse_errors::Kind::Invalid {
+            rpc_error(codes::INVALID_PARAMETER, e.to_string())
+        } else {
+            rpc_error(codes::WALLET, e.to_string())
+        }
+    })?;
+
+    let abs_path = std::fs::canonicalize(&backup.path).unwrap_or(backup.path);
+    Ok(encode_json_string(&abs_path.to_string_lossy()))
+}
+
+fn decode_json_string(raw: &str) -> Option<String> {
+    match gojson::decode(&dcroxide_dcrjson::GoType::String, raw) {
+        Ok(GoValue::String(s)) => Some(s),
+        _ => None,
+    }
+}

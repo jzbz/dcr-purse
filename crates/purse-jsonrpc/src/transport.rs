@@ -1,0 +1,969 @@
+// SPDX-License-Identifier: ISC
+//! Pure-Rust HTTP/1.1 and RFC 6455 WebSocket server transport over plain TCP
+//! or `dcroxide-gotls` (`rustls::ServerConnection`).
+//!
+//! Uses a lock-ordered full-duplex TLS wrapper (`TlsShared`) identical in
+//! structure to `purse-wsrpc`'s client transport: `write_state` is always
+//! acquired before `conn`, and `conn` is never held across blocking TCP reads.
+//! On Windows, reads use a short poll timeout with a shared `closed` flag so
+//! shutdown wakes promptly even when cross-thread `TcpStream::shutdown` does
+//! not interrupt `recv()`.
+
+#![allow(clippy::arithmetic_side_effects)]
+
+use std::io::{self, Cursor, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use dcroxide_gotls::GoServerConfigs;
+use rustls::ServerConnection;
+use sha1::{Digest, Sha1};
+
+use crate::auth::base64_std_encode;
+
+/// RFC 6455 section 1.3 handshake GUID.
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// Maximum HTTP request body size matching Go `server.go:531` (4 MiB).
+pub(crate) const MAX_REQUEST_SIZE: usize = 4 * 1024 * 1024;
+
+/// Maximum HTTP header block size (64 KiB, well above any RPC request header).
+const MAX_HEADER_SIZE: usize = 64 * 1024;
+
+/// Maximum incoming WebSocket message size (4 MiB, matching `maxRequestSize`).
+pub(crate) const MAX_WS_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
+
+/// Handshake and HTTP request read timeout (Go `rpcAuthTimeoutSeconds = 10`).
+pub(crate) const RPC_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// WebSocket response write deadline (Go `server.go:475`: 2 seconds).
+pub(crate) const WS_WRITE_DEADLINE: Duration = Duration::from_secs(2);
+
+#[cfg(windows)]
+const WINDOWS_READ_POLL: Duration = Duration::from_millis(50);
+
+/// Compact byte buffer with cursor for buffered stream reading.
+pub(crate) struct ReadBuf {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl ReadBuf {
+    fn new(cap: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(cap),
+            pos: 0,
+        }
+    }
+
+    fn available(&self) -> &[u8] {
+        &self.data[self.pos..]
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
+        if self.pos >= self.data.len() {
+            self.data.clear();
+            self.pos = 0;
+        } else if self.pos >= 16 * 1024 {
+            let rem = self.data.len() - self.pos;
+            self.data.copy_within(self.pos.., 0);
+            self.data.truncate(rem);
+            self.pos = 0;
+        }
+    }
+
+    fn push_slice(&mut self, bytes: &[u8]) {
+        self.data.extend_from_slice(bytes);
+    }
+}
+
+/// Lock-ordered full-duplex TLS server state.
+pub(crate) struct TlsShared {
+    conn: Mutex<ServerConnection>,
+    write_state: Mutex<(TcpStream, Option<Duration>, Vec<u8>)>,
+}
+
+impl TlsShared {
+    fn lock_conn(&self) -> std::sync::MutexGuard<'_, ServerConnection> {
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_write_state(
+        &self,
+    ) -> std::sync::MutexGuard<'_, (TcpStream, Option<Duration>, Vec<u8>)> {
+        self.write_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_plain(&self, plain: &[u8], timeout: Option<Duration>) -> io::Result<()> {
+        let mut st = self.lock_write_state();
+        let (tcp, last_timeout, cipher) = &mut *st;
+        cipher.clear();
+        {
+            let mut conn = self.lock_conn();
+            if !plain.is_empty() {
+                conn.writer().write_all(plain)?;
+            }
+            while conn.wants_write() {
+                conn.write_tls(cipher)?;
+            }
+        }
+        if !cipher.is_empty() {
+            if *last_timeout != timeout {
+                tcp.set_write_timeout(timeout)?;
+                *last_timeout = timeout;
+            }
+            tcp.write_all(cipher)?;
+        }
+        Ok(())
+    }
+
+    fn flush_tls_writes(&self) -> io::Result<()> {
+        self.write_plain(&[], Some(WS_WRITE_DEADLINE))
+    }
+}
+
+/// Handle capable of shutting down the underlying TCP socket from any thread.
+#[derive(Clone)]
+pub(crate) struct SocketCloser {
+    tcp: Arc<TcpStream>,
+    closed: Arc<AtomicBool>,
+}
+
+impl SocketCloser {
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let _ = self.tcp.shutdown(Shutdown::Both);
+    }
+
+    pub(crate) fn closed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.closed)
+    }
+}
+
+/// Reader half of a plain or TLS server connection.
+pub(crate) enum TransportReader {
+    Plain {
+        tcp: TcpStream,
+        buf: ReadBuf,
+        raw_buf: Vec<u8>,
+        closed: Arc<AtomicBool>,
+        read_deadline: Option<Instant>,
+    },
+    Tls {
+        shared: Arc<TlsShared>,
+        read_tcp: TcpStream,
+        plain: ReadBuf,
+        raw_buf: Vec<u8>,
+        eof: bool,
+        closed: Arc<AtomicBool>,
+        read_deadline: Option<Instant>,
+    },
+}
+
+/// Writer half of a plain or TLS server connection.
+pub(crate) enum TransportWriter {
+    Plain {
+        tcp: TcpStream,
+        last_timeout: Option<Duration>,
+    },
+    Tls {
+        shared: Arc<TlsShared>,
+    },
+}
+
+impl TransportWriter {
+    pub(crate) fn write_all_timeout(
+        &mut self,
+        data: &[u8],
+        timeout: Option<Duration>,
+    ) -> io::Result<()> {
+        match self {
+            Self::Plain { tcp, last_timeout } => {
+                if *last_timeout != timeout {
+                    tcp.set_write_timeout(timeout)?;
+                    *last_timeout = timeout;
+                }
+                tcp.write_all(data)
+            }
+            Self::Tls { shared } => shared.write_plain(data, timeout),
+        }
+    }
+}
+
+impl TransportReader {
+    /// Set or clear the logical read deadline (used for OQ2 10 s header/body
+    /// read timeout, then cleared for WebSocket / handler execution).
+    pub(crate) fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+        match self {
+            Self::Plain {
+                tcp, read_deadline, ..
+            } => {
+                *read_deadline = deadline;
+                #[cfg(windows)]
+                {
+                    let slice = timeout.map_or(WINDOWS_READ_POLL, |d| d.min(WINDOWS_READ_POLL));
+                    tcp.set_read_timeout(Some(slice))
+                }
+                #[cfg(not(windows))]
+                {
+                    tcp.set_read_timeout(timeout)
+                }
+            }
+            Self::Tls {
+                read_tcp,
+                read_deadline,
+                ..
+            } => {
+                *read_deadline = deadline;
+                #[cfg(windows)]
+                {
+                    let slice = timeout.map_or(WINDOWS_READ_POLL, |d| d.min(WINDOWS_READ_POLL));
+                    read_tcp.set_read_timeout(Some(slice))
+                }
+                #[cfg(not(windows))]
+                {
+                    read_tcp.set_read_timeout(timeout)
+                }
+            }
+        }
+    }
+
+    fn fill_buf(&mut self) -> io::Result<usize> {
+        match self {
+            Self::Plain {
+                tcp,
+                buf,
+                raw_buf,
+                closed,
+                read_deadline,
+            } => {
+                if !buf.available().is_empty() {
+                    return Ok(buf.available().len());
+                }
+                loop {
+                    if closed.load(Ordering::SeqCst) {
+                        return Ok(0);
+                    }
+                    if let Some(dl) = *read_deadline
+                        && Instant::now() >= dl
+                    {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "read timed out"));
+                    }
+                    match tcp.read(raw_buf) {
+                        Ok(0) => return Ok(0),
+                        Ok(n) => {
+                            buf.push_slice(&raw_buf[..n]);
+                            return Ok(n);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            if closed.load(Ordering::SeqCst) {
+                                return Ok(0);
+                            }
+                            if let Some(dl) = *read_deadline {
+                                if Instant::now() >= dl {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::TimedOut,
+                                        "read timed out",
+                                    ));
+                                }
+                            } else {
+                                #[cfg(windows)]
+                                continue;
+                            }
+                            #[cfg(windows)]
+                            continue;
+                            #[cfg(not(windows))]
+                            return Err(e);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Self::Tls {
+                shared,
+                read_tcp,
+                plain,
+                raw_buf,
+                eof,
+                closed,
+                read_deadline,
+            } => {
+                if !plain.available().is_empty() {
+                    return Ok(plain.available().len());
+                }
+                if *eof {
+                    return Ok(0);
+                }
+                loop {
+                    if closed.load(Ordering::SeqCst) {
+                        return Ok(0);
+                    }
+                    if let Some(dl) = *read_deadline
+                        && Instant::now() >= dl
+                    {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "read timed out"));
+                    }
+                    let n = match read_tcp.read(raw_buf) {
+                        Ok(0) => {
+                            *eof = true;
+                            return Ok(0);
+                        }
+                        Ok(n) => n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            if closed.load(Ordering::SeqCst) {
+                                return Ok(0);
+                            }
+                            if let Some(dl) = *read_deadline {
+                                if Instant::now() >= dl {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::TimedOut,
+                                        "read timed out",
+                                    ));
+                                }
+                            } else {
+                                #[cfg(windows)]
+                                continue;
+                            }
+                            #[cfg(windows)]
+                            continue;
+                            #[cfg(not(windows))]
+                            return Err(e);
+                        }
+                        Err(e) => return Err(e),
+                    };
+
+                    let mut need_flush = false;
+                    let mut tmp = [0u8; 8192];
+                    let mut cursor = Cursor::new(&raw_buf[..n]);
+                    {
+                        let mut conn = shared.lock_conn();
+                        while (cursor.position() as usize) < n {
+                            let before = cursor.position();
+                            conn.read_tls(&mut cursor)?;
+                            let io_state = conn
+                                .process_new_packets()
+                                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                            if io_state.peer_has_closed() {
+                                *eof = true;
+                            }
+                            if conn.wants_write() {
+                                need_flush = true;
+                            }
+                            loop {
+                                match conn.reader().read(&mut tmp) {
+                                    Ok(0) => break,
+                                    Ok(k) => plain.push_slice(&tmp[..k]),
+                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                                        *eof = true;
+                                        break;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            if cursor.position() == before {
+                                break;
+                            }
+                        }
+                    }
+                    if need_flush {
+                        let _ = shared.flush_tls_writes();
+                    }
+                    if !plain.available().is_empty() {
+                        return Ok(plain.available().len());
+                    }
+                    if *eof {
+                        return Ok(0);
+                    }
+                }
+            }
+        }
+    }
+
+    fn available(&self) -> &[u8] {
+        match self {
+            Self::Plain { buf, .. } => buf.available(),
+            Self::Tls { plain, .. } => plain.available(),
+        }
+    }
+
+    fn consume(&mut self, n: usize) {
+        match self {
+            Self::Plain { buf, .. } => buf.consume(n),
+            Self::Tls { plain, .. } => plain.consume(n),
+        }
+    }
+
+    pub(crate) fn read_exact_bytes(&mut self, out: &mut [u8]) -> io::Result<()> {
+        let mut filled = 0;
+        while filled < out.len() {
+            if self.available().is_empty() && self.fill_buf()? == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"));
+            }
+            let avail = self.available();
+            let take = avail.len().min(out.len() - filled);
+            out[filled..filled + take].copy_from_slice(&avail[..take]);
+            self.consume(take);
+            filled += take;
+        }
+        Ok(())
+    }
+
+    fn read_line_crlf(&mut self, max_len: usize) -> io::Result<Option<String>> {
+        let mut line = Vec::new();
+        loop {
+            if self.available().is_empty() && self.fill_buf()? == 0 {
+                if line.is_empty() {
+                    return Ok(None);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF in HTTP line",
+                ));
+            }
+            let avail = self.available();
+            if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                if line.len() + pos + 1 > max_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "HTTP header line too long",
+                    ));
+                }
+                line.extend_from_slice(&avail[..=pos]);
+                self.consume(pos + 1);
+                while matches!(line.last(), Some(b'\n' | b'\r')) {
+                    line.pop();
+                }
+                let s = String::from_utf8(line)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 header"))?;
+                return Ok(Some(s));
+            }
+            if line.len() + avail.len() > max_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP header line too long",
+                ));
+            }
+            line.extend_from_slice(avail);
+            let n = avail.len();
+            self.consume(n);
+        }
+    }
+}
+
+/// Accept a raw TCP connection and perform optional `dcroxide-gotls` handshake,
+/// returning split full-duplex reader, writer, and closer handles.
+pub(crate) fn accept_transport(
+    tcp: TcpStream,
+    tls: Option<&Arc<GoServerConfigs>>,
+) -> Result<(TransportReader, TransportWriter, SocketCloser), String> {
+    let _ = tcp.set_nodelay(true);
+    let closed = Arc::new(AtomicBool::new(false));
+
+    let (mut reader, writer, closer) = if let Some(configs) = tls {
+        let deadline = Instant::now() + RPC_READ_TIMEOUT;
+        let configs = Arc::clone(configs);
+        let stream =
+            dcroxide_gotls::handshake(tcp, deadline, Duration::from_millis(50), move || configs)?;
+        let (conn, sock) = stream.into_parts();
+        let closer_tcp = sock
+            .try_clone()
+            .map_err(|e| format!("clone closer socket: {e}"))?;
+        let write_tcp = sock
+            .try_clone()
+            .map_err(|e| format!("clone write socket: {e}"))?;
+        let shared = Arc::new(TlsShared {
+            conn: Mutex::new(conn),
+            write_state: Mutex::new((write_tcp, None, Vec::with_capacity(16 * 1024))),
+        });
+        let reader = TransportReader::Tls {
+            shared: Arc::clone(&shared),
+            read_tcp: sock,
+            plain: ReadBuf::new(8192),
+            raw_buf: vec![0u8; 16 * 1024],
+            eof: false,
+            closed: Arc::clone(&closed),
+            read_deadline: None,
+        };
+        let writer = TransportWriter::Tls { shared };
+        let closer = SocketCloser {
+            tcp: Arc::new(closer_tcp),
+            closed,
+        };
+        (reader, writer, closer)
+    } else {
+        let closer_tcp = tcp
+            .try_clone()
+            .map_err(|e| format!("clone closer socket: {e}"))?;
+        let write_tcp = tcp
+            .try_clone()
+            .map_err(|e| format!("clone write socket: {e}"))?;
+        let reader = TransportReader::Plain {
+            tcp,
+            buf: ReadBuf::new(8192),
+            raw_buf: vec![0u8; 16 * 1024],
+            closed: Arc::clone(&closed),
+            read_deadline: None,
+        };
+        let writer = TransportWriter::Plain {
+            tcp: write_tcp,
+            last_timeout: None,
+        };
+        let closer = SocketCloser {
+            tcp: Arc::new(closer_tcp),
+            closed,
+        };
+        (reader, writer, closer)
+    };
+
+    let _ = reader.set_read_timeout(Some(RPC_READ_TIMEOUT));
+    Ok((reader, writer, closer))
+}
+
+// -----------------------------------------------------------------------------
+// HTTP/1.1 request parsing & response writing
+// -----------------------------------------------------------------------------
+
+/// Parsed HTTP/1.1 request head (without body yet).
+pub(crate) struct HttpRequestHead {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) headers: Vec<(String, String)>,
+}
+
+impl HttpRequestHead {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub(crate) fn has_header_token(&self, name: &str, token: &str) -> bool {
+        self.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case(name)
+                && v.split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case(token))
+        })
+    }
+}
+
+/// Read an HTTP/1.1 request line and headers. Returns `Ok(None)` on clean EOF
+/// before any bytes of the request line.
+pub(crate) fn read_http_head(reader: &mut TransportReader) -> io::Result<Option<HttpRequestHead>> {
+    let Some(req_line) = reader.read_line_crlf(8192)? else {
+        return Ok(None);
+    };
+    let mut parts = req_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP method"))?
+        .to_string();
+    let target = parts
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP target"))?;
+    let path = target.split('?').next().unwrap_or(target).to_string();
+
+    let mut headers = Vec::new();
+    let mut total_bytes = req_line.len();
+    loop {
+        let Some(line) = reader.read_line_crlf(8192)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "EOF before end of HTTP headers",
+            ));
+        };
+        if line.is_empty() {
+            break;
+        }
+        total_bytes += line.len() + 2;
+        if total_bytes > MAX_HEADER_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP headers too large",
+            ));
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+
+    Ok(Some(HttpRequestHead {
+        method,
+        path,
+        headers,
+    }))
+}
+
+/// Error returned when reading an HTTP request body.
+pub(crate) enum BodyReadError {
+    TooLarge,
+    Io,
+}
+
+/// Read an HTTP/1.1 request body (supporting `Content-Length` and
+/// `Transfer-Encoding: chunked`) up to `max_bytes`.
+pub(crate) fn read_http_body(
+    reader: &mut TransportReader,
+    head: &HttpRequestHead,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BodyReadError> {
+    let is_chunked = head.has_header_token("transfer-encoding", "chunked");
+    if is_chunked {
+        let mut body = Vec::new();
+        loop {
+            let line = reader
+                .read_line_crlf(1024)
+                .map_err(|_| BodyReadError::Io)?
+                .ok_or(BodyReadError::Io)?;
+            let size_hex = line.split(';').next().unwrap_or("").trim();
+            let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| BodyReadError::Io)?;
+            if chunk_len == 0 {
+                // Consume trailer headers until blank line.
+                while let Some(trailer) =
+                    reader.read_line_crlf(4096).map_err(|_| BodyReadError::Io)?
+                {
+                    if trailer.is_empty() {
+                        break;
+                    }
+                }
+                return Ok(body);
+            }
+            if body.len().saturating_add(chunk_len) > max_bytes {
+                return Err(BodyReadError::TooLarge);
+            }
+            let start = body.len();
+            body.resize(start + chunk_len, 0);
+            reader
+                .read_exact_bytes(&mut body[start..])
+                .map_err(|_| BodyReadError::Io)?;
+            // Consume trailing CRLF after chunk payload.
+            let mut crlf = [0u8; 2];
+            reader
+                .read_exact_bytes(&mut crlf)
+                .map_err(|_| BodyReadError::Io)?;
+        }
+    }
+
+    let content_len = match head.header("content-length") {
+        Some(v) => v.trim().parse::<usize>().map_err(|_| BodyReadError::Io)?,
+        None => 0,
+    };
+    if content_len > max_bytes {
+        return Err(BodyReadError::TooLarge);
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        reader
+            .read_exact_bytes(&mut body)
+            .map_err(|_| BodyReadError::Io)?;
+    }
+    Ok(body)
+}
+
+/// Write an HTTP/1.1 plain-text error response matching Go's `http.Error`
+/// (`Content-Type: text/plain; charset=utf-8`, `X-Content-Type-Options: nosniff`,
+/// trailing `\n` on body).
+pub(crate) fn write_http_error(
+    writer: &mut TransportWriter,
+    status_code: u16,
+    reason: &str,
+    extra_headers: &[(&str, &str)],
+    body_line: &str,
+) -> io::Result<()> {
+    let body = format!("{body_line}\n");
+    let mut resp = format!(
+        "HTTP/1.1 {status_code} {reason}\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Connection: close\r\n"
+    );
+    for (k, v) in extra_headers {
+        resp.push_str(k);
+        resp.push_str(": ");
+        resp.push_str(v);
+        resp.push_str("\r\n");
+    }
+    resp.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    resp.push_str(&body);
+    writer.write_all_timeout(resp.as_bytes(), Some(RPC_READ_TIMEOUT))
+}
+
+/// Write an HTTP/1.1 200 OK JSON-RPC response matching Go's POST handler
+/// (`Connection: close`, `Content-Type: application/json`).
+pub(crate) fn write_http_json_ok(writer: &mut TransportWriter, body: &[u8]) -> io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Connection: close\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut buf = Vec::with_capacity(header.len() + body.len());
+    buf.extend_from_slice(header.as_bytes());
+    buf.extend_from_slice(body);
+    writer.write_all_timeout(&buf, Some(RPC_READ_TIMEOUT))
+}
+
+// -----------------------------------------------------------------------------
+// RFC 6455 Server WebSocket handshake & framing
+// -----------------------------------------------------------------------------
+
+/// Compute `Sec-WebSocket-Accept` from `Sec-WebSocket-Key`.
+pub(crate) fn ws_accept_key(client_key: &str) -> String {
+    let mut sha1 = Sha1::new();
+    sha1.update(client_key.trim().as_bytes());
+    sha1.update(WS_GUID.as_bytes());
+    let digest = sha1.finalize();
+    base64_std_encode(&digest)
+}
+
+/// Validate a WebSocket upgrade request and send `101 Switching Protocols`.
+pub(crate) fn ws_upgrade_handshake(
+    head: &HttpRequestHead,
+    writer: &mut TransportWriter,
+) -> Result<(), String> {
+    if !head.method.eq_ignore_ascii_case("GET") {
+        let _ = write_http_error(
+            writer,
+            405,
+            "Method Not Allowed",
+            &[],
+            "405 Method Not Allowed",
+        );
+        return Err("websocket upgrade requires GET".to_string());
+    }
+    if !head.has_header_token("upgrade", "websocket")
+        || !head.has_header_token("connection", "upgrade")
+    {
+        let _ = write_http_error(writer, 400, "Bad Request", &[], "Bad Request");
+        return Err("missing Upgrade: websocket / Connection: Upgrade".to_string());
+    }
+    if head.header("sec-websocket-version").map(str::trim) != Some("13") {
+        let _ = write_http_error(
+            writer,
+            400,
+            "Bad Request",
+            &[("Sec-WebSocket-Version", "13")],
+            "Bad Request",
+        );
+        return Err("unsupported Sec-WebSocket-Version".to_string());
+    }
+    let Some(key) = head.header("sec-websocket-key").map(str::trim) else {
+        let _ = write_http_error(writer, 400, "Bad Request", &[], "Bad Request");
+        return Err("missing Sec-WebSocket-Key".to_string());
+    };
+    if key.is_empty() {
+        let _ = write_http_error(writer, 400, "Bad Request", &[], "Bad Request");
+        return Err("empty Sec-WebSocket-Key".to_string());
+    }
+
+    let accept = ws_accept_key(key);
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    writer
+        .write_all_timeout(resp.as_bytes(), Some(RPC_READ_TIMEOUT))
+        .map_err(|e| format!("write 101 response: {e}"))?;
+    Ok(())
+}
+
+/// Incoming decoded WebSocket event from a client.
+pub(crate) enum WsIncoming {
+    Message(Vec<u8>),
+    Ping(Vec<u8>),
+    Close,
+}
+
+/// Read the next complete WebSocket message (handling RFC 6455 client masking,
+/// fragmentation, and ping/pong/close control frames).
+pub(crate) fn ws_read_next(reader: &mut TransportReader) -> io::Result<WsIncoming> {
+    let mut assembled: Option<Vec<u8>> = None;
+
+    loop {
+        let mut hdr = [0u8; 2];
+        reader.read_exact_bytes(&mut hdr)?;
+        let fin = (hdr[0] & 0x80) != 0;
+        let rsv = hdr[0] & 0x70;
+        let opcode = hdr[0] & 0x0f;
+        let masked = (hdr[1] & 0x80) != 0;
+        let len7 = (hdr[1] & 0x7f) as u64;
+
+        if rsv != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "non-zero RSV bits",
+            ));
+        }
+        // RFC 6455 §5.1: client-to-server frames MUST be masked.
+        if !masked {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unmasked client websocket frame",
+            ));
+        }
+
+        let payload_len = match len7 {
+            0..=125 => len7 as usize,
+            126 => {
+                let mut b = [0u8; 2];
+                reader.read_exact_bytes(&mut b)?;
+                u16::from_be_bytes(b) as usize
+            }
+            127 => {
+                let mut b = [0u8; 8];
+                reader.read_exact_bytes(&mut b)?;
+                let len = u64::from_be_bytes(b);
+                if (len >> 63) != 0 || len > MAX_WS_MESSAGE_SIZE as u64 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "websocket frame too large",
+                    ));
+                }
+                len as usize
+            }
+            _ => unreachable!(),
+        };
+
+        let is_control = (opcode & 0x08) != 0;
+        if is_control && (!fin || payload_len > 125) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid websocket control frame",
+            ));
+        }
+        if payload_len > MAX_WS_MESSAGE_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "websocket message exceeds max size",
+            ));
+        }
+
+        let mut mask_key = [0u8; 4];
+        reader.read_exact_bytes(&mut mask_key)?;
+
+        let mut payload = vec![0u8; payload_len];
+        if payload_len > 0 {
+            reader.read_exact_bytes(&mut payload)?;
+            for (i, byte) in payload.iter_mut().enumerate() {
+                *byte ^= mask_key[i & 3];
+            }
+        }
+
+        match opcode {
+            // Close
+            0x8 => return Ok(WsIncoming::Close),
+            // Ping
+            0x9 => return Ok(WsIncoming::Ping(payload)),
+            // Pong
+            0xA => continue,
+            // Text or Binary
+            0x1 | 0x2 => {
+                if assembled.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "new data frame before fragmented message ended",
+                    ));
+                }
+                if fin {
+                    return Ok(WsIncoming::Message(payload));
+                }
+                assembled = Some(payload);
+            }
+            // Continuation
+            0x0 => {
+                let Some(buf) = assembled.as_mut() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected continuation frame",
+                    ));
+                };
+                if buf.len().saturating_add(payload.len()) > MAX_WS_MESSAGE_SIZE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "fragmented websocket message exceeds max size",
+                    ));
+                }
+                buf.extend_from_slice(&payload);
+                if fin {
+                    return Ok(WsIncoming::Message(assembled.take().unwrap()));
+                }
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unknown websocket opcode",
+                ));
+            }
+        }
+    }
+}
+
+/// Write an unmasked RFC 6455 server frame (text, pong, or close).
+pub(crate) fn ws_write_frame(
+    writer: &mut TransportWriter,
+    opcode: u8,
+    payload: &[u8],
+    timeout: Duration,
+) -> io::Result<()> {
+    let mut frame = Vec::with_capacity(10 + payload.len());
+    frame.push(0x80 | (opcode & 0x0f));
+    let len = payload.len();
+    if len <= 125 {
+        frame.push(len as u8);
+    } else if len <= 65535 {
+        frame.push(126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(payload);
+    writer.write_all_timeout(&frame, Some(timeout))
+}
+
+/// Write a WebSocket text message frame (opcode 0x1).
+pub(crate) fn ws_write_text(
+    writer: &mut TransportWriter,
+    payload: &[u8],
+    timeout: Duration,
+) -> io::Result<()> {
+    ws_write_frame(writer, 0x1, payload, timeout)
+}
+
+/// Write a WebSocket pong control frame (opcode 0xA).
+pub(crate) fn ws_write_pong(
+    writer: &mut TransportWriter,
+    payload: &[u8],
+    timeout: Duration,
+) -> io::Result<()> {
+    ws_write_frame(writer, 0xA, payload, timeout)
+}
+
+/// Write a WebSocket normal-closure frame (opcode 0x8, status 1000) per
+/// Phase 7 OQ3 (a) (fixing Go Q3).
+pub(crate) fn ws_write_close(writer: &mut TransportWriter, timeout: Duration) -> io::Result<()> {
+    let code: [u8; 2] = 1000u16.to_be_bytes();
+    ws_write_frame(writer, 0x8, &code, timeout)
+}

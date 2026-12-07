@@ -416,21 +416,28 @@ fn lock_events_follow_gos_log_lines() {
 }
 
 #[test]
-fn a_timeout_armed_before_lock_still_locks_after_a_later_unlock() {
-    // Spec 06 §10 Q5 and §13 Q2: Lock forgets the armed timeout without
-    // cancelling its task, so the task locks the wallet when it fires,
-    // even after an unlock without a limit. Reproduced until Phase 7,
-    // which makes Lock cancel the task (OQ10).
+fn lock_cancels_armed_timeout_qk0137() {
+    // Phase 4 OQ10 / QK-0137 (decided 2026-11-29, delivered in Phase 7):
+    // Lock cancels any armed unlock timeout so a stale timeout firing after
+    // a subsequent unlock does not re-lock the wallet, while still draining
+    // the timeout channel cleanly.
     let w = simnet_wallet();
     let rx = events(&w);
     let (t1, timeout1) = Timeout::channel();
     w.unlock(PRIV_PASS, Some(timeout1)).unwrap();
+    wait_for(&rx, LockEvent::UnlockedTemporarily);
     w.lock();
     w.unlock(PRIV_PASS, None).unwrap();
+    wait_for(&rx, LockEvent::UnlockedNoTimeLimit);
     assert!(w.unlocked());
+    // Firing the cancelled timeout drains cleanly and must NOT lock the wallet.
     t1.send(()).unwrap();
-    wait_for(&rx, LockEvent::LockedTimeout);
-    assert!(w.locked());
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(w.unlocked(), "cancelled timeout must not lock wallet");
+    assert!(
+        rx.try_recv().is_err(),
+        "cancelled timeout must not emit LockedTimeout"
+    );
 }
 
 #[test]

@@ -163,15 +163,9 @@ impl LockState {
 
     /// Go's `Lock` (`wallet/wallet.go:1842-1849`): locks the address
     /// manager, ignoring its refusal of a locked or watching-only wallet,
-    /// and forgets the armed timeout without cancelling its task.
-    ///
-    /// The task is not told (spec 06 §10 Q5; open question Q2, OQ10,
-    /// reproduced until Phase 7, which makes `Lock` cancel it): a timeout
-    /// armed before this call still locks the wallet when it fires, after
-    /// any later unlock.
-    /// Prospective fix, not made: set the forgotten flag here, `if let
-    /// Some(old) = slot.take() { old.store(true, Ordering::SeqCst) }`, in
-    /// place of `*slot = None`.
+    /// and cancels any armed unlock timeout (Phase 4 OQ10 / QK-0137:
+    /// fixed in Phase 7 so a timeout armed before `Lock` cannot fire and
+    /// lock the wallet after a later unlock).
     pub(crate) fn lock(&self) {
         let _used = self
             .passphrase_used
@@ -182,7 +176,9 @@ impl LockState {
         // watching-only cases included, and still returns Go's refusal,
         // which Go's Wallet.Lock discards too.
         let _ = self.manager.lock();
-        *slot = None;
+        if let Some(old) = slot.take() {
+            old.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Go's `Unlock` (`wallet/wallet.go:1712-1744`).

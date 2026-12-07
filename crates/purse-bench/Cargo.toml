@@ -33,6 +33,7 @@ dcroxide-wire.workspace = true
 purse-ctx = { path = "../purse-ctx" }
 purse-dcrd-client = { path = "../purse-dcrd-client" }
 purse-errors.workspace = true
+purse-jsonrpc = { path = "../purse-jsonrpc" }
 purse-rpcsync = { path = "../purse-rpcsync" }
 purse-store = { path = "../purse-store" }
 purse-txauthor.workspace = true

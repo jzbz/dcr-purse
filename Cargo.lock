@@ -946,6 +946,7 @@ dependencies = [
  "purse-dcrutil",
  "purse-errors",
  "purse-hdkeychain",
+ "purse-jsonrpc",
  "purse-mixsolver",
  "purse-rpcsync",
  "purse-snacl",

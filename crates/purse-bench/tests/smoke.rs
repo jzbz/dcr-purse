@@ -44,7 +44,7 @@ fn smoke_session_agrees_with_go() {
     let rust_out = report::parse(&rust_run, Side::Rust).expect("parse rust");
     assert!(rust_out.skips.is_empty(), "{:?}", rust_out.skips);
     let rust_names: Vec<&str> = rust_out.results.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(rust_names.len(), 42, "{rust_names:?}");
+    assert_eq!(rust_names.len(), 90, "{rust_names:?}");
     for (name, _) in &go_out.results {
         assert!(rust_names.contains(&name.as_str()), "{name}");
     }
@@ -148,6 +148,28 @@ fn smoke_session_agrees_with_go() {
         assert!(rust_names.contains(&name), "missing {name}");
     }
     for name in ["rpcsync.sync_state", "rpcsync.rescan_state"] {
+        let rust = rust_out.checks.get(name);
+        assert!(rust.is_some(), "no CHECK {name} on the Rust side");
+        assert_eq!(rust, go_out.checks.get(name), "{name}");
+    }
+
+    for name in [
+        "jsonrpc.ws1.getbalance.p50",
+        "jsonrpc.ws8.getbalance.p99",
+        "jsonrpc.ws1.signmessage.p50",
+        "jsonrpc.http1.getbalance.p50",
+        "jsonrpc.http8.validateaddress.per_req",
+        "jsonrpc.ws8.getnewaddress.p50",
+    ] {
+        assert!(rust_names.contains(&name), "missing {name}");
+    }
+    for name in [
+        "jsonrpc.getbalance_sha256",
+        "jsonrpc.walletinfo_sha256",
+        "jsonrpc.validateaddress_sha256",
+        "jsonrpc.signmessage_sha256",
+        "jsonrpc.listtransactions_count",
+    ] {
         let rust = rust_out.checks.get(name);
         assert!(rust.is_some(), "no CHECK {name} on the Rust side");
         assert_eq!(rust, go_out.checks.get(name), "{name}");

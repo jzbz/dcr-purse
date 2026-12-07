@@ -24,7 +24,7 @@ import (
 	"github.com/decred/dcrd/chaincfg/v3"
 	"github.com/decred/dcrd/dcrjson/v4"
 	"github.com/gorilla/websocket"
-	"github.com/jzbz/dcr-purse/tools/oracle/cmd/jsonrpc/internal/loader"
+	"github.com/jzbz/dcr-purse/tools/oracle/internal/loader"
 )
 
 type websocketClient struct {

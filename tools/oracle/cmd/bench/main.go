@@ -327,6 +327,7 @@ func main() {
 	createtxWorkloads()
 	restoreWorkloads()
 	rpcsyncWorkloads()
+	jsonrpcWorkloads()
 	meta("sink", sink&1)
 }
 

@@ -159,6 +159,7 @@
 
 pub mod drive;
 pub mod harness;
+pub mod jsonrpc;
 pub mod report;
 pub mod restore;
 pub mod rpcsync;

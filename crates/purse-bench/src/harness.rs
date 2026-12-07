@@ -233,6 +233,20 @@ impl<W: Write> Harness<W> {
         self.report(name, &v, iters);
     }
 
+    /// Mixes a value into the sink so results cannot be optimised away.
+    pub fn mix_sink(&mut self, x: u64) {
+        self.sink ^= black_box(x);
+    }
+
+    /// Reports a pre-collected series of nanosecond timings (one value per
+    /// repetition) for a multi-metric workload such as concurrent RPC p50/p99.
+    pub fn record_series(&mut self, name: &str, samples_ns: &[f64], iters: u64) {
+        if !self.selected(name) {
+            return;
+        }
+        self.report(name, samples_ns, iters);
+    }
+
     fn report(&mut self, name: &str, v: &[f64], iters: u64) {
         let mut s = v.to_vec();
         s.sort_by(f64::total_cmp);

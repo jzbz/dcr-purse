@@ -135,6 +135,17 @@ pub(crate) struct SocketCloser {
 }
 
 impl SocketCloser {
+    /// Wake any thread blocked in `TransportReader::fill_buf` while leaving the
+    /// TCP write half open so WebSocket sessions can still flush an RFC 6455
+    /// Close frame (OQ3 (a) Q3) before calling [`Self::close`].
+    pub(crate) fn wake_reader(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        #[cfg(not(windows))]
+        {
+            let _ = self.tcp.shutdown(Shutdown::Read);
+        }
+    }
+
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         let _ = self.tcp.shutdown(Shutdown::Both);

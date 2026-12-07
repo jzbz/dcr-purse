@@ -24,12 +24,12 @@ type copySpec struct {
 
 var jsonrpcCopySpecs = []copySpec{
 	{
-		localSubdir:    filepath.Join("internal", "loader"),
+		localSubdir:    filepath.Join("..", "..", "internal", "loader"),
 		upstreamSubdir: filepath.Join("internal", "loader"),
 		files:          []string{"doc.go", "loader.go", "log.go"},
 	},
 	{
-		localSubdir:    filepath.Join("internal", "jsonrpc"),
+		localSubdir:    filepath.Join("..", "..", "internal", "jsonrpc"),
 		upstreamSubdir: filepath.Join("internal", "rpc", "jsonrpc"),
 		files: []string{
 			"config.go",
@@ -45,7 +45,7 @@ var jsonrpcCopySpecs = []copySpec{
 			"server.go": {
 				{
 					`"decred.org/dcrwallet/v5/internal/loader"`,
-					`"github.com/jzbz/dcr-purse/tools/oracle/cmd/jsonrpc/internal/loader"`,
+					`"github.com/jzbz/dcr-purse/tools/oracle/internal/loader"`,
 				},
 			},
 		},

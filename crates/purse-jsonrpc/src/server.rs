@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use dcroxide_chaincfg::Params;
 use dcroxide_dcrjson::{
     CmdInstance, GoValue, RPCError, Registry, RpcId, codes, err_rpc_invalid_request, gojson,
@@ -470,6 +470,120 @@ impl Drop for WgGuard {
     }
 }
 
+type PoolJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Lazy, lock-free-on-hot-path rendezvous worker pool for short-lived HTTP
+/// connections and WebSocket RPC jobs.
+///
+/// Fast path (`try_send` to an idle worker) avoids `pthread_create` / stack
+/// `mmap` overhead (~30 µs per request) without taking any mutex. When all
+/// workers are busy (e.g. long-running `rescanwallet` or persistent `/ws`
+/// connections), the pool grows lazily up to `max_workers` and overflows to
+/// one-shot OS threads beyond that, so blocking RPCs never starve fast ones.
+struct WorkerPool {
+    tx: Sender<Option<PoolJob>>,
+    rx: Receiver<Option<PoolJob>>,
+    max_workers: usize,
+    live: AtomicUsize,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl WorkerPool {
+    fn new(max_workers: usize) -> Self {
+        let (tx, rx) = bounded(0);
+        Self {
+            tx,
+            rx,
+            max_workers: max_workers.max(4),
+            live: AtomicUsize::new(0),
+            handles: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Execute `job` on a pooled worker, growing the pool lazily or spawning
+    /// an overflow thread if all workers are busy. Returns `Err(job)` only if
+    /// the OS refuses thread creation (ADR-0008 item 3).
+    fn execute(&self, job: PoolJob) -> Result<(), PoolJob> {
+        let job = match self.tx.try_send(Some(job)) {
+            Ok(()) => return Ok(()),
+            Err(crossbeam_channel::TrySendError::Full(Some(j)))
+            | Err(crossbeam_channel::TrySendError::Disconnected(Some(j))) => j,
+            Err(_) => return Ok(()),
+        };
+
+        // Cold path: no idle worker was waiting. Grow persistent pool up to max_workers.
+        if self.live.load(Ordering::Relaxed) < self.max_workers {
+            let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+            if handles.len() < self.max_workers {
+                let rx = self.rx.clone();
+                let slot = Arc::new(Mutex::new(Some(job)));
+                let slot_run = Arc::clone(&slot);
+                match thread::Builder::new()
+                    .name("jsonrpc-worker".to_string())
+                    .spawn(move || {
+                        if let Some(first) = slot_run
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take()
+                        {
+                            first();
+                        }
+                        while let Ok(Some(next)) = rx.recv() {
+                            next();
+                        }
+                    }) {
+                    Ok(h) => {
+                        handles.push(h);
+                        self.live.store(handles.len(), Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        return match slot.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                            Some(j) => Err(j),
+                            None => Ok(()),
+                        };
+                    }
+                }
+            }
+        }
+
+        // All persistent workers are busy (e.g. long-running RPCs or /ws);
+        // spawn an overflow one-shot thread so fast RPCs are never starved.
+        let slot = Arc::new(Mutex::new(Some(job)));
+        let slot_run = Arc::clone(&slot);
+        match thread::Builder::new()
+            .name("jsonrpc-overflow".to_string())
+            .spawn(move || {
+                if let Some(f) = slot_run
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                {
+                    f();
+                }
+            }) {
+            Ok(_) => Ok(()),
+            Err(_) => match slot.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                Some(f) => Err(f),
+                None => Ok(()),
+            },
+        }
+    }
+
+    fn shutdown(&self) {
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.drain(..).collect()
+        };
+        for _ in 0..handles.len() {
+            let _ = self.tx.send(None);
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Shared state accessed by accept loops, POST handlers, and WebSocket sessions.
 pub(crate) struct ServerInner {
     pub(crate) registry: Registry,
@@ -495,12 +609,11 @@ pub(crate) struct ServerInner {
     pub(crate) backup_mu: Mutex<()>,
     pub(crate) base_ctx: Ctx,
     pub(crate) quit: AtomicBool,
-    pub(crate) quit_tx: Sender<()>,
-    pub(crate) quit_rx: Receiver<()>,
     pub(crate) shutdown_tx: Sender<()>,
     pub(crate) wg: Arc<WaitGroup>,
     pub(crate) active_closers: Mutex<Vec<(usize, SocketCloser)>>,
     pub(crate) next_conn_id: AtomicUsize,
+    workers: WorkerPool,
 }
 
 impl ServerInner {
@@ -522,7 +635,7 @@ impl ServerInner {
         guard.retain(|(cid, _)| *cid != id);
     }
 
-    fn close_all_conns(&self) {
+    fn wake_all_readers(&self) {
         let closers: Vec<SocketCloser> = {
             let mut guard = self
                 .active_closers
@@ -531,7 +644,7 @@ impl ServerInner {
             guard.drain(..).map(|(_, c)| c).collect()
         };
         for c in closers {
-            c.close();
+            c.wake_reader();
         }
     }
 
@@ -563,7 +676,6 @@ impl Server {
     ) -> Result<Self, String> {
         let auth = BasicAuthenticator::new(&cfg.auth, cfg.tls.is_some())?;
         let tls = cfg.tls.map(|t| t.configs);
-        let (quit_tx, quit_rx) = unbounded();
         let (shutdown_tx, shutdown_rx) = bounded(1);
 
         let mut addrs = Vec::with_capacity(listeners.len());
@@ -597,12 +709,16 @@ impl Server {
             backup_mu: Mutex::new(()),
             base_ctx,
             quit: AtomicBool::new(false),
-            quit_tx,
-            quit_rx,
             shutdown_tx,
             wg: Arc::new(WaitGroup::new()),
             active_closers: Mutex::new(Vec::new()),
             next_conn_id: AtomicUsize::new(1),
+            workers: WorkerPool::new(
+                thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(8)
+                    .clamp(8, 32),
+            ),
         });
 
         let mut handles = Vec::with_capacity(listeners.len());
@@ -647,11 +763,6 @@ impl Server {
         if self.inner.quit.swap(true, Ordering::SeqCst) {
             return;
         }
-        // Wake every select waiting on quit_rx by dropping a flood or sending.
-        // We send up to a generous bound and also close sockets.
-        for _ in 0..1024 {
-            let _ = self.inner.quit_tx.try_send(());
-        }
         // Wake blocking accept_loop threads on all platforms by connecting to
         // each listener's local address after setting `quit = true`.
         for &addr in &self.addrs {
@@ -677,9 +788,12 @@ impl Server {
         for h in handles {
             let _ = h.join();
         }
-        // Shut down any lingering connections and wait for active handlers.
-        self.inner.close_all_conns();
+        // Wake all active connection readers (leaving write halves open so
+        // WebSocket sessions flush RFC 6455 Close frames per OQ3 (a) Q3) and
+        // wait for every handler to finish.
+        self.inner.wake_all_readers();
         self.inner.wg.wait();
+        self.inner.workers.shutdown();
     }
 }
 
@@ -701,13 +815,11 @@ fn accept_loop(srv: Arc<ServerInner>, lis: TcpListener) {
                 let _ = stream.set_nodelay(true);
                 srv.wg.add(1);
                 let srv_conn = Arc::clone(&srv);
-                let spawned = thread::Builder::new()
-                    .name("jsonrpc-conn".to_string())
-                    .spawn(move || {
-                        let _guard = WgGuard(Arc::clone(&srv_conn.wg));
-                        handle_connection(srv_conn, stream);
-                    });
-                if spawned.is_err() {
+                let res = srv.workers.execute(Box::new(move || {
+                    let _guard = WgGuard(Arc::clone(&srv_conn.wg));
+                    handle_connection(srv_conn, stream);
+                }));
+                if res.is_err() {
                     // ADR-0008 item 3/4: OS refused thread -> drop connection.
                     srv.wg.done();
                 }
@@ -889,11 +1001,6 @@ fn handle_post_route(
     }
 }
 
-enum WsOutFrame {
-    Text(Vec<u8>),
-    Pong(Vec<u8>),
-}
-
 fn handle_ws_route(
     srv: &Arc<ServerInner>,
     head: &crate::transport::HttpRequestHead,
@@ -940,219 +1047,209 @@ fn handle_ws_route(
             c.cancel();
         }
     };
-    let (in_tx, in_rx) = unbounded::<WsIncoming>();
-    let (out_tx, out_rx) = unbounded::<WsOutFrame>();
-    let (send_done_tx, send_done_rx) = bounded::<()>(1);
+    let writer = Arc::new(Mutex::new(writer));
+    let write_failed = Arc::new(AtomicBool::new(false));
     let session_wg = Arc::new(WaitGroup::new());
 
-    // Reader thread: reads masked client frames and forwards messages/pings.
-    let closer_read = closer.clone();
-    let cancel_read = Arc::clone(&session_cancel);
-    let read_handle = thread::Builder::new()
-        .name("jsonrpc-ws-read".to_string())
-        .spawn(move || {
-            loop {
-                match ws_read_next(&mut reader) {
-                    Ok(WsIncoming::Close) => {
-                        let _ = in_tx.send(WsIncoming::Close);
-                        break;
-                    }
-                    Ok(ev) => {
-                        if in_tx.send(ev).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
+    let send_text = |w: &Arc<Mutex<TransportWriter>>,
+                     failed: &Arc<AtomicBool>,
+                     cancel: &Arc<Mutex<Option<purse_ctx::Cancel>>>,
+                     cl: &SocketCloser,
+                     bytes: &[u8]|
+     -> bool {
+        let mut guard = w.lock().unwrap_or_else(PoisonError::into_inner);
+        if ws_write_text(&mut guard, bytes, WS_WRITE_DEADLINE).is_err() {
+            failed.store(true, Ordering::SeqCst);
+            // OQ3 (a) Q28: tear down session immediately on write failure.
+            if let Some(c) = cancel.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                c.cancel();
             }
-            cancel_session(&cancel_read);
-            closer_read.close();
-        });
-
-    let Ok(read_handle) = read_handle else {
-        closer.close();
-        return;
+            cl.close();
+            false
+        } else {
+            true
+        }
     };
 
-    // Sender thread: writes unmasked text/pong frames with 2 s deadline.
-    // Per OQ3 (a):
-    // - On normal exit (out_rx closed or server quit), writes a WebSocket Close
-    //   frame (1000) before closing the socket (fixes Q3).
-    // - On write failure, closes the socket and cancels the session immediately
-    //   so the reader stops executing further RPCs (fixes Q28).
-    let srv_send = Arc::clone(srv);
-    let closer_send = closer.clone();
-    let cancel_send = Arc::clone(&session_cancel);
-    let send_handle = thread::Builder::new()
-        .name("jsonrpc-ws-send".to_string())
-        .spawn(move || {
-            let mut write_failed = false;
-            loop {
-                select! {
-                    recv(out_rx) -> msg => match msg {
-                        Ok(WsOutFrame::Text(bytes)) => {
-                            if ws_write_text(&mut writer, &bytes, WS_WRITE_DEADLINE).is_err() {
-                                write_failed = true;
-                                break;
-                            }
-                        }
-                        Ok(WsOutFrame::Pong(payload)) => {
-                            if ws_write_pong(&mut writer, &payload, WS_WRITE_DEADLINE).is_err() {
-                                write_failed = true;
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    },
-                    recv(srv_send.quit_rx) -> _ => break,
-                }
-            }
-            if !write_failed {
-                let _ = ws_write_close(&mut writer, WS_WRITE_DEADLINE);
-            }
-            // OQ3 (a) Q28: tear down reader & session immediately on sender exit.
-            cancel_session(&cancel_send);
-            closer_send.close();
-            let _ = send_done_tx.try_send(());
-        });
-
-    let Ok(send_handle) = send_handle else {
-        closer.close();
-        let _ = read_handle.join();
-        return;
-    };
-
-    // Responder loop runs on the current connection thread.
+    // Reader/responder loop runs directly on the connection thread (zero extra
+    // reader/sender threads or channel hops per WebSocket message).
     let mut is_authed = authenticated;
     loop {
-        if srv.quit.load(Ordering::SeqCst) || closer.closed_flag().load(Ordering::SeqCst) {
+        if srv.quit.load(Ordering::SeqCst)
+            || write_failed.load(Ordering::SeqCst)
+            || closer.closed_flag().load(Ordering::SeqCst)
+        {
             break;
         }
-        select! {
-            recv(in_rx) -> ev => match ev {
-                Ok(WsIncoming::Close) | Err(_) => break,
-                Ok(WsIncoming::Ping(payload)) => {
-                    if out_tx.send(WsOutFrame::Pong(payload)).is_err() {
-                        break;
-                    }
+        match ws_read_next(&mut reader) {
+            Ok(WsIncoming::Close) | Err(_) => break,
+            Ok(WsIncoming::Ping(payload)) => {
+                let mut guard = writer.lock().unwrap_or_else(PoisonError::into_inner);
+                if ws_write_pong(&mut guard, &payload, WS_WRITE_DEADLINE).is_err() {
+                    write_failed.store(true, Ordering::SeqCst);
+                    cancel_session(&session_cancel);
+                    closer.close();
+                    break;
                 }
-                Ok(WsIncoming::Message(req_bytes)) => {
-                    let req = match parse_raw_request(&req_bytes) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            if !is_authed {
-                                break;
-                            }
-                            let inv = err_rpc_invalid_request();
-                            let id = if is_valid_rpc_id(&err.id) { err.id } else { RpcId::Null };
-                            let mresp = marshal_bare_response(&id, None, Some(&inv));
-                            if out_tx.send(WsOutFrame::Text(mresp.into_bytes())).is_err() {
-                                break;
-                            }
-                            continue;
-                        }
-                    };
-
-                    if req.method == "authenticate" {
-                        if is_authed || !check_ws_authenticate(srv, &req) {
+            }
+            Ok(WsIncoming::Message(req_bytes)) => {
+                let req = match parse_raw_request(&req_bytes) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        if !is_authed {
                             break;
                         }
-                        is_authed = true;
-                        let id = if is_valid_rpc_id(&req.id) { req.id } else { RpcId::Null };
-                        let mresp = marshal_bare_response(&id, None, None);
-                        if out_tx.send(WsOutFrame::Text(mresp.into_bytes())).is_err() {
-                            break;
-                        }
-                        continue;
-                    }
-
-                    if !is_authed {
-                        break;
-                    }
-
-                    // OQ3 (a) Q9: validate id type BEFORE executing handler.
-                    if !is_valid_rpc_id(&req.id) {
                         let inv = err_rpc_invalid_request();
-                        if let Ok(mresp) = marshal_rpc_response(&req.jsonrpc, &RpcId::Null, None, Some(&inv))
-                            && out_tx.send(WsOutFrame::Text(mresp.into_bytes())).is_err()
-                        {
+                        let id = if is_valid_rpc_id(&err.id) {
+                            err.id
+                        } else {
+                            RpcId::Null
+                        };
+                        let mresp = marshal_bare_response(&id, None, Some(&inv));
+                        if !send_text(
+                            &writer,
+                            &write_failed,
+                            &session_cancel,
+                            &closer,
+                            mresp.as_bytes(),
+                        ) {
                             break;
                         }
                         continue;
                     }
+                };
 
-                    if req.method == "stop" {
-                        // Go server.go:429-441: bare response with trailing period!
-                        let mresp = marshal_bare_response(
-                            &req.id,
-                            Some(&encode_json_string("dcrwallet stopping.")),
-                            None,
-                        );
-                        let _ = out_tx.send(WsOutFrame::Text(mresp.into_bytes()));
-                        srv.request_process_shutdown();
+                if req.method == "authenticate" {
+                    if is_authed || !check_ws_authenticate(srv, &req) {
                         break;
                     }
-
-                    // Execute handler on a worker thread (falling back to inline on
-                    // responder thread if OS refuses thread per ADR-0008 item 3).
-                    struct WsJob {
-                        srv: Arc<ServerInner>,
-                        ctx: Ctx,
-                        req: RawRequest,
-                        out: Sender<WsOutFrame>,
-                        wg: Arc<WaitGroup>,
+                    is_authed = true;
+                    let id = if is_valid_rpc_id(&req.id) {
+                        req.id
+                    } else {
+                        RpcId::Null
+                    };
+                    let mresp = marshal_bare_response(&id, None, None);
+                    if !send_text(
+                        &writer,
+                        &write_failed,
+                        &session_cancel,
+                        &closer,
+                        mresp.as_bytes(),
+                    ) {
+                        break;
                     }
-                    let job = Arc::new(WsJob {
-                        srv: Arc::clone(srv),
-                        ctx: session_ctx.clone(),
-                        req,
-                        out: out_tx.clone(),
-                        wg: Arc::clone(&session_wg),
-                    });
-                    session_wg.add(1);
-                    let job_spawn = Arc::clone(&job);
-                    let run = |j: Arc<WsJob>| {
-                        let _g = WgGuard(Arc::clone(&j.wg));
-                        let outcome = dispatch_method(&j.srv, &j.ctx, &j.req);
-                        let mresp = match &outcome {
-                            Ok(res_json) => marshal_rpc_response(
-                                &j.req.jsonrpc,
-                                &j.req.id,
-                                Some(res_json),
-                                None,
-                            ),
-                            Err(rpc_err) => marshal_rpc_response(
-                                &j.req.jsonrpc,
-                                &j.req.id,
-                                None,
-                                Some(rpc_err),
-                            ),
-                        };
-                        if let Ok(resp) = mresp {
-                            let _ = j.out.send(WsOutFrame::Text(resp.into_bytes()));
+                    continue;
+                }
+
+                if !is_authed {
+                    break;
+                }
+
+                // OQ3 (a) Q9: validate id type BEFORE executing handler.
+                if !is_valid_rpc_id(&req.id) {
+                    let inv = err_rpc_invalid_request();
+                    if let Ok(mresp) =
+                        marshal_rpc_response(&req.jsonrpc, &RpcId::Null, None, Some(&inv))
+                        && !send_text(
+                            &writer,
+                            &write_failed,
+                            &session_cancel,
+                            &closer,
+                            mresp.as_bytes(),
+                        )
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
+                if req.method == "stop" {
+                    // Go server.go:429-441: bare response with trailing period!
+                    let mresp = marshal_bare_response(
+                        &req.id,
+                        Some(&encode_json_string("dcrwallet stopping.")),
+                        None,
+                    );
+                    let _ = send_text(
+                        &writer,
+                        &write_failed,
+                        &session_cancel,
+                        &closer,
+                        mresp.as_bytes(),
+                    );
+                    srv.request_process_shutdown();
+                    break;
+                }
+
+                // Execute handler on the server worker pool (falling back to
+                // inline on this thread if OS refuses threads per ADR-0008 item 3).
+                struct WsJob {
+                    srv: Arc<ServerInner>,
+                    ctx: Ctx,
+                    req: RawRequest,
+                    writer: Arc<Mutex<TransportWriter>>,
+                    write_failed: Arc<AtomicBool>,
+                    cancel: Arc<Mutex<Option<purse_ctx::Cancel>>>,
+                    closer: SocketCloser,
+                    wg: Arc<WaitGroup>,
+                }
+                let job = Arc::new(WsJob {
+                    srv: Arc::clone(srv),
+                    ctx: session_ctx.clone(),
+                    req,
+                    writer: Arc::clone(&writer),
+                    write_failed: Arc::clone(&write_failed),
+                    cancel: Arc::clone(&session_cancel),
+                    closer: closer.clone(),
+                    wg: Arc::clone(&session_wg),
+                });
+                session_wg.add(1);
+                let job_spawn = Arc::clone(&job);
+                let run = |j: Arc<WsJob>| {
+                    let _g = WgGuard(Arc::clone(&j.wg));
+                    let outcome = dispatch_method(&j.srv, &j.ctx, &j.req);
+                    let mresp = match &outcome {
+                        Ok(res_json) => {
+                            marshal_rpc_response(&j.req.jsonrpc, &j.req.id, Some(res_json), None)
+                        }
+                        Err(rpc_err) => {
+                            marshal_rpc_response(&j.req.jsonrpc, &j.req.id, None, Some(rpc_err))
                         }
                     };
-                    if thread::Builder::new()
-                        .name("jsonrpc-ws-req".to_string())
-                        .spawn(move || run(job_spawn))
-                        .is_err()
-                    {
-                        run(job);
+                    if let Ok(resp) = mresp {
+                        let mut guard = j.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                        if ws_write_text(&mut guard, resp.as_bytes(), WS_WRITE_DEADLINE).is_err() {
+                            j.write_failed.store(true, Ordering::SeqCst);
+                            if let Some(c) = j
+                                .cancel
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .take()
+                            {
+                                c.cancel();
+                            }
+                            j.closer.close();
+                        }
                     }
+                };
+                if let Err(returned) = srv.workers.execute(Box::new(move || run(job_spawn))) {
+                    drop(returned);
+                    run(job);
                 }
-            },
-            recv(send_done_rx) -> _ => break,
-            recv(srv.quit_rx) -> _ => break,
+            }
         }
     }
 
-    // Wait for all in-flight request threads, then close out_tx so sender sends
-    // the RFC 6455 close frame (OQ3 (a) Q3) and closes the TCP socket cleanly.
+    // Cancel any in-flight handlers, wait for them to finish, send RFC 6455
+    // normal-closure frame (OQ3 (a) Q3) if the write half is healthy, then close.
+    cancel_session(&session_cancel);
     session_wg.wait();
-    drop(out_tx);
-    let _ = send_handle.join();
+    if !write_failed.load(Ordering::SeqCst) {
+        let mut guard = writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = ws_write_close(&mut guard, WS_WRITE_DEADLINE);
+    }
     closer.close();
-    let _ = read_handle.join();
 }
 
 fn check_ws_authenticate(srv: &ServerInner, req: &RawRequest) -> bool {

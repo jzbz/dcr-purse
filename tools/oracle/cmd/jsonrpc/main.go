@@ -24,9 +24,9 @@ import (
 	"github.com/decred/dcrd/txscript/v4/stdaddr"
 	"github.com/decred/dcrd/wire"
 
-	"github.com/jzbz/dcr-purse/tools/oracle/cmd/jsonrpc/internal/jsonrpc"
-	"github.com/jzbz/dcr-purse/tools/oracle/cmd/jsonrpc/internal/loader"
+	"github.com/jzbz/dcr-purse/tools/oracle/internal/jsonrpc"
 	"github.com/jzbz/dcr-purse/tools/oracle/internal/linejson"
+	"github.com/jzbz/dcr-purse/tools/oracle/internal/loader"
 )
 
 func init() {

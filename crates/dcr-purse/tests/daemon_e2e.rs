@@ -1,0 +1,588 @@
+// Copyright (c) 2026 The dcr-purse developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+//! End-to-end integration tests for the compiled `dcr-purse` daemon binary:
+//! CLI metadata/help/subsystems, OQ4/OQ5/OQ7 behaviors, scripted creation
+//! wizards, TLS JSON-RPC + `backupwallet` + `stop`, and OS pipe IPC + mTLS
+//! `--issueclientcert` roundtrip.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dcroxide_chaincfg::simnet_params;
+use purse_hdkeychain::ExtendedKey;
+use purse_ipc::PipeMessage;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::pem::PemObject as _;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use serde_json::Value;
+use tempfile::TempDir;
+
+/// Verifies that the peer presents the exact pinned self-signed `rpc.cert`
+/// (whose `isCA: true` matches dcrwallet/dcrd's `certgen`, which standard
+/// webpki rejects as `CaUsedAsEndEntity`).
+#[derive(Debug)]
+struct PinnedSelfSignedVerifier {
+    expected_der: Vec<u8>,
+    algs: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for PinnedSelfSignedVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if end_entity.as_ref() == self.expected_der.as_slice() {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_dcr-purse")
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3).saturating_mul(4));
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn tls_jsonrpc_post(
+    addr: &str,
+    ca_pem: &[u8],
+    client_cert_key: Option<(&[u8], &[u8])>,
+    basic_auth: Option<(&str, &str)>,
+    body: &str,
+) -> (u16, Value) {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(ca_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("parse server cert");
+    assert!(!certs.is_empty(), "expected at least one server cert");
+
+    let provider = Arc::new(dcroxide_tlscrypto::default_provider());
+    let verifier = Arc::new(PinnedSelfSignedVerifier {
+        expected_der: certs[0].as_ref().to_vec(),
+        algs: provider.signature_verification_algorithms,
+    });
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .expect("tls versions")
+        .dangerous()
+        .with_custom_certificate_verifier(verifier);
+
+    let tls_cfg = if let Some((cert_pem, key_pem)) = client_cert_key {
+        let cli_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .expect("parse client certs");
+        let cli_key = PrivateKeyDer::from_pem_slice(key_pem).expect("parse client key");
+        Arc::new(
+            builder
+                .with_client_auth_cert(cli_certs, cli_key)
+                .expect("client auth cert"),
+        )
+    } else {
+        Arc::new(builder.with_no_client_auth())
+    };
+    let server_name = ServerName::try_from("127.0.0.1".to_string()).expect("server name");
+    let conn = rustls::ClientConnection::new(tls_cfg, server_name).expect("tls conn");
+    let tcp = TcpStream::connect(addr).expect("tcp connect");
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut stream = rustls::StreamOwned::new(conn, tcp);
+
+    let mut req = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some((u, p)) = basic_auth {
+        let auth = base64_encode(format!("{u}:{p}").as_bytes());
+        req.push_str(&format!("Authorization: Basic {auth}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+
+    stream.write_all(req.as_bytes()).expect("write request");
+    stream.flush().expect("flush");
+
+    let mut resp = Vec::new();
+    let _ = stream.read_to_end(&mut resp);
+    let resp_str = String::from_utf8_lossy(&resp);
+    let (head, body_part) = resp_str
+        .split_once("\r\n\r\n")
+        .expect("HTTP response header/body split");
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .expect("HTTP status code");
+    let json: Value = serde_json::from_str(body_part).unwrap_or_else(|e| {
+        panic!("invalid JSON body ({e}): {body_part:?}");
+    });
+    (status, json)
+}
+
+fn wait_for_file(path: &Path, timeout: Duration) -> Vec<u8> {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if let Ok(bytes) = fs::read(path)
+            && !bytes.is_empty()
+        {
+            return bytes;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("timed out waiting for {}", path.display());
+}
+
+fn wait_for_tcp(addr: &str, timeout: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if TcpStream::connect(addr).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("timed out waiting for TCP listener at {addr}");
+}
+
+fn free_loopback_port() -> u16 {
+    let lis = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    lis.local_addr().unwrap().port()
+}
+
+#[test]
+fn cli_version_help_and_debuglevel_show() {
+    let tmp = TempDir::new().unwrap();
+
+    let v = Command::new(bin_path()).arg("-V").output().unwrap();
+    assert!(v.status.success());
+    let v_out = String::from_utf8(v.stdout).unwrap();
+    assert!(v_out.starts_with("dcr-purse version 0.1.0"), "{v_out}");
+    assert!(v_out.contains("(Rust version "), "{v_out}");
+
+    let h = Command::new(bin_path()).arg("--help").output().unwrap();
+    assert!(h.status.success());
+    let h_out = String::from_utf8(h.stdout).unwrap();
+    assert!(h_out.contains("Application Options:"), "{h_out}");
+    assert!(h_out.contains("Help Options:"), "{h_out}");
+
+    let d = Command::new(bin_path())
+        .arg(format!("--appdata={}", tmp.path().display()))
+        .arg("--nofilelogging")
+        .arg("--debuglevel=show")
+        .output()
+        .unwrap();
+    assert!(d.status.success());
+    let d_out = String::from_utf8(d.stdout).unwrap();
+    assert!(d_out.starts_with("Supported subsystems ["), "{d_out}");
+    assert!(d_out.contains("DCRW") && d_out.contains("WLLT"), "{d_out}");
+}
+
+#[test]
+fn createtemp_misuse_and_phase_deferred_flags_exit_1() {
+    let tmp = TempDir::new().unwrap();
+
+    // OQ5 (a): --createtemp without --simnet exits 1 (not 0).
+    let out = Command::new(bin_path())
+        .arg(format!("--appdata={}", tmp.path().display()))
+        .arg("--nofilelogging")
+        .arg("--createtemp")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+
+    // OQ7 (a): phase-deferred flags fail explicitly with clear message.
+    for (flag, expected_phase) in [
+        ("--spv", "Phase 10"),
+        ("--enablevoting", "Phase 9"),
+        ("--enableticketbuyer", "Phase 9"),
+        ("--mixing", "Phase 11"),
+    ] {
+        let out = Command::new(bin_path())
+            .arg(format!("--appdata={}", tmp.path().display()))
+            .arg("--simnet")
+            .arg("--nofilelogging")
+            .arg("--noinitialload")
+            .arg("--username=u")
+            .arg("--password=p")
+            .arg("--nogrpc")
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "flag {flag} should exit 1");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains(expected_phase),
+            "flag {flag} expected {expected_phase}, got: {combined}"
+        );
+    }
+}
+
+#[test]
+fn createtemp_offline_daemon_tls_jsonrpc_backup_and_stop() {
+    let tmp = TempDir::new().unwrap();
+    let port = free_loopback_port();
+    let listen_addr = format!("127.0.0.1:{port}");
+
+    let child = Command::new(bin_path())
+        .arg(format!("--appdata={}", tmp.path().display()))
+        .arg("--simnet")
+        .arg("--createtemp")
+        .arg("--offline")
+        .arg("--nogrpc")
+        .arg(format!("--rpclisten={listen_addr}"))
+        .arg("--username=testuser")
+        .arg("--password=testpass")
+        .arg("--profile=127.0.0.1:0") // OQ4 (a): warn & continue
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dcr-purse");
+
+    let cert_path = tmp.path().join("rpc.cert");
+    let ca_pem = wait_for_file(&cert_path, Duration::from_secs(10));
+    wait_for_tcp(&listen_addr, Duration::from_secs(10));
+
+    // 1. version RPC (ADR-0005 keys).
+    let (status, resp) = tls_jsonrpc_post(
+        &listen_addr,
+        &ca_pem,
+        None,
+        Some(("testuser", "testpass")),
+        r#"{"jsonrpc":"1.0","id":1,"method":"version","params":[]}"#,
+    );
+    assert_eq!(status, 200);
+    assert!(resp["error"].is_null(), "{resp}");
+    assert!(resp["result"]["dcr-purse"].is_object(), "{resp}");
+    assert!(resp["result"]["dcrwallet"].is_object(), "{resp}");
+    assert_eq!(resp["result"]["dcrwalletjsonrpcapi"]["major"], 11);
+
+    // 2. walletinfo RPC under --offline matches Go's exact `invalid network backend`
+    //    error (OfflineNetworkBackend is neither RPCClient nor SPV), while local
+    //    wallet queries like getbestblock and listaccounts succeed.
+    let (status, resp) = tls_jsonrpc_post(
+        &listen_addr,
+        &ca_pem,
+        None,
+        Some(("testuser", "testpass")),
+        r#"{"jsonrpc":"1.0","id":2,"method":"walletinfo","params":[]}"#,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(resp["error"]["code"], -1, "{resp}");
+    assert_eq!(
+        resp["error"]["message"], "invalid network backend",
+        "{resp}"
+    );
+
+    let (status, resp) = tls_jsonrpc_post(
+        &listen_addr,
+        &ca_pem,
+        None,
+        Some(("testuser", "testpass")),
+        r#"{"jsonrpc":"1.0","id":20,"method":"listaccounts","params":[]}"#,
+    );
+    assert_eq!(status, 200);
+    assert!(resp["error"].is_null(), "{resp}");
+    assert_eq!(resp["result"]["default"], 0.0, "{resp}");
+
+    // 3. debuglevel RPC.
+    let (status, resp) = tls_jsonrpc_post(
+        &listen_addr,
+        &ca_pem,
+        None,
+        Some(("testuser", "testpass")),
+        r#"{"jsonrpc":"1.0","id":3,"method":"debuglevel","params":["WLLT=debug"]}"#,
+    );
+    assert_eq!(status, 200);
+    assert!(resp["error"].is_null(), "{resp}");
+
+    // 4. ADR-0018 backupwallet RPC writes into <appdata>/simnet/backups/.
+    let (status, resp) = tls_jsonrpc_post(
+        &listen_addr,
+        &ca_pem,
+        None,
+        Some(("testuser", "testpass")),
+        r#"{"jsonrpc":"1.0","id":4,"method":"backupwallet","params":["snap1.redb"]}"#,
+    );
+    assert_eq!(status, 200);
+    assert!(resp["error"].is_null(), "{resp}");
+    assert!(
+        tmp.path()
+            .join("simnet")
+            .join("backups")
+            .join("snap1.redb")
+            .is_file()
+    );
+
+    // 5. stop RPC initiates graceful teardown (exit 0).
+    let (status, resp) = tls_jsonrpc_post(
+        &listen_addr,
+        &ca_pem,
+        None,
+        Some(("testuser", "testpass")),
+        r#"{"jsonrpc":"1.0","id":5,"method":"stop","params":[]}"#,
+    );
+    assert_eq!(status, 200);
+    assert!(resp["error"].is_null(), "{resp}");
+
+    let out = child.wait_with_output().expect("wait child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "expected exit 0, got {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+    assert!(
+        stdout.contains("HTTP pprof profiling (--profile) is not built into dcr-purse"),
+        "expected OQ4 profiling warning:\n{stdout}"
+    );
+    assert!(stdout.contains("Stopping JSON-RPC server..."), "{stdout}");
+    assert!(stdout.contains("Closed wallet"), "{stdout}");
+
+    // Verify log file was created under logs/simnet/dcr-purse.log.
+    assert!(
+        tmp.path()
+            .join("logs")
+            .join("simnet")
+            .join("dcr-purse.log")
+            .is_file()
+    );
+}
+
+#[test]
+fn scripted_create_and_createwatchingonly_cli() {
+    // 1. --create EOF fails cleanly with exit 1 (OQ5 (a)).
+    let tmp_eof = TempDir::new().unwrap();
+    let mut c = Command::new(bin_path())
+        .arg(format!("--appdata={}", tmp_eof.path().display()))
+        .arg("--simnet")
+        .arg("--nofilelogging")
+        .arg("--create")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(c.stdin.take());
+    let out = c.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+
+    // 2. --create with existing hex seed creates wallet.redb and exits 0.
+    let tmp_create = TempDir::new().unwrap();
+    let seed_hex = "ab".repeat(32);
+    let mut c = Command::new(bin_path())
+        .arg(format!("--appdata={}", tmp_create.path().display()))
+        .arg("--simnet")
+        .arg("--nofilelogging")
+        .arg("--create")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = c.stdin.take().unwrap();
+        writeln!(stdin, "privpw").unwrap();
+        writeln!(stdin, "privpw").unwrap();
+        writeln!(stdin, "no").unwrap();
+        writeln!(stdin, "yes").unwrap();
+        writeln!(stdin, "{seed_hex}").unwrap();
+        writeln!(stdin, "no").unwrap();
+        writeln!(stdin, "no").unwrap();
+    }
+    let out = c.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        tmp_create
+            .path()
+            .join("simnet")
+            .join("wallet.redb")
+            .is_file()
+    );
+
+    // 3. --createwatchingonly creates watch-only wallet.redb and exits 0.
+    let tmp_wo = TempDir::new().unwrap();
+    let master = ExtendedKey::new_master(&[0x44u8; 32], &simnet_params()).unwrap();
+    let xpub = master.neuter().string();
+    let mut c = Command::new(bin_path())
+        .arg(format!("--appdata={}", tmp_wo.path().display()))
+        .arg("--simnet")
+        .arg("--nofilelogging")
+        .arg("--createwatchingonly")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = c.stdin.take().unwrap();
+        writeln!(stdin, "{}", xpub.as_str()).unwrap();
+        writeln!(stdin, "no").unwrap();
+    }
+    let out = c.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(tmp_wo.path().join("simnet").join("wallet.redb").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn pipe_ipc_issueclientcert_mtls_and_piperx_shutdown() {
+    let tmp = TempDir::new().unwrap();
+
+    // Inherit stdin (fd 0) as --piperx and stdout (fd 1) as --pipetx, with
+    // --debuglevel=off so stdout carries exclusively v1 pipe frames.
+    let mut child = Command::new(bin_path())
+        .arg(format!("--appdata={}", tmp.path().display()))
+        .arg("--simnet")
+        .arg("--nofilelogging")
+        .arg("--debuglevel=off")
+        .arg("--noinitialload")
+        .arg("--nogrpc")
+        .arg("--rpclisten=127.0.0.1:0")
+        .arg("--jsonrpcauthtype=clientcert")
+        .arg("--issueclientcert")
+        .arg("--rpclistenerevents")
+        .arg("--onetimetlskey")
+        .arg("--piperx=0")
+        .arg("--pipetx=1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dcr-purse");
+
+    let mut child_stdout = child.stdout.take().unwrap();
+    let child_stdin = child.stdin.take().unwrap();
+
+    // 1. First frame MUST be issuedclientcertificate (key || cert || ca).
+    let msg1 = PipeMessage::decode(&mut child_stdout)
+        .expect("decode msg1")
+        .expect("expected issuedclientcertificate");
+    let cert_payload = match msg1 {
+        PipeMessage::IssuedClientCertificate(bytes) => bytes,
+        other => panic!("expected IssuedClientCertificate first, got {other:?}"),
+    };
+    let payload_str = String::from_utf8(cert_payload).expect("utf-8 PEM bundle");
+    let (client_key_pem, rest) = split_first_pem(&payload_str);
+    let (client_cert_pem, ca_cert_pem) = split_first_pem(rest);
+    assert!(client_key_pem.contains("BEGIN PRIVATE KEY"));
+    assert!(client_cert_pem.contains("BEGIN CERTIFICATE"));
+    assert!(ca_cert_pem.contains("BEGIN CERTIFICATE"));
+
+    // 2. Second frame MUST be jsonrpclistener with ephemeral 127.0.0.1:<port>.
+    let msg2 = PipeMessage::decode(&mut child_stdout)
+        .expect("decode msg2")
+        .expect("expected jsonrpclistener");
+    let listen_addr = match msg2 {
+        PipeMessage::JsonRpcListener(addr) => addr,
+        other => panic!("expected JsonRpcListener second, got {other:?}"),
+    };
+
+    // --onetimetlskey wrote rpc.cert but NOT rpc.key.
+    let server_cert_pem = fs::read(tmp.path().join("rpc.cert")).expect("rpc.cert written");
+    assert!(!tmp.path().join("rpc.key").exists());
+
+    // 3. Call `version` over mTLS using the issued client cert/key and server cert!
+    let (status, resp) = tls_jsonrpc_post(
+        &listen_addr,
+        &server_cert_pem,
+        Some((client_cert_pem.as_bytes(), client_key_pem.as_bytes())),
+        None,
+        r#"{"jsonrpc":"1.0","id":1,"method":"version","params":[]}"#,
+    );
+    assert_eq!(status, 200);
+    assert!(resp["error"].is_null(), "{resp}");
+    assert!(resp["result"]["dcr-purse"].is_object(), "{resp}");
+
+    // 4. Closing --piperx (stdin) triggers graceful shutdown with exit 0.
+    drop(child_stdin);
+    let status = child.wait().expect("wait child");
+    assert!(
+        status.success(),
+        "expected clean exit 0 on --piperx EOF, got {status:?}"
+    );
+}
+
+#[cfg(unix)]
+fn split_first_pem(s: &str) -> (&str, &str) {
+    let end_marker = "-----END ";
+    let end_pos = s.find(end_marker).expect("PEM end marker");
+    let after_end = &s[end_pos..];
+    let nl = after_end
+        .find('\n')
+        .map_or(after_end.len(), |i| i.saturating_add(1));
+    let split_at = end_pos.saturating_add(nl);
+    (&s[..split_at], &s[split_at..])
+}

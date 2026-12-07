@@ -1465,7 +1465,7 @@ pub use chain::{
     BlockCFilter, birth_state, extract_block_header_height, extract_block_header_parent_hash,
     extract_block_header_time, set_birth_state,
 };
-pub use check::{check_decoded, verify_backup, verify_backup_on_backend};
+pub use check::{check_decoded, restore_backup, verify_backup, verify_backup_on_backend};
 pub use credit::{OP_NONSTAKE, mined_class, tag_opcode, unmined_class};
 pub use mined::RolledBack;
 pub use multisig::{MultisigCredit, MultisigOut};

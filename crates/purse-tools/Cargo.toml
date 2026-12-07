@@ -1,0 +1,33 @@
+[package]
+name = "purse-tools"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standalone maintenance tools for dcr-purse (purse-backup verify and restore)"
+
+[lints]
+workspace = true
+
+[lib]
+name = "purse_tools"
+path = "src/lib.rs"
+
+[[bin]]
+name = "purse-backup"
+path = "src/bin/purse-backup.rs"
+
+[dependencies]
+purse-config.workspace = true
+purse-store.workspace = true
+purse-udb.workspace = true
+redb.workspace = true
+
+[dev-dependencies]
+dcroxide-chaincfg.workspace = true
+purse-ctx.workspace = true
+purse-loader.workspace = true
+purse-wallet.workspace = true
+tempfile = "3"

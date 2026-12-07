@@ -39,8 +39,12 @@ purse-ctx = { path = "crates/purse-ctx" }
 purse-dcrutil = { path = "crates/purse-dcrutil" }
 purse-errors = { path = "crates/purse-errors" }
 purse-hdkeychain = { path = "crates/purse-hdkeychain" }
+purse-ipc = { path = "crates/purse-ipc" }
+purse-jsonrpc = { path = "crates/purse-jsonrpc" }
+purse-loader = { path = "crates/purse-loader" }
 purse-logging = { path = "crates/purse-logging" }
 purse-prompt = { path = "crates/purse-prompt" }
+purse-rpcsync = { path = "crates/purse-rpcsync" }
 purse-seed = { path = "crates/purse-seed" }
 purse-snacl = { path = "crates/purse-snacl" }
 purse-store = { path = "crates/purse-store" }

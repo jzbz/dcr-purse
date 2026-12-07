@@ -1102,6 +1102,16 @@ fn verify_db(
     network: Option<&str>,
     check: impl FnOnce(&ReadTx) -> Result<()>,
 ) -> Result<Verified> {
+    let verified = verify_store_in_place(&store, network, check)?;
+    store.close()?;
+    Ok(verified)
+}
+
+fn verify_store_in_place(
+    store: &Store,
+    network: Option<&str>,
+    check: impl FnOnce(&ReadTx) -> Result<()>,
+) -> Result<Verified> {
     let version = store.inspect()?;
     if version > SCHEMA_VERSION {
         return Err(Error::newer_version(version, SCHEMA_VERSION));
@@ -1163,7 +1173,6 @@ fn verify_db(
         check(&tx)?;
         tx.close()?;
     }
-    store.close()?;
     Ok(Verified {
         record,
         schema_version: version,
@@ -1171,6 +1180,109 @@ fn verify_db(
         digest,
         consistency_checked,
     })
+}
+
+/// Restores a verified backup file into `target_dir/<STORE_FILE_NAME>`
+/// (ADR-0018 Decision item 5):
+///
+/// 1. Refuses immediately if `target_dir/wallet.redb` already exists.
+/// 2. Copies `file` into a private staging file inside `target_dir` (same
+///    filesystem for atomic publication) and opens the copy with redb's
+///    integrity check (`set_check_integrity_on_open`).
+/// 3. Runs every check of [`verify_backup_with`] (including `check`).
+/// 4. Removes the `backup` meta record in one durable write transaction and
+///    closes the store cleanly.
+/// 5. Publishes the staging file to `target_dir/wallet.redb` without
+///    overwriting an existing file, and syncs `target_dir` on Unix.
+///
+/// Any failure before publication deletes the staging copy and leaves `file`
+/// untouched.
+///
+/// # Errors
+///
+/// Returns `AlreadyExists` (kind `Exist` / `Io`) if `target_dir/wallet.redb`
+/// exists, plus all errors of [`verify_backup_with`].
+pub fn restore_backup_with(
+    file: &Path,
+    target_dir: &Path,
+    network: Option<&str>,
+    check: impl FnOnce(&ReadTx) -> Result<()>,
+) -> Result<Verified> {
+    let target_path = target_dir.join(crate::STORE_FILE_NAME);
+    if fs::symlink_metadata(&target_path).is_ok() {
+        return Err(Error::io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "wallet store already exists at {} (move it aside before restoring)",
+                target_path.display()
+            ),
+        )));
+    }
+
+    regular_file(fs::metadata(file))?;
+    let src = match open_untrusted(file) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Error::missing()),
+        Err(e) => return Err(Error::io(e)),
+    };
+    let meta = regular_file(src.metadata())?;
+
+    let created = create_private_dirs(target_dir).map_err(Error::io)?;
+    let (staging_path, mut dst) = scratch_file(target_dir)?;
+
+    let res: Result<Verified> = (|| {
+        io::copy(&mut io::Read::take(src, meta.len()), &mut dst).map_err(Error::io)?;
+        let db = verify_builder()
+            .create_with_backend(FileBackend::new(dst))
+            .map_err(|e| untrusted(Error::from(e)))?;
+        let store = Store::new(db);
+        let verified = verify_store_in_place(&store, network, check).map_err(untrusted)?;
+
+        if verified.record.is_some() {
+            let mut wtx = store.database().begin_write()?;
+            wtx.set_durability(Durability::Immediate)?;
+            {
+                let mut meta_tbl = wtx.open_table(definition(TableId::Meta))?;
+                let _ = meta_tbl.remove(BACKUP_RECORD_KEY)?;
+            }
+            wtx.commit()?;
+        }
+
+        store.close()?;
+
+        // Publish without overwriting an existing store.
+        publish_without_overwrite(&staging_path, &target_path)?;
+        sync_parents(&created).map_err(Error::io)?;
+        sync_dir(target_dir).map_err(Error::io)?;
+        Ok(verified)
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&staging_path);
+    }
+    res
+}
+
+fn publish_without_overwrite(staging: &Path, target: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        fs::hard_link(staging, target).map_err(Error::io)?;
+        let _ = fs::remove_file(staging);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        if fs::symlink_metadata(target).is_ok() {
+            return Err(Error::io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "wallet store already exists at {} (move it aside before restoring)",
+                    target.display()
+                ),
+            )));
+        }
+        fs::rename(staging, target).map_err(Error::io)
+    }
 }
 
 /// Decodes every row a walk of one table yields.

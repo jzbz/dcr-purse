@@ -456,6 +456,21 @@ pub fn verify_backup(
     purse_store::verify_backup_with(file, scratch, network, decoded_of)
 }
 
+/// Restores a backup handed in from outside into `target_dir/wallet.redb`
+/// (ADR-0018 Decision item 5), running every check of [`verify_backup`],
+/// removing the `backup` record, and refusing to overwrite an existing store.
+///
+/// # Errors
+///
+/// `purse_store::restore_backup_with`'s, and [`check_decoded`]'s.
+pub fn restore_backup(
+    file: &Path,
+    target_dir: &Path,
+    network: Option<&str>,
+) -> purse_store::Result<Verified> {
+    purse_store::restore_backup_with(file, target_dir, network, decoded_of)
+}
+
 /// [`verify_backup`]'s checks on a storage backend holding the copy
 /// (`purse_store::verify_backup_on_backend_with` with [`check_decoded`]),
 /// for tests and fuzzing.

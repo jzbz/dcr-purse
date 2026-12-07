@@ -1,0 +1,53 @@
+[package]
+name = "dcr-purse"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Drop-in Rust Decred wallet daemon compatible with dcrwallet"
+
+[lints]
+workspace = true
+
+[lib]
+name = "dcr_purse"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dcr-purse"
+path = "src/main.rs"
+
+[dependencies]
+crossbeam-channel.workspace = true
+dcroxide-chaincfg.workspace = true
+dcroxide-dcrjson.workspace = true
+dcroxide-wire.workspace = true
+purse-config.workspace = true
+purse-ctx.workspace = true
+purse-errors.workspace = true
+purse-ipc.workspace = true
+purse-jsonrpc.workspace = true
+purse-loader.workspace = true
+purse-logging.workspace = true
+purse-prompt.workspace = true
+purse-rpcsync.workspace = true
+purse-snacl.workspace = true
+purse-wallet.workspace = true
+purse-wsrpc.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+ctrlc = "3.5"
+dcroxide-winsvc.workspace = true
+
+[dev-dependencies]
+dcroxide-tlscrypto.workspace = true
+purse-hdkeychain.workspace = true
+rustls.workspace = true
+tempfile = "3"

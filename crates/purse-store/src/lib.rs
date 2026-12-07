@@ -240,7 +240,7 @@ pub mod wallet;
 
 pub use backup::{
     BACKUP_RECORD_KEY, BACKUPS_DIR, Backup, BackupInfo, BackupRecord, BackupStep, PARTIAL_DIR,
-    Verified, check_backup_name, verify_backup, verify_backup_on_backend,
+    Verified, check_backup_name, restore_backup_with, verify_backup, verify_backup_on_backend,
     verify_backup_on_backend_with, verify_backup_with,
 };
 pub use chain::{ChainBlock, GENESIS_AGAIN_TEXT, IN_MAIN_CHAIN_TEXT};

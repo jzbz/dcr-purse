@@ -39,6 +39,8 @@ zeroize.workspace = true
 [dev-dependencies]
 dcroxide-certgen.workspace = true
 dcroxide-gcs.workspace = true
+purse-dcrd-client = { path = "../purse-dcrd-client" }
+purse-rpcsync = { path = "../purse-rpcsync" }
 purse-snacl = { path = "../purse-snacl" }
 purse-testutil.workspace = true
 purse-wsrpc.workspace = true

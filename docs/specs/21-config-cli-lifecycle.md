@@ -2575,44 +2575,93 @@ a surface that has no upstream tests.
 
 ## 13. Open questions
 
+*Triage (2026-12-07): every item below is settled by an accepted ADR / prior
+phase decision or **decided (project owner, 2026-12-07)** as recommended (a)
+in [`docs/PHASE8-QUESTIONS.md`](../PHASE8-QUESTIONS.md) (OQ1 to OQ10).*
+
 1. **Decrediton's exact invocation** (which of `--pipetx`, `--piperx`,
    `--rpclistenerevents`, `--issueclientcert`, `--noinitialload`,
    `--onetimetlskey`, port-0 listeners it passes, and whether it parses
    stdout) was not verified: Decrediton's source is not among the pinned
    inputs. Settle by reading Decrediton's wallet launcher at the release that
    pairs with dcrwallet 2.2 and by capturing a live launch.
+   *2026-12-07: **decided (project owner, OQ8 (a))** in
+   `docs/PHASE8-QUESTIONS.md` — build full pipe IPC, `--noinitialload`, and
+   `--onetimetlskey` in Phase 8 per this spec, and defer reading Decrediton's
+   launcher/gRPC inventory + ADR-0005 item 10's `dcrwallet` alias addendum to
+   Phase 12 when gRPC/M7 land.*
 2. **Release build metadata.** `version.BuildMetadata` and `PreRelease` are
    set at link time for official releases (`version/version.go:29-38`); the
    values used by the release tooling are not in this repository. Settle from
    the decred-release build scripts. Decide what the port reports: the
    upstream version it is compatible with, its own, or both.
+   *2026-12-07: **settled** by ADR-0005 (item 9 + addendum 2026-11-19) and
+   Phase 7 OQ5 (`dcr-purse` reports `0.1.0` + `+<9-hex-rev>` where it names
+   itself, and keeps `"dcrwallet"` `2.2.0-pre+dcr-purse.0.1.0` + `"dcr-purse"`
+   `0.1.0+<9-hex-rev>` in JSON-RPC `version`, `2020000` in `getinfo`).*
 3. **Go runtime fields in `-V` and the startup line.** UNVERIFIED whether any
    consumer parses `(Go version goX.Y.Z os/arch)`. Decide the replacement
    text.
+   *2026-12-07: **settled** by ADR-0005 addendum 2026-11-19 (`-V` and the
+   startup banner emit `dcr-purse version 0.1.0[+<9-hex-rev>] (Rust version
+   <rustc> <os>/<arch>)`).*
 4. **Profiling options.** Decide between accepting-and-ignoring (dcroxide's
    choice), serving a Rust-appropriate profile endpoint, or rejecting.
+   *2026-12-07: **decided (project owner, OQ4 (a))** in
+   `docs/PHASE8-QUESTIONS.md` — accept in `loadConfig`, log a `[WRN] DCRW:`
+   line noting Go pprof is not built in, and continue, matching
+   `dcroxide-node/src/profiler.rs`.*
 5. **Prompt behaviour at EOF** (quirk 14): reproduce the infinite loop or
    fail fast. Scripted callers that rely on EOF only do so at the optional
    prompts, which already handle it.
+   *2026-12-07: **decided (project owner, OQ5 (a))** in
+   `docs/PHASE8-QUESTIONS.md` — fail cleanly on non-terminal EOF at required
+   prompts while keeping EOF → "no" on optional `Birthday`/`ImportedAccounts`.*
 6. **Exit status 0 on cancelled creation and on `--createtemp` misuse**
    (quirks 10, 12): reproduce or correct.
+   *2026-12-07: **decided (project owner, OQ5 (a))** in
+   `docs/PHASE8-QUESTIONS.md` — exit 1 on `--createtemp` misuse and cancelled
+   `--create`, and always restore terminal echo via a `Drop` guard.*
 7. **Windows console events.** Go's `os/signal` documentation states that
    close, logoff and shutdown console events are delivered as `SIGTERM` once
    `Notify` has been called; the wallet registers only `os.Interrupt` on
    Windows. UNVERIFIED what the pinned Go runtime does with those events in
    this configuration. Settle with a Windows test of the Go binary.
+   *2026-12-07: **decided (project owner, OQ2 (a))** in
+   `docs/PHASE8-QUESTIONS.md` — `signal-hook` on Unix for exact
+   `interrupt`/`terminated`/`hangup` names, and
+   `dcroxide-winsvc::install_console_handler` + `ctrlc` on Windows so console
+   close/logoff/shutdown cleanly close `wallet.redb` and log `terminated`
+   while Ctrl-C/Break log `interrupt`.*
 8. **`csppsolver`**: external process with Go `net/rpc` framing, or built in.
    If external, the gob wire format of `Solver.Roots`/`Solver.RootFactors`
    becomes part of spec 12's contract.
+   *2026-12-07: **settled** by ADR-0010 (D8) — `purse-mixsolver` is built
+   in-process (no external binary or gob RPC); `--csppsolver` stays accepted
+   by config parsing (handling of `--mixing` before Phase 11 is decided in
+   `docs/PHASE8-QUESTIONS.md` **OQ7 (a)**).*
 9. **Whether `chain.Syncer.Run` or `spv.Syncer.Run` can return nil** (quirk
    34) is for specs 15 and 14.
+   *2026-12-07: **settled** for RPC sync in Phase 6 (`purse-rpcsync::Syncer::run`
+   returns `Result<(), SyncError>`, with `Ok(())` only on clean cancellation);
+   SPV belongs to Phase 10.*
 10. **`MixSplitLimit` omission in `CreateNewWallet`** (quirk 36): reproduce
     or fix; depends on what a zero limit does in the mixing integration
     (spec 13).
+    *2026-12-07: **decided (project owner, OQ6 (a))** in
+    `docs/PHASE8-QUESTIONS.md` — fix by passing `MixSplitLimit` consistently
+    in `CreateNewWallet`.*
 11. **Binary and directory naming.** A drop-in replacement must answer to
     `dcrwallet`, read `dcrwallet.conf` and use the `Dcrwallet`/`.dcrwallet`
     directory. dcroxide chose its own names for dcrd's equivalents; the
     wallet cannot if it is to open existing installations in place. Confirm.
+    *2026-12-07: **settled** by ADR-0005 (items 1–2 + addenda 2026-11-18 and
+    2026-11-22), ADR-0013 (Open point 3), and ADR-0018 (BK1): `dcr-purse`,
+    `~/.dcr-purse` (`Dcr-purse`), `dcr-purse.conf`, `logs/<net>/dcr-purse.log`,
+    `<net>/wallet.redb`, and dcrd → dcroxide CA fallback on localhost.*
 12. **Help text parity**: byte-exact (requires the terminal-width probe and
     wrap algorithm) or semantically equivalent.
+    *2026-12-07: **decided (project owner, OQ3 (a))** in
+    `docs/PHASE8-QUESTIONS.md` — byte-exact go-flags v1.5.0 layout/wrapping
+    with safe `TIOCGWINSZ` width probe and Go 80-column golden.*
 

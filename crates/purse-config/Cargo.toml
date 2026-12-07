@@ -1,0 +1,30 @@
+[package]
+name = "purse-config"
+description = "Configuration, go-flags v1.5.0 CLI/INI parser, 39-step validation pipeline, and SOCKS5 dialer for dcr-purse"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+dcroxide-chaincfg.workspace = true
+getrandom = "0.4"
+purse-ctx.workspace = true
+purse-dcrutil.workspace = true
+purse-errors.workspace = true
+purse-txrules.workspace = true
+purse-wsrpc.workspace = true
+
+[target.'cfg(all(unix, not(target_os = "aix")))'.dependencies]
+rustix = { version = "1.1.4", default-features = false, features = ["std", "termios", "stdio"] }
+
+[dev-dependencies]
+purse-testutil.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true

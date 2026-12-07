@@ -10,9 +10,14 @@ tests and runs that hold it, the upstream tests ported, the owner decisions
 recorded during Phase 7 (OQ1–OQ10) and Phase 3/4 carry-overs satisfied, the
 local and 4-platform CI runs cited, and what stays carried to later phases.
 
-*Status: ready for project owner review and closure (pending owner decision to
-close Phase 7 and promote `purse-rpctypes` and `purse-jsonrpc` to `pinned` in
-[PARITY.md](PARITY.md) once the final Phase 7 commit completes 4-platform CI).*
+*Closed by the project owner on 2026-12-07, on the terms under "Verdict"
+below: every Phase 7 golden-capture and 18-shape parity clause, live `dcrctl
+release-v2.1.7` and simnet passthrough verification, ADR-0014's Phase 7
+concurrency performance clause, all Phase 7 upstream tests, all ten Phase 7
+owner decisions (OQ1–OQ10), and the `jsonrpc_parse` fuzz target are held by
+the tests and runs cited; `purse-rpctypes` and `purse-jsonrpc` are promoted
+to `pinned` in [PARITY.md](PARITY.md) and `README.md`; and what section 6
+lists as carried stays carried to the phases named.*
 
 The code is `crates/purse-rpctypes`, `crates/purse-jsonrpc`, the `QK-0137`
 timeout-cancellation fix in `crates/purse-wallet/src/lock.rs`, the Go oracles
@@ -359,6 +364,21 @@ local run of record (`1,240` workspace tests + `tools/mempool-dcroxide`,
 (`47734328425` at `e6c7391`, 15/15 green).
 
 No Phase 7 question remains pending owner. Closing Phase 7 — and promoting
-`purse-rpctypes` and `purse-jsonrpc` to `pinned` in [PARITY.md](PARITY.md)
-once the final P7-P7b/P7-P8 commit finishes 4-platform CI — is the project
-owner's call.
+`purse-rpctypes` and `purse-jsonrpc` to `pinned` in [PARITY.md](PARITY.md) —
+is the project owner's call.
+
+**Closed (project owner, 2026-12-07).** Phase 7 is closed on these terms:
+every clause of the brief's Phase 7 exit, ADR-0014's Phase 7 concurrency
+performance clause, all Phase 7 upstream tests, all ten Phase 7 owner
+decisions (OQ1–OQ10) and Phase 3/4 carry-overs, and the `jsonrpc_parse` fuzz
+target are held by the tests and runs named above, in the local run of record
+(`1,240` workspace tests + `tools/mempool-dcroxide`, `tools/oracle`,
+`tools/pinmove`, commit `d9a5565`), the live `dcrctl release-v2.1.7` 67-command
+sweep and simnet passthrough runs against `dcrd release-v2.1.7` and `dcroxide
+1587ca1`, the quiet `machine d1` ADR-0014 Phase 7 run of record (48/48 metrics
+met, `0.243×` peak anonymous RSS), and 4-platform GitHub Actions CI runs
+`47732982630` (`74ee4e4`) and `47734328425` (`e6c7391`, all 15 jobs green
+across Linux x86-64, Linux arm64, macOS, and Windows); `purse-rpctypes` and
+`purse-jsonrpc` are promoted to **`pinned`** in [PARITY.md](PARITY.md) and
+`README.md`; and what section 6 lists as deferred/carried stays carried to the
+phases named.

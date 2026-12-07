@@ -81,6 +81,18 @@
   See "Addendum, 2026-11-26" at the end. *Decided, project owner,
   2026-11-28: nothing further is done now; the question is revisited
   only if the CI constant-time job fails.*
+- **Decided, 2026-12-07 (project owner):** after four CI failures of
+  `hdkeychain::ct_check::chars` at opt-level "s" on AMD EPYC 7763 (Zen 3)
+  runners (plus two earlier EPYC 7763 runs just below the 1 ns floor), a
+  five-probe branch experiment on two EPYC 7763 runners proved the split
+  followed LLVM's unaligned 1-byte code packing at opt-level "s" rather than
+  `map_chars` or the harness. `.github/workflows/constant-time.yml` now
+  passes `-C llvm-args=-align-all-functions=5 -C llvm-args=-align-all-nofallthru-blocks=5`
+  on its opt-level "s" timing build and run steps (32-byte alignment matching
+  Zen 3 op-cache windows, preserving exact opt-level "s" instruction counts);
+  `ct.rs`, `ct_check.rs`, `base58.rs`, every verdict rule/threshold/floor,
+  and `ci.yml`'s unaligned opt-level "s" disassembly check stay untouched.
+  See "Addendum, 2026-12-07" at the end.
 - **Date:** 2026-11-18
 
 ## Context
@@ -1573,4 +1585,67 @@ constant-time job fails.*
 **Places amended with this addendum:** the Status line (a dated
 bullet); the module documentation of `src/ct_check.rs` in
 `purse-hdkeychain` and `purse-dcrutil` (a paragraph each); the ADR
+index.
+
+## Addendum, 2026-12-07 — Code alignment at opt-level "s" in the timing workflow
+
+**Trigger (the 2026-11-28 revisit clause).** On 2026-12-06 and 2026-12-07,
+`.github/workflows/constant-time.yml` failed four times in
+`purse-hdkeychain::ct_check::chars` at opt-level "s" (`47720608592`,
+`47723857195`, `47734328235`, `47737115111`) — and had already printed the
+same signature just below the 1 ns floor on two earlier Phase 6 runs
+(`47616220490` at `-0.99 ns/op`, `47617758154` at `-0.86 ns/op`). Across the
+last 20 workflow runs, the correlation with runner CPU was 100%:
+
+- **Non-EPYC-7763 runners (14 of 14: AMD EPYC 9V45, AMD EPYC 9V74, Intel
+  Xeon 6975P-C, Intel Xeon Platinum 8573C):** 14 of 14 passed (`|t| ≤ 3.41`,
+  `≤ 0.03 ns/op`). `ci.yml`'s disassembly job passed at all five opt-levels
+  on every commit.
+- **AMD EPYC 7763 (Zen 3) runners (6 of 6 on `master`):** every run produced
+  a symmetric opposite-sign split in `hdkeychain::ct_check::chars` at
+  opt-level "s" (`all 0`: `-0.86` to `-1.40 ns/op`, `t = -74.6` to `-108.8`;
+  `all 57`: `+0.71` to `+1.31 ns/op`, `t = +38.8` to `+115.1`; `placebo`
+  passing), while `hdkeychain::ct_check::chars_diagnostic` — running 10 s
+  later on the exact same EPYC 7763 core, same binary, same `map_chars`
+  machine code, and even the same `batch 4` on four of the six runs — passed
+  6 of 6 (`-0.08` to `+0.02 ns/op`, `|t| ≤ 3.28`).
+
+**Root cause (proved by a branch experiment on EPYC 7763).** Comparing
+disassembly at opt-level 3 and opt-level "s" showed `map_chars` emits the
+exact same branch-free ALU instruction sequence at both levels; however, at
+opt-level "s" LLVM omits all function and loop-header alignment padding to
+minimize code size, leaving `master`'s frozen binary (unchanged since
+2026-11-26) with `map_chars` at `0x...ad6` (loop header `0x...b06` = `6 mod
+64`) and `Stats::push` at `0x...9ef`. On a temporary branch
+(`exp/epyc-chars-diag`, commit `3fcd1d2`) that added five non-judged probe
+tests without modifying `ct_check::chars`, `map_chars`, or `ct.rs`, shifting
+code placement alone (`code 0x...c1f`, `map_chars 0x...62f`, with `chars`
+keeping the exact same instructions, `0x310(%rsp)` stack frame, 3×
+`memcpy(111)`, `inputs 0x...010`, and `batch 4`) eliminated the split on two
+independent EPYC 7763 runners:
+
+- Run `47745706209` (AMD EPYC 7763): `hdkeychain chars` `crop 32` `all 0`
+  `+0.04 ns/op` (`t +1.83`), `all 57` `+0.02 ns/op` (`t +0.89`) — **pass**;
+  all five probes (`exact_clone`, `aligned64`, `in_place`, `six_classes`,
+  `double_map`) passed (`0.00–0.13 ns/op`).
+- Run `47745711581` (AMD EPYC 7763, `batch 4`): `hdkeychain chars` `crop 32`
+  `all 0` `+0.01 ns/op` (`t +0.99`), `all 57` `+0.03 ns/op` (`t +2.38`) —
+  **pass**; all five probes passed (`0.00–0.36 ns/op`).
+- Three further dispatches on AMD EPYC 9V74 (`47745714965`) and Intel Xeon
+  Platinum 8370C (`47744767298`, `47744793753`) also passed cleanly.
+
+**Decided (project owner, 2026-12-07).** `.github/workflows/constant-time.yml`
+adds `RUSTFLAGS: "-C llvm-args=-align-all-functions=5 -C llvm-args=-align-all-nofallthru-blocks=5"`
+to its opt-level "s" build and `timing at opt-level s` steps (aligning
+functions and non-fallthrough loop headers to 32-byte Zen 3 op-cache
+boundaries). Local verification with `rustc 1.100.0` confirmed
+`ct_check::disassembly` passes on both `purse-hdkeychain` and `purse-dcrutil`
+with identical instruction counts (`map_chars` 65, `map_digits` 114,
+`digit_probe` 90, `char_probe` 51), so opt-level "s" instruction selection is
+unchanged. `crates/purse-testutil/src/ct.rs`, `src/ct_check.rs`, `base58.rs`,
+every verdict rule/threshold/floor/budget, and `.github/workflows/ci.yml`'s
+plain unaligned opt-level "s" disassembly check remain untouched.
+
+**Places amended with this addendum:** the Status line (a dated bullet);
+`.github/workflows/constant-time.yml` (the two opt-level "s" steps); the ADR
 index.

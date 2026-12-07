@@ -133,12 +133,21 @@ jobs:
           taskset -c "$(( $(nproc) - 1 ))" \
             cargo test --release -p purse-hdkeychain -p purse-dcrutil --lib --locked --no-fail-fast ct_check -- \
             --ignored --skip ct_check::disassembly --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/ct-check-3.log"
+      # Align functions and non-fallthrough blocks (loop headers) to 32 bytes at
+      # opt-level "s" (ADR-0012, addendum of 2026-12-07). At opt-level "s", LLVM
+      # strips all alignment padding, freezing unaligned 1-byte offsets (e.g.
+      # 0x...b06) that trigger a repeatable +-1.2 ns/op Zen 3 (EPYC 7763)
+      # front-end/op-cache resonance on hdkeychain::ct_check::chars while
+      # leaving instruction selection unchanged (disassembly in ci.yml still
+      # checks plain unaligned opt-level "s").
       - run: cargo test --release -p purse-hdkeychain -p purse-dcrutil --lib --locked --no-run
         env:
           CARGO_PROFILE_RELEASE_OPT_LEVEL: s
+          RUSTFLAGS: "-C llvm-args=-align-all-functions=5 -C llvm-args=-align-all-nofallthru-blocks=5"
       - name: timing at opt-level s
         env:
           CARGO_PROFILE_RELEASE_OPT_LEVEL: s
+          RUSTFLAGS: "-C llvm-args=-align-all-functions=5 -C llvm-args=-align-all-nofallthru-blocks=5"
         run: |
           set -o pipefail
           taskset -c "$(( $(nproc) - 1 ))" \

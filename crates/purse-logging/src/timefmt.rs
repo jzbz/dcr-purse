@@ -111,7 +111,7 @@ fn detect_local_offset_secs() -> i64 {
     #[cfg(windows)]
     {
         let _ = now_unix;
-        if let Some(tzi) = dcroxide_winsvc::time_zone_information() {
+        if let Ok(tzi) = dcroxide_winsvc::time_zone_information() {
             // Windows bias: UTC = local + bias (in minutes), so offset = -bias * 60.
             // Use standard_bias as a stable baseline offset.
             let total_mins = i64::from(tzi.bias) + i64::from(tzi.standard_bias);

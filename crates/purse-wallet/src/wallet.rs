@@ -57,6 +57,17 @@ pub struct Config {
     /// `DisableCoinTypeUpgrades`: when `true`, discovery never automatically
     /// upgrades a wallet from the legacy coin type to the SLIP0044 coin type.
     pub disable_coin_type_upgrades: bool,
+    /// `VotingEnabled`: whether automatic stake voting is enabled.
+    pub voting_enabled: bool,
+    /// `MixingEnabled`: whether CoinShuffle++ mixing is enabled.
+    pub mixing_enabled: bool,
+    /// `ManualTickets`: whether ticket purchases require manual approval.
+    pub manual_tickets: bool,
+    /// `VSPMaxFee`: maximum acceptable VSP fee.
+    pub vsp_max_fee: Amount,
+    /// `MixSplitLimit`: maximum number of simultaneous mixes per amount
+    /// (OQ6 (a), fixing quirk 36 across all loader paths).
+    pub mix_split_limit: i64,
 }
 
 /// One locked outpoint as Go's `LockedOutpoints` reports it (dcrd's
@@ -139,6 +150,12 @@ pub struct Wallet {
     voting_enabled: AtomicBool,
     /// Go's `manualTickets` (`wallet/wallet.go:5334-5336`).
     manual_tickets: AtomicBool,
+    /// Go's `mixingEnabled` (`wallet/wallet.go`).
+    mixing_enabled: bool,
+    /// Go's `vspMaxFee` (`wallet/wallet.go`).
+    vsp_max_fee: Amount,
+    /// Go's `mixSplitLimit` (`wallet/wallet.go`).
+    mix_split_limit: i64,
     /// Go's `networkBackend` under `networkBackendMu`.
     network_backend: Mutex<Option<Arc<dyn NetworkBackend>>>,
     /// Go's `lockedOutpoints` under `lockedOutpointMu`: the key is the
@@ -415,8 +432,11 @@ impl Wallet {
             initial_height,
             relay_fee: AtomicI64::new(cfg.relay_fee.0),
             disapprove_percent: AtomicU32::new(0),
-            voting_enabled: AtomicBool::new(false),
-            manual_tickets: AtomicBool::new(false),
+            voting_enabled: AtomicBool::new(cfg.voting_enabled),
+            manual_tickets: AtomicBool::new(cfg.manual_tickets),
+            mixing_enabled: cfg.mixing_enabled,
+            vsp_max_fee: cfg.vsp_max_fee,
+            mix_split_limit: cfg.mix_split_limit,
             network_backend: Mutex::new(None),
             locked_outpoints: Mutex::new(HashSet::new()),
             recently_published: Mutex::new(HashSet::new()),
@@ -495,6 +515,21 @@ impl Wallet {
     /// The watch-last count Go's wallet keeps (`watchLast`).
     pub fn watch_last(&self) -> u32 {
         self.watch_last
+    }
+
+    /// Whether CoinShuffle++ mixing is enabled (`mixingEnabled`).
+    pub fn mixing_enabled(&self) -> bool {
+        self.mixing_enabled
+    }
+
+    /// Maximum acceptable VSP fee (`vspMaxFee`).
+    pub fn vsp_max_fee(&self) -> Amount {
+        self.vsp_max_fee
+    }
+
+    /// Maximum simultaneous mixes per amount (`mixSplitLimit`).
+    pub fn mix_split_limit(&self) -> i64 {
+        self.mix_split_limit
     }
 
     /// Go's `InitialHeight`: the main chain tip's height when the wallet

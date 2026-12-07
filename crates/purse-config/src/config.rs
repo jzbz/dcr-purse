@@ -337,6 +337,18 @@ pub struct Config {
 }
 
 impl Config {
+    /// Returns the active network implied by `test_net` and `sim_net`.
+    #[must_use]
+    pub const fn active_net(&self) -> ActiveNet {
+        if self.test_net {
+            ActiveNet::TestNet3
+        } else if self.sim_net {
+            ActiveNet::SimNet
+        } else {
+            ActiveNet::MainNet
+        }
+    }
+
     /// Builds default configuration values anchored at `default_app_data` for
     /// `brand` (`config.go:345-389`).
     #[must_use]

@@ -1166,6 +1166,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "purse-loader"
+version = "0.1.0"
+dependencies = [
+ "dcroxide-chaincfg",
+ "dcroxide-wire",
+ "purse-config",
+ "purse-ctx",
+ "purse-dcrutil",
+ "purse-errors",
+ "purse-hdkeychain",
+ "purse-logging",
+ "purse-prompt",
+ "purse-seed",
+ "purse-snacl",
+ "purse-store",
+ "purse-udb",
+ "purse-wallet",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "purse-logging"
 version = "0.1.0"
 dependencies = [
@@ -1181,6 +1203,19 @@ version = "0.1.0"
 dependencies = [
  "dcroxide-crypto",
  "purse-testutil",
+]
+
+[[package]]
+name = "purse-prompt"
+version = "0.1.0"
+dependencies = [
+ "dcroxide-chaincfg",
+ "purse-errors",
+ "purse-hdkeychain",
+ "purse-seed",
+ "readpass",
+ "rustix",
+ "zeroize",
 ]
 
 [[package]]
@@ -1433,6 +1468,17 @@ checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
+]
+
+[[package]]
+name = "readpass"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4597a110d4b1bdffb1df5dfdc6f8276680872c310ee298cb032405d0d73fc938"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

@@ -1,0 +1,25 @@
+[package]
+name = "purse-prompt"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Interactive terminal prompts for dcr-purse wallet creation and unlocking"
+
+[lints]
+workspace = true
+
+[dependencies]
+dcroxide-chaincfg.workspace = true
+purse-errors.workspace = true
+purse-hdkeychain.workspace = true
+purse-seed.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["termios"] }
+
+[target.'cfg(windows)'.dependencies]
+readpass = "1.2"

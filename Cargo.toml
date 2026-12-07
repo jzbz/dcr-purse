@@ -38,10 +38,17 @@ purse-config = { path = "crates/purse-config" }
 purse-ctx = { path = "crates/purse-ctx" }
 purse-dcrutil = { path = "crates/purse-dcrutil" }
 purse-errors = { path = "crates/purse-errors" }
+purse-hdkeychain = { path = "crates/purse-hdkeychain" }
 purse-logging = { path = "crates/purse-logging" }
+purse-prompt = { path = "crates/purse-prompt" }
+purse-seed = { path = "crates/purse-seed" }
+purse-snacl = { path = "crates/purse-snacl" }
+purse-store = { path = "crates/purse-store" }
 purse-testutil = { path = "crates/purse-testutil" }
 purse-txauthor = { path = "crates/purse-txauthor" }
 purse-txrules = { path = "crates/purse-txrules" }
+purse-udb = { path = "crates/purse-udb" }
+purse-wallet = { path = "crates/purse-wallet" }
 purse-wsrpc = { path = "crates/purse-wsrpc" }
 
 # ADR-0008 channel primitive for synchronous OS-thread orchestration.

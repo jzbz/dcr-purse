@@ -346,6 +346,7 @@ impl Runner {
                     ))
                 })?,
             },
+            ..purse_wallet::Config::default()
         };
         let recording = match a.has("backend").then(|| a.str("backend")).transpose()? {
             None | Some("none") => false,

@@ -1,0 +1,32 @@
+[package]
+name = "purse-loader"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wallet lifecycle loader and interactive creation wizards for dcr-purse"
+
+[lints]
+workspace = true
+
+[dependencies]
+dcroxide-chaincfg.workspace = true
+dcroxide-wire.workspace = true
+purse-config.workspace = true
+purse-ctx.workspace = true
+purse-dcrutil.workspace = true
+purse-errors.workspace = true
+purse-hdkeychain.workspace = true
+purse-logging.workspace = true
+purse-prompt.workspace = true
+purse-seed.workspace = true
+purse-snacl.workspace = true
+purse-store.workspace = true
+purse-udb.workspace = true
+purse-wallet.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

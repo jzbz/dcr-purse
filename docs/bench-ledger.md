@@ -1920,3 +1920,47 @@ was applied because this is the first dedicated-machine run for `jsonrpc.*`.
 Raw: `s1/` (`run-1-rust.txt` to `run-5-go.txt`, `table.md`, `purse-bench-go`),
 and `state.txt` (before/after load averages, `top` snapshots, CPU governor,
 and Rust binary SHA-256).
+
+## Phase 8 workloads (`open to RPC ready` — daemon startup)
+
+ADR-0014 §4's Phase 8 criterion requires `open to RPC ready` to be `≤ 1.00×` Go
+`dcrwallet`. The harness measures wall-clock time from process spawn (`exec`) to
+the first valid TLS JSON-RPC `getbestblock` reply over a pre-generated
+`rpc.cert`/`rpc.key` (isolating wallet open, scrypt public-passphrase
+derivation, address-buffer load, and TLS JSON-RPC listener readiness from
+one-time keygen jitter), plus peak `VmHWM` RSS, alternating Rust and Go
+processes on pinned CPUs and verifying `getbestblock` + `getbalance` equality
+on every run.
+
+### Indicative entry (shared/loaded desktop, NOT run of record): Phase 8 `open to RPC ready` (2026-12-07)
+
+**Session.** Machine d1, **shared and loaded** (1-minute load average `12.81`
+at start, `13.69` at end — indicative only; the quiet dedicated-machine run of
+record is deferred until `machine d1` is quiet). dcr-purse `81c6a20`; dcroxide
+`1587ca1`; Go side at dcrwallet `54b85b33` built with Go 1.27.4; Rust 1.100.0,
+workspace release profile (thin LTO, 1 CGU, `panic = "abort"`); `redb = 5.0.0`.
+Five processes per side, alternating (`R, G, G, R, ...`), pinned with
+`taskset -c 12-15`, after one warm-cache open per side:
+
+1. `open.simnet_fresh`: fresh simnet wallet (`--offline --pass=privpw`),
+   `CHECK`: `height = 0`, `balance = 0`.
+2. `open.testnet3_2m`: real synced 2,061,834-block testnet3 wallets from Phase 6
+   (`go.db` 2.16 GiB bbolt vs `rust.redb` 1.09 GiB redb, `--offline`, scrypt
+   `N = 2^18, r = 8` public passphrase = 256 MiB), `CHECK`:
+   `height = 2,061,834`, `hash = 44d00b92...b734cd`, `balance = 0.00001123 DCR`.
+   All 10 processes per workload returned identical `CHECK` values.
+
+| workload | Go median (range) | Rust median (range) | Rust/Go | ADR-0014 Phase 8 criterion | indicative status |
+|---|---|---|---|---|---|
+| `open.simnet_fresh` | 17.80 ms (12.92–20.97 ms) | 6.26 ms (5.75–7.12 ms) | **0.351** | ≤ 1.00 | **indicative pass** (2.85× faster) |
+| `open.simnet_fresh` `VmHWM` *(reported)* | 28.8 MiB | 11.4 MiB | **0.396** | reported only | — |
+| `open.testnet3_2m` | 540.69 ms (530.04–548.85 ms) | 331.52 ms (319.56–335.92 ms) | **0.613** | ≤ 1.00 | **indicative pass** (1.63× faster) |
+| `open.testnet3_2m` `VmHWM` *(reported)* | 282.0 MiB | 263.7 MiB | **0.935** | reported only | — |
+
+**Note:** Because `machine d1` was under load (`loadavg` 12.8–13.7), these
+figures are indicative only and do not close ADR-0014's Phase 8 criterion. A
+dedicated quiet-machine run of record will be appended below once the desktop is
+quiet.
+
+Raw: `indicative-2026-12-07.json` (10 runs per workload, start/end load
+averages, and per-run `CHECK` results).

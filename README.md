@@ -16,10 +16,12 @@ reproduced or deliberately not, [bench-ledger.md](docs/bench-ledger.md)
 records the performance measurements, and [UPSTREAM.md](docs/UPSTREAM.md)
 holds dated notes on what dcrwallet has done past the pin.
 
-**Status: early. This is not a wallet yet, and nothing here should hold
-funds.** The first libraries exist, the wallet's store among them with
-dcrwallet's wallet database logic over it (`purse-udb`); there is no
-daemon, no sync and no RPC server.
+**Status: pre-release (Milestone M3 implemented; do not hold mainnet funds).**
+The `dcr-purse` wallet daemon binary, JSON-RPC server, RPC-mode chain sync,
+configuration/CLI/logging/IPC/prompt/loader stack, and standalone
+`purse-backup` tool are implemented and interoperating live with `dcrd`,
+`dcroxide`, and `dcrctl --wallet`; staking/VSP (Phase 9), SPV (Phase 10),
+StakeShuffle mixing (Phase 11), and gRPC/Decrediton (Phase 12) remain.
 Phase 0 (the oracle rig and decisions D1 to D10) was closed on
 2026-11-22 ([PHASE0-EXIT.md](docs/PHASE0-EXIT.md)), and Phases 1 and 2
 on 2026-11-21 ([PHASE1-EXIT.md](docs/PHASE1-EXIT.md),
@@ -52,7 +54,13 @@ against `dcrd release-v2.1.7` and `dcroxide 1587ca1`, ADR-0014 Phase 7 run of
 record met across all 48 metrics at `0.243×` peak anonymous RSS,
 `jsonrpc_parse` fuzz target, and `purse-rpctypes` and `purse-jsonrpc` promoted
 to `pinned`; [PHASE7-QUESTIONS.md](docs/PHASE7-QUESTIONS.md)). Phase 8
-(daemon assembly — milestone M3) is next.
+(daemon assembly — milestone M3) is implemented and under exit verification
+([PHASE8-EXIT.md](docs/PHASE8-EXIT.md), [PHASE8-QUESTIONS.md](docs/PHASE8-QUESTIONS.md)):
+`dcr-purse`, `purse-config`, `purse-logging`, `purse-ipc`, `purse-prompt`,
+`purse-loader`, and `purse-tools` (`purse-backup`) are built and live
+`dcrctl release-v2.1.7 --wallet` + paired-daemon simnet/testnet3 acceptance
+passed; formal closure awaits the quiet `machine d1` ADR-0014 `open to RPC
+ready` run of record and 4-platform CI confirmation.
 
 ## What "drop-in" means
 
@@ -117,6 +125,13 @@ cost not yet measured.
 | `purse-rpcsync` | dcrwallet `chain`: `Syncer`, `RpcOptions`, `Callbacks`, `semver_compatible` (upstream `semver_test.go`), `wait_rpc_sync`, `get_headers` (pipelined `getcfilterv2` + ADR-0019 FB1/FB11/FB13 below-birthday filter skip), `get_missing_headers`, all 5 notification handlers with OQ9 (a) `VotingHook`/`MixingHook`, `NetworkBackend` + capability traits, zero-thread `WrapContext`, and `rpc_sync_loop` | **pinned** (2026-12-06, [PHASE6-EXIT.md](docs/PHASE6-EXIT.md), 4-platform CI run `47626470337` green): mock-`dcrd` 4-platform CI suite + live Milestone M2 simnet acceptance against both `dcrd release-v2.1.7` and `dcroxide 1587ca1` + live testnet3 account-by-account acceptance against Go `dcrwallet 54b85b33` green |
 | `purse-rpctypes` | dcrwallet `rpc/jsonrpc/types` and `internal/rpchelp`: all 104 Go command descriptors (85 wallet + 18 shared `dcrd` via `dcroxide-rpctypes` + `authenticate`), all 35 wallet result descriptors, ADR-0018 `backupwallet` (`noHelp`), and `en_US` help descriptions over `dcroxide-dcrjson` (zero `serde`) | **pinned** (2026-12-07, [PHASE7-EXIT.md](docs/PHASE7-EXIT.md), 4-platform CI run `47734328425` green): upstream `TestCmds`, `TestWalletResultTypes`, and `TestMethodHelp` ported; byte-for-byte differential against Go (`tools/oracle/cmd/rpctypes`) across all 104 registrations and 103 `GenerateHelp` texts |
 | `purse-jsonrpc` | dcrwallet `internal/rpc/jsonrpc`: pure-Rust HTTP/1.1 POST + RFC 6455 WebSocket server over `std::net` + `dcroxide-gotls` (zero `serde`), Basic & mTLS `clientcert` auth, `dcrd` passthrough, lock-free `help`, `version`, `QK-0137` timeout cancellation, ADR-0018 `backupwallet`, all 104 registered wallet handlers (with Phase 9/11 staking/mixing stubs at the backend boundary), and `jsonrpc_parse` fuzz target | **pinned** (2026-12-07, [PHASE7-EXIT.md](docs/PHASE7-EXIT.md), 4-platform CI run `47734328425` green + `d9a5565`): raw-byte Go golden-capture differential (`tools/oracle/cmd/jsonrpc`), 18-shape `3,498`-query + funded sweep, live `dcrctl release-v2.1.7` 67-command sweep + simnet passthrough against `dcrd release-v2.1.7` and `dcroxide 1587ca1`, and ADR-0014 Phase 7 concurrency run of record (48/48 metrics met, `0.243×` peak anonymous RSS) |
+| `purse-config` | dcrwallet `config.go`, `internal/cfgutil`, `internal/netparams`, `version`, SOCKS5/Tor dialer, and TLS certificate generation: go-flags v1.5.0 parser & POSIX/Windows help renderer, all 81 options, 39-step `load_config` pipeline, 13-subsystem `--debuglevel`, SOCKS5 + Tor stream isolation/circuit pool, and 4-curve server + `--issueclientcert` cert generation | ported (Phase 8, [PHASE8-EXIT.md](docs/PHASE8-EXIT.md)): differential against verbatim pinned `dcrwallet 54b85b33` `config.go` (`tools/oracle/cmd/config`) across 80+ CLI/INI/39-step cases and byte-exact 80-column `-h`/`--help` |
+| `purse-logging` | dcrwallet `log.go`, `internal/loggers`: 13-subsystem `slog` v1.2.0 logger, `LOGFLAGS` (`UTC`, `nodatetime`), Unix TZif / Windows timezone offset, and pure-Rust gzip `logrotate` | ported (Phase 8, [PHASE8-EXIT.md](docs/PHASE8-EXIT.md)) |
+| `purse-ipc` | dcrwallet `ipc.go`: v1 parent/child `--pipetx`/`--piperx` protocol (`jsonrpclistener`, `grpclistener`, `issuedclientcertificate`) with unsafe-free inherited fd/handle adoption | ported (Phase 8, [PHASE8-EXIT.md](docs/PHASE8-EXIT.md)): real OS pipe roundtrips |
+| `purse-prompt` | dcrwallet `internal/prompt` & `promptHDPublicKey`: injectable `PromptIo` with safe Unix `rustix::termios` `Drop` echo-restore guard and Windows `readpass`, fixing quirk 14 non-terminal EOF spin | ported (Phase 8, [PHASE8-EXIT.md](docs/PHASE8-EXIT.md)): scripted `--create` and `--createwatchingonly` transcripts byte-for-byte identical to Go `dcrwallet 54b85b33` |
+| `purse-loader` | dcrwallet `internal/loader` & `walletsetup.go`: `Loader` over `wallet.redb` (forwarding `mix_split_limit` in `create_new_wallet`, fixing quirk 36) and `--create`/`--createwatchingonly`/`--createtemp` wizards | ported (Phase 8, [PHASE8-EXIT.md](docs/PHASE8-EXIT.md)) |
+| `dcr-purse` | dcrwallet `main` daemon (`dcrwallet.go`, `rpcserver.go`, `signal*.go`): full daemon binary assembling Phases 1–8 with `sample-dcr-purse.conf`, Unix/Windows signals, pipe IPC, TLS/mTLS JSON-RPC, and `dcrd`/`dcroxide` RPC sync | ported (Phase 8, [PHASE8-EXIT.md](docs/PHASE8-EXIT.md)): live Milestone M3 `dcrctl release-v2.1.7 --wallet` sweep and paired-daemon soak passed against `dcrd release-v2.1.7`, `dcroxide 1587ca1`, Go `dcrwallet 54b85b33`, and 2.06M-block testnet3 wallet |
+| `purse-tools` | standalone offline maintenance tools: `purse-backup` (`verify <file>` and `restore <file>` per ADR-0018 item 5); `treasurykey` and `repaircfilters` follow in Phase 13 | in progress (Phase 8, [PHASE8-EXIT.md](docs/PHASE8-EXIT.md)): cross-platform live backup/verify/restore test closing ADR-0018 Open point 7 |
 | `purse-export-check` | — | the logical export's strict parser and conformance tests (ADR-0001), and the operation-script corpus run through the Go runner (ADR-0002); a test utility, also used by `purse-udb`'s tests |
 | `purse-testutil` | — | the oracle harness, the version-skew checks and test helpers |
 | `purse-bench` | — | the benchmark harness of [ADR-0014](docs/adr/0014-performance.md): dcr-purse's workloads against their Go counterparts (`tools/oracle/cmd/bench`) on the same inputs, alternating in one session; not shipped. Results: [bench-ledger.md](docs/bench-ledger.md). Phase 1's speed row met on every clause on the dedicated machine on 2026-11-21, and Phase 1 closed that day ([PHASE1-EXIT.md](docs/PHASE1-EXIT.md)); Phase 4's speed row (`sign.*` and `createtx.*`, through `purse-wallet` against dcrwallet's wallet package) met on every gated clause on the dedicated machine on 2026-12-04 (`sign.tx_2` 0.629×, `sign.tx_16` 0.625×; `createtx.*` 0.312×–0.738×); Phase 5's speed row (`restore.*` discovery, rescan, discovery + rescan, and peak anonymous RSS on a 50,000-block scripted chain) met on every clause on the dedicated machine on 2026-12-05 (`restore.discovery` 0.231×, `restore.rescan` 0.162×, `restore.discovery_rescan` 0.223× / 4.49× faster against ≥ 3×, peak anonymous RSS 0.961×); Phase 6's RPC-mode sync and rescan row (`rpcsync.*`) met on the dedicated machine on 2026-12-06 (`rpcsync.sync` 0.662× / 1.51× faster, `rpcsync.rescan` 0.759× / 1.32× faster, peak anonymous RSS 0.448× on 10,000 blocks from genesis; live 2.06M-block testnet3 `rpcsync.sync` 0.345× / 2.90× faster at 0.375× peak anonymous RSS); Phase 7's JSON-RPC concurrency row (`jsonrpc.*`, 1 and 8 clients over WebSocket and HTTP POST) met on every clause on the dedicated machine on 2026-12-07 (47/48 metrics strictly faster `0.011×–0.966×`, `ws1.signmessage.p50` `1.021×` against ≤ 1.15×, peak anonymous RSS `0.243×`) |

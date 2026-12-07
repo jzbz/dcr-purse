@@ -22,9 +22,9 @@ The brief's Phase 8 exit (section 6, Phase 8, and Milestone M3) requires:
 5. ADR-0014 §4's Phase 8 performance clause (`open to RPC ready ≤ 1.00× Go`)
    measured on quiet `machine d1`.
 
-*Status: **implemented and verified locally; pending quiet `machine d1`
-ADR-0014 run of record and final 4-platform CI green for formal project owner
-closure.***
+*Status: **all exit gates met (15/15 4-platform CI run `47761333635` at
+`1f62453` green; quiet `machine d1` ADR-0014 Phase 8 run of record met); ready
+for formal project owner closure.***
 
 Parity pin: `dcrwallet 54b85b33` (`54b85b336077587eaf20112dc695355ce06fc76e`).
 `dcroxide` revision: `1587ca1` (`1587ca1917c120f18e9be40917b1ebc6f3b197fa`).
@@ -144,21 +144,31 @@ Executed on 2026-12-07 on an x86_64 Linux desktop (`81c6a20`, release
     `dcrctl release-v2.1.7 --testnet --wallet getbestblock` / `getbalance` /
     `stop` identically to Go `dcrwallet 54b85b33` (`go.db`, 2.16 GiB).
 
-## 5. ADR-0014 Phase 8 benchmark (`open to RPC ready`)
+## 5. ADR-0014 Phase 8 benchmark (`open to RPC ready`) and 4-platform CI
 
-- **Indicative measurement (2026-12-07, shared/loaded `machine d1`, loadavg
-  12.81–13.69, 5 alternating processes per side, `taskset -c 12-15`,
-  [bench-ledger.md](bench-ledger.md)):**
-  - `open.simnet_fresh`: Go `17.80 ms` vs Rust `6.26 ms` (**`0.351×`**, 2.85×
-    faster; `VmHWM` `11.4 MiB` vs `28.8 MiB`, `0.396×`).
-  - `open.testnet3_2m` (2,061,834 blocks, `N = 2^18` scrypt): Go `540.69 ms` vs
-    Rust `331.52 ms` (**`0.613×`**, 1.63× faster; `VmHWM` `263.7 MiB` vs
-    `282.0 MiB`, `0.935×`).
-- **Pending gate for closure:** Re-run the exact same script on quiet
-  `machine d1` once the desktop is idle, append the dedicated run-of-record
-  entry to [bench-ledger.md](bench-ledger.md) and
-  [ADR-0014](adr/0014-performance.md), and cite the green 4-platform CI run
-  covering `81c6a20` and the P7 documentation commit.
+- **Dedicated quiet `machine d1` run of record (2026-12-07, `1f62453`, 5
+  alternating processes per side, `taskset -c 12-15`, `top` 99.1% idle at
+  start, 100% `CHECK` equality; [bench-ledger.md](bench-ledger.md),
+  [ADR-0014](adr/0014-performance.md)):**
+  - `open.simnet_fresh`: Go `12.10 ms` (`12.01–14.40 ms`) vs Rust `5.35 ms`
+    (`5.22–5.39 ms`) — **`0.442×`** (**2.26× faster**, criterion `≤ 1.00×`
+    **met**); `RssAnon` `1,160 KiB` vs `8,712 KiB` (**`0.133×`**); `VmHWM`
+    `11,800 KiB` vs `29,848 KiB` (**`0.395×`**).
+  - `open.testnet3_2m` (2,061,834 blocks, `go.db` 2.16 GiB vs `rust.redb`
+    1.09 GiB, `N = 2^18, r = 8` scrypt): Go `392.74 ms` (`391.88–394.26 ms`) vs
+    Rust `272.46 ms` (`272.34–272.78 ms`) — **`0.694×`** (**1.44× faster**,
+    criterion `≤ 1.00×` **met**); post-scrypt `RssAnon` `1,340 KiB` vs
+    `11,720 KiB` (**`0.114×`**); `VmHWM` `270,008 KiB` vs `289,548 KiB`
+    (**`0.933×`**).
+- **4-platform CI verification:** GitHub Actions CI run `47761333635` at
+  `1f62453` passed **15/15 jobs**, including `test (ubuntu-latest)`,
+  `test (ubuntu-24.04-arm)`, `test (macos-latest)`, `test (windows-latest)`
+  (verifying `oracle_config` 80-col Windows help parity, `dcr-purse`
+  `daemon_e2e`, and ADR-0018 Open point 7 `purse-backup` live backup/verify/
+  restore under Windows mandatory locking), `test (overflow checks off)`,
+  `rustfmt + clippy`, `cargo doc (-D warnings)`, `cargo-deny`, `tools/oracle`,
+  `tools/pinmove`, `FLINT differential`, `mixsolver speed gate`, `bench-gate`,
+  `constant-time` disassembly, and `fuzz smoke`.
 
 ## 6. Carried to later phases
 

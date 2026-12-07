@@ -1964,3 +1964,68 @@ quiet.
 
 Raw: `indicative-2026-12-07.json` (10 runs per workload, start/end load
 averages, and per-run `CHECK` results).
+
+### 2026-12-07 — Phase 8 `open to RPC ready` (`open.simnet_fresh`, `open.testnet3_2m`) on the dedicated machine
+
+**Session.** Machine d1, quiet (pre-run `top`: `99.1%` CPU idle, `0.0%` iowait,
+`52.8 GiB` free RAM; post-run `top`: `96.7%` CPU idle; governor `powersave`;
+1-minute load average `1.70` at start — trailing EMA from the 17-second
+pre-benchmark release build 30 seconds earlier; `0.63` immediately before the
+build — falling to `1.59` at end, `1` runnable thread). dcr-purse `1f62453`
+(`dcroxide 1587ca1`, `redb = 5.0.0`, Rust 1.100.0 workspace release profile:
+thin LTO, 1 CGU, `panic = "abort"`, release binary SHA-256
+`db45e95d8905ee30dcb1e655967c9fc2f9b25cb0297f5f7caa9a5ad0acad7a6c`) against
+pinned Go `dcrwallet 54b85b33` over bbolt (`Go 1.27.4`, binary SHA-256
+`dca4b0772b73c57e24294d7e16ed7a3739a9bf6cbcd05abad47ee00d67d98c44`).
+Measured 2026-12-07 10:05:28 to 10:05:37 UTC. Five processes per side,
+alternating (`R, G, G, R, ...`), every measured process pinned with
+`taskset -c 12-15` after one unrecorded warm-cache open per side:
+
+1. `open.simnet_fresh`: freshly created simnet wallet (`--offline --pass=privpw`,
+   pre-generated `rpc.cert`/`rpc.key`), `CHECK`: `height = 0`,
+   `hash = 6bef82c6...16b4f87`, `total = 0`, `spendable = 0`.
+2. `open.testnet3_2m`: staged copies of the real synced 2,061,834-block testnet3
+   wallets from Phase 6 (`go.db` 2.16 GiB bbolt vs `rust.redb` 1.09 GiB redb,
+   `--offline`, scrypt `N = 2^18, r = 8` public passphrase = 256 MiB,
+   pre-generated `rpc.cert`/`rpc.key`), `CHECK`: `height = 2,061,834`,
+   `hash = 44d00b92...b734cd`, `total = 0.00001123 DCR`, `spendable = 0`.
+   Live `dcrctl release-v2.1.7 --testnet --wallet getbestblock` / `stop` also
+   verified against `dcr-purse` on this wallet immediately prior to timing.
+   All 10 measured processes per workload returned identical `CHECK` values.
+
+| workload | Go median (range) | Rust median (range) | Rust/Go | ADR-0014 Phase 8 criterion | verdict |
+|---|---|---|---|---|---|
+| `open.simnet_fresh` | 12.10 ms (12.01–14.40 ms) | 5.35 ms (5.22–5.39 ms) | **0.442** | ≤ 1.00 | **met** (2.26× faster) |
+| `open.simnet_fresh` `RssAnon` *(at ready)* | 8,712 KiB (8,528–8,864 KiB) | 1,160 KiB (1,152–1,160 KiB) | **0.133** | reported only | — |
+| `open.simnet_fresh` `VmHWM` *(reported)* | 29,848 KiB (29,240–29,900 KiB) | 11,800 KiB (11,768–11,844 KiB) | **0.395** | reported only | — |
+| `open.testnet3_2m` | 392.74 ms (391.88–394.26 ms) | 272.46 ms (272.34–272.78 ms) | **0.694** | ≤ 1.00 | **met** (1.44× faster) |
+| `open.testnet3_2m` `RssAnon` *(at ready)* | 11,720 KiB (10,276–11,960 KiB) | 1,340 KiB (1,336–1,340 KiB) | **0.114** | reported only | — |
+| `open.testnet3_2m` `VmHWM` *(reported)* | 289,548 KiB (288,352–290,576 KiB) | 270,008 KiB (269,796–270,268 KiB) | **0.933** | reported only | — |
+
+**Phase 8's row: met on every clause.** Both workloads clear ADR-0014 §4's
+Phase 8 criterion (`open to RPC ready ≤ 1.00× Go`) with sub-millisecond Rust
+spreads (`0.17 ms` on `open.simnet_fresh`, `0.44 ms` on `open.testnet3_2m`) and
+non-overlapping ranges:
+
+- *Small / fresh wallet (`open.simnet_fresh`):* **0.442×** Go (**2.26× faster**,
+  `5.35 ms` vs `12.10 ms`) at **0.133×** anonymous RSS (`1.13 MiB` vs `8.51 MiB`)
+  and **0.395×** `VmHWM` (`11.5 MiB` vs `29.1 MiB`).
+- *Real 2.06M-block testnet3 wallet (`open.testnet3_2m`):* **0.694×** Go
+  (**1.44× faster**, `272.46 ms` vs `392.74 ms`) at **0.933×** `VmHWM`
+  (`263.7 MiB` vs `282.8 MiB`, both dominated by the identical 256 MiB
+  `N = 2^18, r = 8` scrypt working buffer) and **0.114×** post-scrypt
+  anonymous RSS at RPC ready (`1.31 MiB` vs `11.45 MiB`, 88.6% lower).
+
+**What this entry does not show.** Cold-disk page-cache open latency (both sides
+opened once before timing to warm the OS page cache consistently); first-boot
+TLS keypair generation (`rpc.cert`/`rpc.key` were pre-generated to exclude
+one-time P-521 keygen jitter); gRPC listener startup (Phase 12); live network
+sync after RPC ready (measured in Phase 6's `rpcsync.*` run of record);
+multi-session pooling; other machines, processors, architectures (ARM),
+operating systems (macOS, Windows), and file systems. No 15%-warn or 25%-fail
+regression gate was applied because this is the first dedicated-machine run for
+`open.*`; this entry is their reference baseline.
+
+Raw: `dedicated-2026-12-07/` (`dedicated-2026-12-07.json`, `run.log`, and
+`state.txt` with before/after load averages, `top` snapshots, CPU governor, and
+binary SHA-256 hashes).

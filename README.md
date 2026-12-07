@@ -53,14 +53,14 @@ responses + 67 live `dcrctl release-v2.1.7` commands & simnet passthrough
 against `dcrd release-v2.1.7` and `dcroxide 1587ca1`, ADR-0014 Phase 7 run of
 record met across all 48 metrics at `0.243×` peak anonymous RSS,
 `jsonrpc_parse` fuzz target, and `purse-rpctypes` and `purse-jsonrpc` promoted
-to `pinned`; [PHASE7-QUESTIONS.md](docs/PHASE7-QUESTIONS.md)). Phase 8
-(daemon assembly — milestone M3) is implemented and under exit verification
+to `pinned`; [PHASE7-QUESTIONS.md](docs/PHASE7-QUESTIONS.md)). Phase 8 (daemon assembly — milestone M3) has passed all exit gates
 ([PHASE8-EXIT.md](docs/PHASE8-EXIT.md), [PHASE8-QUESTIONS.md](docs/PHASE8-QUESTIONS.md)):
-`dcr-purse`, `purse-config`, `purse-logging`, `purse-ipc`, `purse-prompt`,
-`purse-loader`, and `purse-tools` (`purse-backup`) are built and live
-`dcrctl release-v2.1.7 --wallet` + paired-daemon simnet/testnet3 acceptance
-passed; formal closure awaits the quiet `machine d1` ADR-0014 `open to RPC
-ready` run of record and 4-platform CI confirmation.
+15/15 4-platform CI run `47761333635` at `1f62453` green (including Windows
+`oracle_config` help parity and ADR-0018 Open point 7 live `purse-backup`
+verify/restore), live `dcrctl release-v2.1.7 --wallet` + paired-daemon
+simnet/testnet3 acceptance passed, and ADR-0014 Phase 8 `open to RPC ready`
+run of record met on quiet `machine d1` (`0.442×` on fresh simnet, `0.694×` on
+2.06M-block testnet3), ready for formal project owner closure.
 
 ## What "drop-in" means
 
@@ -134,7 +134,7 @@ cost not yet measured.
 | `purse-tools` | standalone offline maintenance tools: `purse-backup` (`verify <file>` and `restore <file>` per ADR-0018 item 5); `treasurykey` and `repaircfilters` follow in Phase 13 | in progress (Phase 8, [PHASE8-EXIT.md](docs/PHASE8-EXIT.md)): cross-platform live backup/verify/restore test closing ADR-0018 Open point 7 |
 | `purse-export-check` | — | the logical export's strict parser and conformance tests (ADR-0001), and the operation-script corpus run through the Go runner (ADR-0002); a test utility, also used by `purse-udb`'s tests |
 | `purse-testutil` | — | the oracle harness, the version-skew checks and test helpers |
-| `purse-bench` | — | the benchmark harness of [ADR-0014](docs/adr/0014-performance.md): dcr-purse's workloads against their Go counterparts (`tools/oracle/cmd/bench`) on the same inputs, alternating in one session; not shipped. Results: [bench-ledger.md](docs/bench-ledger.md). Phase 1's speed row met on every clause on the dedicated machine on 2026-11-21, and Phase 1 closed that day ([PHASE1-EXIT.md](docs/PHASE1-EXIT.md)); Phase 4's speed row (`sign.*` and `createtx.*`, through `purse-wallet` against dcrwallet's wallet package) met on every gated clause on the dedicated machine on 2026-12-04 (`sign.tx_2` 0.629×, `sign.tx_16` 0.625×; `createtx.*` 0.312×–0.738×); Phase 5's speed row (`restore.*` discovery, rescan, discovery + rescan, and peak anonymous RSS on a 50,000-block scripted chain) met on every clause on the dedicated machine on 2026-12-05 (`restore.discovery` 0.231×, `restore.rescan` 0.162×, `restore.discovery_rescan` 0.223× / 4.49× faster against ≥ 3×, peak anonymous RSS 0.961×); Phase 6's RPC-mode sync and rescan row (`rpcsync.*`) met on the dedicated machine on 2026-12-06 (`rpcsync.sync` 0.662× / 1.51× faster, `rpcsync.rescan` 0.759× / 1.32× faster, peak anonymous RSS 0.448× on 10,000 blocks from genesis; live 2.06M-block testnet3 `rpcsync.sync` 0.345× / 2.90× faster at 0.375× peak anonymous RSS); Phase 7's JSON-RPC concurrency row (`jsonrpc.*`, 1 and 8 clients over WebSocket and HTTP POST) met on every clause on the dedicated machine on 2026-12-07 (47/48 metrics strictly faster `0.011×–0.966×`, `ws1.signmessage.p50` `1.021×` against ≤ 1.15×, peak anonymous RSS `0.243×`) |
+| `purse-bench` | — | the benchmark harness of [ADR-0014](docs/adr/0014-performance.md): dcr-purse's workloads against their Go counterparts (`tools/oracle/cmd/bench`) on the same inputs, alternating in one session; not shipped. Results: [bench-ledger.md](docs/bench-ledger.md). Phase 1's speed row met on every clause on the dedicated machine on 2026-11-21, and Phase 1 closed that day ([PHASE1-EXIT.md](docs/PHASE1-EXIT.md)); Phase 4's speed row (`sign.*` and `createtx.*`, through `purse-wallet` against dcrwallet's wallet package) met on every gated clause on the dedicated machine on 2026-12-04 (`sign.tx_2` 0.629×, `sign.tx_16` 0.625×; `createtx.*` 0.312×–0.738×); Phase 5's speed row (`restore.*` discovery, rescan, discovery + rescan, and peak anonymous RSS on a 50,000-block scripted chain) met on every clause on the dedicated machine on 2026-12-05 (`restore.discovery` 0.231×, `restore.rescan` 0.162×, `restore.discovery_rescan` 0.223× / 4.49× faster against ≥ 3×, peak anonymous RSS 0.961×); Phase 6's RPC-mode sync and rescan row (`rpcsync.*`) met on the dedicated machine on 2026-12-06 (`rpcsync.sync` 0.662× / 1.51× faster, `rpcsync.rescan` 0.759× / 1.32× faster, peak anonymous RSS 0.448× on 10,000 blocks from genesis; live 2.06M-block testnet3 `rpcsync.sync` 0.345× / 2.90× faster at 0.375× peak anonymous RSS); Phase 7's JSON-RPC concurrency row (`jsonrpc.*`, 1 and 8 clients over WebSocket and HTTP POST) met on every clause on the dedicated machine on 2026-12-07 (47/48 metrics strictly faster `0.011×–0.966×`, `ws1.signmessage.p50` `1.021×` against ≤ 1.15×, peak anonymous RSS `0.243×`); Phase 8's `open to RPC ready` row (`open.*`) met on every clause on the dedicated machine on 2026-12-07 (`open.simnet_fresh` `0.442×` / 2.26× faster at `0.133×` anonymous RSS, `open.testnet3_2m` `0.694×` / 1.44× faster at `0.114×` post-scrypt anonymous RSS and `0.933×` `VmHWM`) |
 
 Decred primitives (BLAKE-256, RIPEMD-160, secp256k1 through `dcroxide-dcrec`,
 chain parameters, wire, txscript, the subsidy functions and, later, stake, gcs

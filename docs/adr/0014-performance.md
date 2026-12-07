@@ -1209,3 +1209,34 @@ outputs equal across all ten processes and tight, non-overlapping ranges:
 No 15%-warn or 25%-fail regression gate was applied because this is the
 first dedicated-machine run over `jsonrpc.*`; this entry is their reference
 baseline. This addendum records a measurement; it decides nothing.
+
+## Addendum (2026-12-07) — Phase 8's run of record
+
+The dedicated-machine run of record for ADR-0014 §4's Phase 8 clause
+(`open to RPC ready` no slower than Go) was made on `machine d1` while quiet on
+the project owner's go-ahead, at commit `1f62453` (`dcroxide 1587ca1`,
+`redb 5.0.0`, Rust 1.100.0 release profile, binary SHA-256
+`db45e95d8905ee30dcb1e655967c9fc2f9b25cb0297f5f7caa9a5ad0acad7a6c`) against
+pinned `dcrwallet 54b85b33` over bbolt (`Go 1.27.4`, binary SHA-256
+`dca4b0772b73c57e24294d7e16ed7a3739a9bf6cbcd05abad47ee00d67d98c44`), five
+alternating processes per side pinned to `taskset -c 12-15`, timing `exec` to
+first valid TLS JSON-RPC `getbestblock` reply over pre-generated
+`rpc.cert`/`rpc.key` with per-run `getbestblock` + `getbalance` `CHECK`
+equality. Full figures, ranges, load averages, `top` snapshots, and raw data
+are in `docs/bench-ledger.md` ("2026-12-07 — Phase 8 `open to RPC ready`
+(`open.simnet_fresh`, `open.testnet3_2m`) on the dedicated machine").
+
+Every clause is met with tight, non-overlapping ranges and 100% `CHECK`
+equality across all 10 processes per workload:
+
+- **`open.simnet_fresh` (≤ 1.00× Go):** **0.442×** (`5.35 ms` vs `12.10 ms`,
+  **2.26× faster**); `RssAnon` at ready **0.133×** (`1,160 KiB` vs
+  `8,712 KiB`); `VmHWM` **0.395×** (`11,800 KiB` vs `29,848 KiB`).
+- **`open.testnet3_2m` (real 2,061,834-block testnet3 store, `N = 2^18, r = 8`
+  scrypt, ≤ 1.00× Go):** **0.694×** (`272.46 ms` vs `392.74 ms`, **1.44×
+  faster**); `RssAnon` post-scrypt at ready **0.114×** (`1,340 KiB` vs
+  `11,720 KiB`); `VmHWM` **0.933×** (`270,008 KiB` vs `289,548 KiB`).
+
+No 15%-warn or 25%-fail regression gate was applied because this is the first
+dedicated-machine run over `open.*`; this entry is their reference baseline.
+This addendum records a measurement; it decides nothing.

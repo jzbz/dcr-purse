@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use dcroxide_chaincfg::simnet_params;
 use purse_hdkeychain::ExtendedKey;
+#[cfg(unix)]
 use purse_ipc::PipeMessage;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature};

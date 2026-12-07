@@ -452,6 +452,11 @@ impl TransportReader {
         }
     }
 
+    /// Whether unread bytes from a pipelined request are already buffered.
+    pub(crate) fn has_buffered_bytes(&self) -> bool {
+        !self.available().is_empty()
+    }
+
     fn consume(&mut self, n: usize) {
         match self {
             Self::Plain { buf, .. } => buf.consume(n),

@@ -332,8 +332,17 @@ impl<'a> Scanner<'a> {
         if self.pos + 4 > self.bytes.len() {
             return Err("short \\u escape".to_string());
         }
-        let hex = &self.src[self.pos..self.pos + 4];
-        let v = u16::from_str_radix(hex, 16).map_err(|_| "invalid \\u hex".to_string())?;
+        let slice = &self.bytes[self.pos..self.pos + 4];
+        let mut v: u16 = 0;
+        for &b in slice {
+            let nibble = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err("invalid \\u hex".to_string()),
+            };
+            v = (v << 4) | nibble;
+        }
         self.pos += 4;
         Ok(v)
     }
@@ -515,5 +524,34 @@ impl<'a> Scanner<'a> {
             }
             _ => Err("unexpected token in JSON".to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_raw_request;
+
+    #[test]
+    fn parse_hex4_rejects_multibyte_utf8_without_panicking() {
+        // Previously `&self.src[self.pos..self.pos + 4]` panicked when the 4-byte
+        // slice split a multi-byte UTF-8 scalar after `\u`.
+        let err = parse_raw_request("{\"method\":\"\\u000é\"}".as_bytes())
+            .expect_err("non-hex multi-byte UTF-8 in \\u escape must error");
+        assert!(err.message.contains("invalid \\u hex"), "{err:?}");
+
+        let err2 = parse_raw_request("{\"method\":\"\\u00😀\"}".as_bytes())
+            .expect_err("emoji in \\u escape must error");
+        assert!(err2.message.contains("invalid \\u hex"), "{err2:?}");
+    }
+
+    #[test]
+    fn parse_raw_request_rejects_excessive_nesting_and_handles_surrogates() {
+        let deep = format!("{{\"params\":{}{}}}", "[".repeat(140), "]".repeat(140));
+        let err = parse_raw_request(deep.as_bytes()).expect_err("deep nesting must error");
+        assert!(err.message.contains("nesting depth"), "{err:?}");
+
+        let ok = parse_raw_request(br#"{"method":"\uD83D\uDE00","id":1}"#)
+            .expect("valid surrogate pair");
+        assert_eq!(ok.method, "😀");
     }
 }

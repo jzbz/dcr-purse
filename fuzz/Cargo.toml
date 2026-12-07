@@ -21,6 +21,7 @@ cargo-fuzz = true
 dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-dcrec = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
+dcroxide-dcrjson = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 libfuzzer-sys = "0.4"
@@ -28,7 +29,9 @@ purse-boltread = { path = "../crates/purse-boltread" }
 purse-dcrutil = { path = "../crates/purse-dcrutil" }
 purse-errors = { path = "../crates/purse-errors" }
 purse-hdkeychain = { path = "../crates/purse-hdkeychain" }
+purse-jsonrpc = { path = "../crates/purse-jsonrpc" }
 purse-mixsolver = { path = "../crates/purse-mixsolver" }
+purse-rpctypes = { path = "../crates/purse-rpctypes" }
 purse-seed = { path = "../crates/purse-seed" }
 purse-store = { path = "../crates/purse-store" }
 purse-txauthor = { path = "../crates/purse-txauthor" }
@@ -132,6 +135,13 @@ bench = false
 [[bin]]
 name = "wallet_verify_message"
 path = "fuzz_targets/wallet_verify_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jsonrpc_parse"
+path = "fuzz_targets/jsonrpc_parse.rs"
 test = false
 doc = false
 bench = false

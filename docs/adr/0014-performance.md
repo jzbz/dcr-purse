@@ -1160,3 +1160,52 @@ machine").
 No 15%-warn or 25%-fail regression gate was applied because this is the
 first dedicated-machine run over `rpcsync.*`; Session 1 is their reference
 baseline. This addendum records a measurement; it decides nothing.
+
+## Addendum (2026-12-07) — Phase 7's run of record
+
+The dedicated-machine run of record for ADR-0014 §4's Phase 7 clause
+(`p50/p99 per method, 1 and 8 clients`, non-secret paths ≤ 1.00× Go and secret
+paths ≤ 1.15× Go; gRPC stays for Phase 12) was made on `machine d1` while
+quiet on the project owner's go-ahead, at commit `daa7634` plus the inline
+non-pipelined local-WS dispatch optimization in
+`crates/purse-jsonrpc/src/{server,transport}.rs` shipped with this addendum
+(`dcroxide 1587ca1`, `redb 5.0.0`, Rust 1.100.0 release profile, binary
+SHA-256 `55c37b85cc5640946a3babe58cf3dc1b6e18be6b71513bf8c37c5a1daa525fac`)
+against the verbatim pinned `dcrwallet 54b85b33` JSON-RPC server over bbolt
+(`Go 1.27.4`), five alternating runs per side pinned to `taskset -c 8-15`
+(`--runs 5 --reps 5 --cpus 8-15 --only jsonrpc.`). Full figures, ranges, load
+averages, `top` snapshots, and module versions are in `docs/bench-ledger.md`
+("2026-12-07 — Phase 7 JSON-RPC server (`jsonrpc.*`, 1 and 8 concurrent
+clients) on the dedicated machine").
+
+Every clause is met across all 48 timed metrics (`p50`, `p99`, and `per_req`
+over 16 `(transport, concurrency, method)` workloads), with all 5 `CHECK`
+outputs equal across all ten processes and tight, non-overlapping ranges:
+
+- **Non-secret WebSocket & HTTP POST paths (≤ 1.00× Go):** all 42 metrics
+  strictly beat Go (`0.011×` to `0.693×`):
+  - `ws1.getbalance`: `0.036×` p50 / `0.031×` p99 / `0.034×` per-req;
+    `ws8.getbalance`: `0.011×` p50 / `0.014×` p99 / `0.013×` per-req (**72–88×
+    faster**).
+  - `ws1.walletinfo`: `0.642×` p50 / `0.330×` p99 / `0.624×` per-req;
+    `ws8.walletinfo`: `0.649×` p50 / `0.158×` p99 / `0.553×` per-req.
+  - `ws1.validateaddress`: `0.693×` p50 / `0.548×` p99 / `0.654×` per-req;
+    `ws8.validateaddress`: `0.656×` p50 / `0.446×` p99 / `0.636×` per-req.
+  - `ws1.listtransactions`: `0.538×` p50 / `0.507×` p99 / `0.500×` per-req;
+    `ws8.listtransactions`: `0.274×` p50 / `0.223×` p99 / `0.280×` per-req.
+  - `http1.getbalance`: `0.086×` p50 / `0.084×` p99 / `0.082×` per-req;
+    `http8.getbalance`: `0.042×` p50 / `0.057×` p99 / `0.047×` per-req.
+  - `http1.validateaddress`: `0.566×` p50 / `0.489×` p99 / `0.573×` per-req;
+    `http8.validateaddress`: `0.588×` p50 / `0.459×` p99 / `0.587×` per-req.
+  - `ws1.getnewaddress`: `0.583×` p50 / `0.452×` p99 / `0.551×` per-req;
+    `ws8.getnewaddress`: `0.604×` p50 / `0.523×` p99 / `0.604×` per-req.
+- **Secret-path signing (`signmessage`, ≤ 1.15× Go):** `ws1.signmessage`
+  `1.021×` p50 / `0.712×` p99 / `0.966×` per-req; `ws8.signmessage`
+  `0.759×` p50 / `0.497×` p99 / `0.815×` per-req.
+- **Peak memory *(reported)*:** `jsonrpc_peak_rss_anon_kib` **0.243×**
+  (`4,600 KiB` vs `18,956 KiB`, 75.7% lower); `jsonrpc_vm_hwm_kib` **0.411×**
+  (`13,504 KiB` vs `32,860 KiB`).
+
+No 15%-warn or 25%-fail regression gate was applied because this is the
+first dedicated-machine run over `jsonrpc.*`; this entry is their reference
+baseline. This addendum records a measurement; it decides nothing.

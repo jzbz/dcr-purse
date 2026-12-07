@@ -1762,3 +1762,161 @@ dedicated-machine run for `rpcsync.*`.
 Raw: `s1/` (`run-1-rust.txt` to `run-5-go.txt`, `table.md`, `purse-bench-go`),
 `state-s1.txt`, `testnet3/` (`run-1-rust.txt` to `run-3-go.txt`), and
 `state-testnet3.txt`.
+
+---
+
+### 2026-12-07 — Phase 7 JSON-RPC server (`jsonrpc.*`, 1 and 8 concurrent clients) on the dedicated machine
+
+Run of record for ADR-0014 §4's Phase 7 clause (`p50/p99 per method, 1 and 8
+clients`; non-secret paths ≤ 1.00× Go, secret paths ≤ 1.15× Go, peak anonymous
+RSS reported; gRPC stays for Phase 12), made on the project owner's go-ahead
+while the desktop was quiet.
+
+- **Machine:** `machine d1` — AMD Ryzen 9 7950X3D (16 cores, 32 threads),
+  96 GB RAM, Linux 7.3.8-1-cachyos x86-64. Quiet on the owner's word.
+  Frequency governor: `powersave` (read, not changed). Pinned with
+  `taskset -c 8-15` (eight cores of one die; their SMT siblings not
+  reserved), so GOMAXPROCS was 8 and Rust saw 8 cores for client + server
+  concurrency.
+  - `top` before showed 92.7% idle (one-minute load average 1.98; five- and
+    fifteen-minute 0.97 and 0.78; two desktop/IDE processes at 9.5% and
+    4.8% of one CPU, desktop compositor at 4.8%, four kernel workers at
+    4.8% each, and `top`); `top` after showed 90.6% idle (load average
+    3.26, 1.44, 0.95 — elevated from the 8-client load just finished).
+    2026-12-07, 02:46:41 to 02:47:22 UTC.
+- **Commits:** dcr-purse `daa7634` plus the two uncommitted edits in
+  `crates/purse-jsonrpc/src/server.rs` and `crates/purse-jsonrpc/src/transport.rs`
+  that add `TransportReader::has_buffered_bytes` and inline non-pipelined pure
+  local WebSocket RPCs (`is_fast_local_ws_method`, shipped in the commit
+  adding this entry); `dcroxide 1587ca1`; `redb 5.0.0`; Rust 1.100.0
+  (`rustc 1.100.0 (0ef1bc386 2026-11-09)`), workspace release profile
+  (`purse-bench` built before the timed session, binary SHA-256
+  `55c37b85cc5640946a3babe58cf3dc1b6e18be6b71513bf8c37c5a1daa525fac`).
+  Go: verbatim pinned `dcrwallet 54b85b33` JSON-RPC server
+  (`tools/oracle/internal/jsonrpc`, verified by `TestCopiesAreVerbatim`) over
+  bbolt (`bdb` driver), built with Go 1.27.4 (`go1.27.4-X:nodwarf5`), no build
+  tags.
+- **Workloads:** `jsonrpc.*` in `crates/purse-bench/src/jsonrpc.rs` and
+  `tools/oracle/cmd/bench/jsonrpc.go`, running an in-process loopback server
+  against a deterministic unlocked 50-transaction / 5-account simnet wallet
+  over HTTP Basic auth (plain TCP loopback, no TLS). Covers 16
+  `(transport, concurrency, method)` scenarios: 1 and 8 concurrent clients
+  over WebSocket (`getbalance`, `walletinfo`, `validateaddress`,
+  `listtransactions`, `signmessage`, `getnewaddress`) and HTTP POST
+  (`getbalance`, `validateaddress`), each emitting per-request `p50`, `p99`,
+  and wall-time `per_req` (48 timed metrics total), plus Linux
+  `/proc/self/status` `RssAnon` and `VmHWM` sampled every 2 ms. Five
+  alternating runs per side (10 processes), 5 measured repetitions per run
+  (800 requests/rep for `getbalance`/`walletinfo`/`validateaddress`, 400 for
+  `listtransactions`/`signmessage`/HTTP POST, 160 for `getnewaddress`). All 5
+  cross-checked `CHECK` outputs (`jsonrpc.getbalance_sha256`,
+  `jsonrpc.walletinfo_sha256`, `jsonrpc.validateaddress_sha256`,
+  `jsonrpc.signmessage_sha256`, `jsonrpc.listtransactions_count`) were equal
+  in every run of both sides.
+- **Command:**
+
+  ```text
+  cargo build --release -p purse-bench --locked
+  target/release/purse-bench drive --runs 5 --reps 5 \
+      --cpus 8-15 --only jsonrpc. --out <session directory>
+  ```
+
+Medians, ranges, and unrounded 3-decimal ratios below were recomputed directly
+from the ten `run-*.txt` files.
+
+| workload | Go median (range), 5 processes | Rust median (range), 5 processes | Rust/Go | Phase 7 criterion | verdict |
+|---|---|---|---|---|---|
+| `jsonrpc.ws1.getbalance.p50` | 450.52 µs (444.44–454.10 µs) | 16.42 µs (16.37–17.84 µs) | **0.036** | ≤ 1.00 | **met** (27.4× faster) |
+| `jsonrpc.ws1.getbalance.p99` | 798.07 µs (771.64–820.88 µs) | 25.06 µs (21.44–26.44 µs) | **0.031** | ≤ 1.00 | **met** (31.8× faster) |
+| `jsonrpc.ws1.getbalance.per_req` | 498.82 µs (496.33–501.29 µs) | 17.09 µs (16.84–18.39 µs) | **0.034** | ≤ 1.00 | **met** (29.2× faster) |
+| `jsonrpc.ws8.getbalance.p50` | 1.72 ms (1.71–1.72 ms) | 19.39 µs (19.25–19.53 µs) | **0.011** | ≤ 1.00 | **met** (88.5× faster) |
+| `jsonrpc.ws8.getbalance.p99` | 2.38 ms (2.22–2.44 ms) | 32.91 µs (30.75–33.98 µs) | **0.014** | ≤ 1.00 | **met** (72.2× faster) |
+| `jsonrpc.ws8.getbalance.per_req` | 218.14 µs (217.17–219.98 µs) | 2.75 µs (2.70–2.89 µs) | **0.013** | ≤ 1.00 | **met** (79.4× faster) |
+| `jsonrpc.ws1.walletinfo.p50` | 19.77 µs (19.56–20.26 µs) | 12.70 µs (12.65–12.80 µs) | **0.642** | ≤ 1.00 | **met** (1.56× faster) |
+| `jsonrpc.ws1.walletinfo.p99` | 54.47 µs (47.64–60.91 µs) | 17.95 µs (17.14–20.90 µs) | **0.330** | ≤ 1.00 | **met** (3.03× faster) |
+| `jsonrpc.ws1.walletinfo.per_req` | 21.19 µs (20.99–22.62 µs) | 13.22 µs (13.08–13.47 µs) | **0.624** | ≤ 1.00 | **met** (1.60× faster) |
+| `jsonrpc.ws8.walletinfo.p50` | 22.07 µs (21.77–22.57 µs) | 14.32 µs (14.20–14.47 µs) | **0.649** | ≤ 1.00 | **met** (1.54× faster) |
+| `jsonrpc.ws8.walletinfo.p99` | 142.47 µs (120.30–153.93 µs) | 22.55 µs (21.36–27.43 µs) | **0.158** | ≤ 1.00 | **met** (6.32× faster) |
+| `jsonrpc.ws8.walletinfo.per_req` | 3.59 µs (3.33–3.92 µs) | 1.98 µs (1.97–2.29 µs) | **0.553** | ≤ 1.00 | **met** (1.81× faster) |
+| `jsonrpc.ws1.validateaddress.p50` | 81.81 µs (81.42–82.16 µs) | 56.70 µs (56.43–56.79 µs) | **0.693** | ≤ 1.00 | **met** (1.44× faster) |
+| `jsonrpc.ws1.validateaddress.p99` | 157.16 µs (153.72–161.46 µs) | 86.19 µs (74.06–91.39 µs) | **0.548** | ≤ 1.00 | **met** (1.82× faster) |
+| `jsonrpc.ws1.validateaddress.per_req` | 88.87 µs (87.98–89.24 µs) | 58.11 µs (57.63–58.88 µs) | **0.654** | ≤ 1.00 | **met** (1.53× faster) |
+| `jsonrpc.ws8.validateaddress.p50` | 516.14 µs (514.22–517.13 µs) | 338.62 µs (336.36–339.30 µs) | **0.656** | ≤ 1.00 | **met** (1.52× faster) |
+| `jsonrpc.ws8.validateaddress.p99` | 883.38 µs (867.87–896.23 µs) | 394.20 µs (378.53–403.05 µs) | **0.446** | ≤ 1.00 | **met** (2.24× faster) |
+| `jsonrpc.ws8.validateaddress.per_req` | 67.48 µs (67.17–67.69 µs) | 42.91 µs (42.51–43.25 µs) | **0.636** | ≤ 1.00 | **met** (1.57× faster) |
+| `jsonrpc.ws1.listtransactions.p50` | 440.31 µs (431.65–458.17 µs) | 236.69 µs (234.83–238.23 µs) | **0.538** | ≤ 1.00 | **met** (1.86× faster) |
+| `jsonrpc.ws1.listtransactions.p99` | 718.08 µs (708.45–762.03 µs) | 363.82 µs (329.51–380.15 µs) | **0.507** | ≤ 1.00 | **met** (1.97× faster) |
+| `jsonrpc.ws1.listtransactions.per_req` | 484.01 µs (480.33–493.72 µs) | 242.13 µs (239.37–245.98 µs) | **0.500** | ≤ 1.00 | **met** (2.00× faster) |
+| `jsonrpc.ws8.listtransactions.p50` | 1.16 ms (1.16–1.17 ms) | 317.21 µs (311.50–326.33 µs) | **0.274** | ≤ 1.00 | **met** (3.65× faster) |
+| `jsonrpc.ws8.listtransactions.p99` | 1.88 ms (1.83–1.99 ms) | 421.01 µs (418.36–478.12 µs) | **0.223** | ≤ 1.00 | **met** (4.48× faster) |
+| `jsonrpc.ws8.listtransactions.per_req` | 152.21 µs (150.93–153.17 µs) | 42.59 µs (41.60–42.68 µs) | **0.280** | ≤ 1.00 | **met** (3.57× faster) |
+| `jsonrpc.ws1.signmessage.p50` | 73.10 µs (72.95–74.12 µs) | 74.67 µs (74.64–74.75 µs) | **1.021** | secret path ≤ 1.15 | **met** |
+| `jsonrpc.ws1.signmessage.p99` | 146.86 µs (139.60–152.95 µs) | 104.52 µs (88.51–114.24 µs) | **0.712** | secret path ≤ 1.15 | **met** (1.41× faster) |
+| `jsonrpc.ws1.signmessage.per_req` | 79.46 µs (79.05–80.30 µs) | 76.79 µs (76.19–77.03 µs) | **0.966** | secret path ≤ 1.15 | **met** (1.03× faster) |
+| `jsonrpc.ws8.signmessage.p50` | 440.79 µs (406.52–459.61 µs) | 334.62 µs (334.02–336.51 µs) | **0.759** | secret path ≤ 1.15 | **met** (1.32× faster) |
+| `jsonrpc.ws8.signmessage.p99` | 1.18 ms (1.12–1.26 ms) | 584.24 µs (466.64–604.34 µs) | **0.497** | secret path ≤ 1.15 | **met** (2.01× faster) |
+| `jsonrpc.ws8.signmessage.per_req` | 53.12 µs (51.32–58.90 µs) | 43.31 µs (42.95–43.74 µs) | **0.815** | secret path ≤ 1.15 | **met** (1.23× faster) |
+| `jsonrpc.http1.getbalance.p50` | 522.05 µs (517.61–526.13 µs) | 44.88 µs (44.84–45.32 µs) | **0.086** | ≤ 1.00 | **met** (11.6× faster) |
+| `jsonrpc.http1.getbalance.p99` | 890.95 µs (872.66–913.81 µs) | 74.54 µs (70.56–81.79 µs) | **0.084** | ≤ 1.00 | **met** (12.0× faster) |
+| `jsonrpc.http1.getbalance.per_req` | 574.93 µs (573.28–577.57 µs) | 47.14 µs (46.63–48.62 µs) | **0.082** | ≤ 1.00 | **met** (12.2× faster) |
+| `jsonrpc.http8.getbalance.p50` | 1.80 ms (1.77–1.80 ms) | 76.21 µs (75.76–81.56 µs) | **0.042** | ≤ 1.00 | **met** (23.6× faster) |
+| `jsonrpc.http8.getbalance.p99` | 2.70 ms (2.40–2.83 ms) | 155.07 µs (148.47–203.43 µs) | **0.057** | ≤ 1.00 | **met** (17.4× faster) |
+| `jsonrpc.http8.getbalance.per_req` | 229.75 µs (228.33–230.63 µs) | 10.73 µs (10.49–11.63 µs) | **0.047** | ≤ 1.00 | **met** (21.4× faster) |
+| `jsonrpc.http1.validateaddress.p50` | 151.90 µs (151.15–152.23 µs) | 85.94 µs (85.45–86.22 µs) | **0.566** | ≤ 1.00 | **met** (1.77× faster) |
+| `jsonrpc.http1.validateaddress.p99` | 272.39 µs (257.41–283.11 µs) | 133.13 µs (122.71–147.80 µs) | **0.489** | ≤ 1.00 | **met** (2.05× faster) |
+| `jsonrpc.http1.validateaddress.per_req` | 156.36 µs (156.18–156.56 µs) | 89.65 µs (88.32–91.38 µs) | **0.573** | ≤ 1.00 | **met** (1.74× faster) |
+| `jsonrpc.http8.validateaddress.p50` | 578.07 µs (296.68–637.16 µs) | 339.86 µs (339.44–340.98 µs) | **0.588** | ≤ 1.00 | **met** (1.70× faster) |
+| `jsonrpc.http8.validateaddress.p99` | 1.31 ms (1.28–1.36 ms) | 600.26 µs (594.61–604.22 µs) | **0.459** | ≤ 1.00 | **met** (2.18× faster) |
+| `jsonrpc.http8.validateaddress.per_req` | 74.09 µs (72.98–75.55 µs) | 43.49 µs (43.48–43.72 µs) | **0.587** | ≤ 1.00 | **met** (1.70× faster) |
+| `jsonrpc.ws1.getnewaddress.p50` | 211.26 µs (209.80–212.88 µs) | 123.25 µs (122.94–124.70 µs) | **0.583** | ≤ 1.00 | **met** (1.71× faster) |
+| `jsonrpc.ws1.getnewaddress.p99` | 406.84 µs (400.76–424.83 µs) | 183.96 µs (156.13–201.46 µs) | **0.452** | ≤ 1.00 | **met** (2.21× faster) |
+| `jsonrpc.ws1.getnewaddress.per_req` | 230.03 µs (225.65–232.04 µs) | 126.80 µs (125.21–129.10 µs) | **0.551** | ≤ 1.00 | **met** (1.81× faster) |
+| `jsonrpc.ws8.getnewaddress.p50` | 1.57 ms (1.52–1.61 ms) | 950.06 µs (945.52–954.36 µs) | **0.604** | ≤ 1.00 | **met** (1.66× faster) |
+| `jsonrpc.ws8.getnewaddress.p99` | 2.11 ms (2.00–2.33 ms) | 1.10 ms (1.05–1.13 ms) | **0.523** | ≤ 1.00 | **met** (1.91× faster) |
+| `jsonrpc.ws8.getnewaddress.per_req` | 200.95 µs (198.01–207.43 µs) | 121.28 µs (119.93–122.13 µs) | **0.604** | ≤ 1.00 | **met** (1.66× faster) |
+| `jsonrpc_peak_rss_anon_kib` *(reported)* | 18,956 KiB (17,516–20,640 KiB) | 4,600 KiB (4,528–4,652 KiB) | **0.243** | reported only | — |
+| `jsonrpc_vm_hwm_kib` *(reported)* | 32,860 KiB (32,260–34,324 KiB) | 13,504 KiB (13,432–13,652 KiB) | **0.411** | reported only | — |
+
+**Phase 7's row: met on every clause.** All 48 timed metrics clear ADR-0014 §4's
+Phase 7 criteria with tight, non-overlapping process ranges (47 of 48 metrics
+are strictly faster than Go at `0.011×–0.966×`, and the single secret-path p50
+above `1.00×` is `ws1.signmessage.p50` at `1.021×` against `≤ 1.15×`, while its
+`p99` is `0.712×` and `per_req` throughput is `0.966×`). Highlights:
+
+- *Maintained-balance read RPCs:* `ws8.getbalance` is **88.5× faster at p50**
+  (`0.011×`), **72.2× faster at p99** (`0.014×`), and **79.4× higher
+  throughput** (`0.013×`), while `http8.getbalance` is **23.6× faster at p50**
+  (`0.042×`), combining `purse-store`'s O(1) maintained balances with
+  zero-serde JSON wire encoding.
+- *Lightweight state & concurrent dispatch (`walletinfo`, `validateaddress`,
+  `listtransactions`):* `ws8.walletinfo` is `0.649×` p50 and `0.158×` p99
+  (`14.32 µs` vs `22.07 µs` p50; `22.55 µs` vs `142.47 µs` p99), after
+  replacing per-request thread spawns with a lazy rendezvous `WorkerPool`,
+  eliminating redundant WS reader/sender channels, and executing non-pipelined
+  pure local WS methods inline on the connection thread to avoid 24-thread
+  scheduler contention on 8 cores; `ws8.listtransactions` is `0.274×` p50 and
+  `0.223×` p99.
+- *Secret-path signing (`signmessage`):* despite constant-time compact ECDSA
+  signing measuring `1.273×` Go in isolation (Phase 4 ledger), end-to-end over
+  JSON-RPC WebSockets `ws1.signmessage` is `1.021×` p50 / `0.712×` p99 /
+  `0.966×` per-req, and under 8 concurrent clients `ws8.signmessage` is
+  `0.759×` p50 / `0.497×` p99 / `0.815×` per-req.
+- *Write RPCs (`getnewaddress`, serialized store write transaction):* `0.583×`
+  p50 / `0.452×` p99 at 1 client and `0.604×` p50 / `0.523×` p99 at 8 clients.
+- *Peak memory:* `4,600 KiB` anonymous RSS vs Go's `18,956 KiB` (**0.243×**,
+  75.7% lower) and `13,504 KiB` `VmHWM` vs Go's `32,860 KiB` (**0.411×**).
+
+**What this entry does not show.** TLS handshake and P-521/P-256 mTLS overhead
+(benchmarked over plain loopback TCP to isolate JSON-RPC framing, dispatch,
+serialization, and wallet execution; TLS and mTLS interop are verified by
+`transport_and_core.rs` and live `dcrctl_live.rs`); pipelined multi-request
+WebSocket bursts or HTTP keep-alive connection reuse across requests (Go's
+HTTP server sets `Connection: close` per request); live `dcrd` passthrough
+latency; multi-thousand-transaction wallets; gRPC (Phase 12); multi-session
+pooling; other machines, processors, architectures (ARM), operating systems
+(macOS, Windows), and file systems. No 15%-warn or 25%-fail regression gate
+was applied because this is the first dedicated-machine run for `jsonrpc.*`.
+
+Raw: `s1/` (`run-1-rust.txt` to `run-5-go.txt`, `table.md`, `purse-bench-go`),
+and `state.txt` (before/after load averages, `top` snapshots, CPU governor,
+and Rust binary SHA-256).

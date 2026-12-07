@@ -1182,6 +1182,34 @@ fn handle_ws_route(
                     break;
                 }
 
+                // Fast local non-network RPCs with no pipelined next frame
+                // buffered run directly on the connection thread to avoid an
+                // unnecessary worker-thread context switch; blocking, network,
+                // passthrough, and pipelined RPCs always run on `srv.workers`.
+                if !reader.has_buffered_bytes() && is_fast_local_ws_method(srv, &req.method) {
+                    let outcome = dispatch_method(srv, &session_ctx, &req);
+                    let mresp = match &outcome {
+                        Ok(res_json) => {
+                            marshal_rpc_response(&req.jsonrpc, &req.id, Some(res_json), None)
+                        }
+                        Err(rpc_err) => {
+                            marshal_rpc_response(&req.jsonrpc, &req.id, None, Some(rpc_err))
+                        }
+                    };
+                    if let Ok(resp) = mresp
+                        && !send_text(
+                            &writer,
+                            &write_failed,
+                            &session_cancel,
+                            &closer,
+                            resp.as_bytes(),
+                        )
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
                 // Execute handler on the server worker pool (falling back to
                 // inline on this thread if OS refuses threads per ADR-0008 item 3).
                 struct WsJob {
@@ -1250,6 +1278,61 @@ fn handle_ws_route(
         let _ = ws_write_close(&mut guard, WS_WRITE_DEADLINE);
     }
     closer.close();
+}
+
+/// Returns `true` for pure local wallet/query/signing RPCs that perform no
+/// external network I/O and no long-running rescans, so non-pipelined
+/// WebSocket requests can execute directly on the connection thread without an
+/// extra worker-thread wakeup.
+fn is_fast_local_ws_method(srv: &ServerInner, method: &str) -> bool {
+    match method {
+        "walletinfo" => srv.wallet_source.backend_kind() != BackendKind::DcrdRpc,
+        "accountaddressindex"
+        | "accountunlocked"
+        | "auditreuse"
+        | "disapprovepercent"
+        | "dumpprivkey"
+        | "getaccount"
+        | "getaccountaddress"
+        | "getaddressesbyaccount"
+        | "getbalance"
+        | "getbestblock"
+        | "getbestblockhash"
+        | "getblockcount"
+        | "getblockhash"
+        | "getcoinjoinsbyacct"
+        | "getcurrentnet"
+        | "getmasterpubkey"
+        | "getmultisigoutinfo"
+        | "getnewaddress"
+        | "getrawchangeaddress"
+        | "getreceivedbyaccount"
+        | "getreceivedbyaddress"
+        | "getstakeinfo"
+        | "gettickets"
+        | "gettransaction"
+        | "getunconfirmedbalance"
+        | "getvotechoices"
+        | "getwalletfee"
+        | "listaccounts"
+        | "listalltransactions"
+        | "listlockunspent"
+        | "listreceivedbyaccount"
+        | "listreceivedbyaddress"
+        | "listsinceblock"
+        | "listtransactions"
+        | "listunspent"
+        | "signmessage"
+        | "syncstatus"
+        | "ticketinfo"
+        | "treasurypolicy"
+        | "tspendpolicy"
+        | "validateaddress"
+        | "verifymessage"
+        | "walletislocked"
+        | "walletlock" => true,
+        _ => false,
+    }
 }
 
 fn check_ws_authenticate(srv: &ServerInner, req: &RawRequest) -> bool {

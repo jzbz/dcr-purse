@@ -1066,6 +1066,7 @@ dependencies = [
  "dcroxide-certgen",
  "dcroxide-chaincfg",
  "dcroxide-chainhash",
+ "dcroxide-crypto",
  "dcroxide-dcrjson",
  "dcroxide-gcs",
  "dcroxide-gotls",
@@ -1083,12 +1084,15 @@ dependencies = [
  "purse-snacl",
  "purse-store",
  "purse-testutil",
+ "purse-txauthor",
+ "purse-txrules",
  "purse-udb",
  "purse-wallet",
  "purse-wsrpc",
  "rustls",
  "sha1",
  "sha2",
+ "zeroize",
 ]
 
 [[package]]

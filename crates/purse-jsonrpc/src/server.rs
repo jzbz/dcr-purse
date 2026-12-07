@@ -31,6 +31,16 @@ use crate::errors::{
     PassthroughError, convert_any_error, err_rpc_client_not_connected, err_unimplemented,
     err_unloaded_wallet, rpc_error,
 };
+use crate::handlers_mutate_wallet::{
+    handle_abandon_transaction, handle_account_sync_address_index, handle_add_transaction,
+    handle_create_new_account, handle_discover_usage, handle_dump_priv_key, handle_get_new_address,
+    handle_get_raw_change_address, handle_import_cfilters_v2, handle_import_priv_key,
+    handle_import_pub_key, handle_import_script, handle_import_xpub, handle_lock_account,
+    handle_lock_unspent, handle_rename_account, handle_rescan_wallet,
+    handle_set_account_passphrase, handle_set_disapprove_percent, handle_set_treasury_policy,
+    handle_set_tspend_policy, handle_set_tx_fee, handle_set_vote_choice, handle_unlock_account,
+    handle_wallet_passphrase_change, handle_wallet_pub_passphrase_change,
+};
 use crate::handlers_read_chain_stake::{
     handle_disapprove_percent, handle_get_best_block, handle_get_best_block_hash, handle_get_block,
     handle_get_block_count, handle_get_block_hash, handle_get_block_header, handle_get_cfilter_v2,
@@ -48,6 +58,16 @@ use crate::handlers_read_wallet::{
     handle_list_all_transactions, handle_list_lock_unspent, handle_list_received_by_account,
     handle_list_received_by_address, handle_list_since_block, handle_list_transactions,
     handle_list_unspent, handle_validate_address, handle_verify_message,
+};
+use crate::handlers_tx_sign_send::{
+    handle_add_multisig_address, handle_consolidate, handle_create_multisig,
+    handle_create_raw_transaction, handle_create_signature, handle_fund_raw_transaction,
+    handle_mix_account, handle_mix_output, handle_process_unmanaged_ticket, handle_purchase_ticket,
+    handle_redeem_multisig_out, handle_redeem_multisig_outs, handle_send_from,
+    handle_send_from_treasury, handle_send_many, handle_send_raw_transaction,
+    handle_send_to_address, handle_send_to_multisig, handle_send_to_treasury, handle_sign_message,
+    handle_sign_raw_transaction, handle_sign_raw_transactions, handle_spend_outputs,
+    handle_sweep_account,
 };
 use crate::help::HelpCache;
 use crate::json_wire::{
@@ -413,12 +433,12 @@ impl WaitGroup {
         }
     }
 
-    fn add(&self, n: usize) {
+    pub(crate) fn add(&self, n: usize) {
         let mut c = self.count.lock().unwrap_or_else(PoisonError::into_inner);
         *c += n;
     }
 
-    fn done(&self) {
+    pub(crate) fn done(&self) {
         let mut c = self.count.lock().unwrap_or_else(PoisonError::into_inner);
         *c = c.saturating_sub(1);
         if *c == 0 {
@@ -442,7 +462,7 @@ impl Drop for ActiveGuard<'_> {
     }
 }
 
-struct WgGuard(Arc<WaitGroup>);
+pub(crate) struct WgGuard(pub(crate) Arc<WaitGroup>);
 
 impl Drop for WgGuard {
     fn drop(&mut self) {
@@ -463,7 +483,14 @@ pub(crate) struct ServerInner {
     pub(crate) wallet_source: Arc<dyn WalletSource>,
     pub(crate) active_net: Params,
     pub(crate) version: VersionInfo,
+    pub(crate) mixing_enabled: bool,
+    pub(crate) mix_account: String,
+    pub(crate) mix_branch: u32,
+    pub(crate) mix_change_account: String,
+    pub(crate) ticket_split_account: String,
     pub(crate) vsp_host: String,
+    #[allow(dead_code)]
+    pub(crate) vsp_pubkey: String,
     pub(crate) loggers: Option<Arc<dyn Loggers>>,
     pub(crate) backup_mu: Mutex<()>,
     pub(crate) base_ctx: Ctx,
@@ -563,7 +590,13 @@ impl Server {
             wallet_source,
             active_net: cfg.active_net,
             version: cfg.version,
+            mixing_enabled: cfg.mixing_enabled,
+            mix_account: cfg.mix_account,
+            mix_branch: cfg.mix_branch,
+            mix_change_account: cfg.mix_change_account,
+            ticket_split_account: cfg.ticket_split_account,
             vsp_host: cfg.vsp_host,
+            vsp_pubkey: cfg.vsp_pubkey,
             loggers: cfg.loggers,
             backup_mu: Mutex::new(()),
             base_ctx,
@@ -1330,7 +1363,61 @@ pub(crate) fn dispatch_method(
         "validatepredcp0005cf" => handle_validate_pre_dcp0005_cf(srv, ctx, &cmd.fields),
         "walletinfo" => handle_wallet_info(srv, ctx, &cmd.fields),
 
-        // Remaining mutation/signing/sending handlers are filled in by Phase 7 slice P4.
+        // Wallet mutation, account, import, sync, lock & policy handlers (P4)
+        "abandontransaction" => handle_abandon_transaction(srv, ctx, &cmd.fields),
+        "accountsyncaddressindex" => handle_account_sync_address_index(srv, ctx, &cmd.fields),
+        "addtransaction" => handle_add_transaction(srv, ctx, &cmd.fields),
+        "createnewaccount" => handle_create_new_account(srv, ctx, &cmd.fields),
+        "discoverusage" => handle_discover_usage(srv, ctx, &cmd.fields),
+        "dumpprivkey" => handle_dump_priv_key(srv, ctx, &cmd.fields),
+        "getnewaddress" => handle_get_new_address(srv, ctx, &cmd.fields),
+        "getrawchangeaddress" => handle_get_raw_change_address(srv, ctx, &cmd.fields),
+        "importcfiltersv2" => handle_import_cfilters_v2(srv, ctx, &cmd.fields),
+        "importprivkey" => handle_import_priv_key(srv, ctx, &cmd.fields),
+        "importpubkey" => handle_import_pub_key(srv, ctx, &cmd.fields),
+        "importscript" => handle_import_script(srv, ctx, &cmd.fields),
+        "importxpub" => handle_import_xpub(srv, ctx, &cmd.fields),
+        "lockaccount" => handle_lock_account(srv, ctx, &cmd.fields),
+        "lockunspent" => handle_lock_unspent(srv, ctx, &cmd.fields),
+        "renameaccount" => handle_rename_account(srv, ctx, &cmd.fields),
+        "rescanwallet" => handle_rescan_wallet(srv, ctx, &cmd.fields),
+        "setaccountpassphrase" => handle_set_account_passphrase(srv, ctx, &cmd.fields),
+        "setdisapprovepercent" => handle_set_disapprove_percent(srv, ctx, &cmd.fields),
+        "settreasurypolicy" => handle_set_treasury_policy(srv, ctx, &cmd.fields),
+        "settspendpolicy" => handle_set_tspend_policy(srv, ctx, &cmd.fields),
+        "settxfee" => handle_set_tx_fee(srv, ctx, &cmd.fields),
+        "setvotechoice" => handle_set_vote_choice(srv, ctx, &cmd.fields),
+        "unlockaccount" => handle_unlock_account(srv, ctx, &cmd.fields),
+        "walletpassphrasechange" => handle_wallet_passphrase_change(srv, ctx, &cmd.fields),
+        "walletpubpassphrasechange" => handle_wallet_pub_passphrase_change(srv, ctx, &cmd.fields),
+
+        // Transaction, signing, sending, multisig, treasury, sweep & deferred handlers (P4)
+        "addmultisigaddress" => handle_add_multisig_address(srv, ctx, &cmd.fields),
+        "consolidate" => handle_consolidate(srv, ctx, &cmd.fields),
+        "createmultisig" => handle_create_multisig(srv, ctx, &cmd.fields),
+        "createrawtransaction" => handle_create_raw_transaction(srv, ctx, &cmd.fields),
+        "createsignature" => handle_create_signature(srv, ctx, &cmd.fields),
+        "fundrawtransaction" => handle_fund_raw_transaction(srv, ctx, &cmd.fields),
+        "mixaccount" => handle_mix_account(srv, ctx, &cmd.fields),
+        "mixoutput" => handle_mix_output(srv, ctx, &cmd.fields),
+        "processunmanagedticket" => handle_process_unmanaged_ticket(srv, ctx, &cmd.fields),
+        "purchaseticket" => handle_purchase_ticket(srv, ctx, &cmd.fields),
+        "redeemmultisigout" => handle_redeem_multisig_out(srv, ctx, &cmd.fields),
+        "redeemmultisigouts" => handle_redeem_multisig_outs(srv, ctx, &cmd.fields),
+        "sendfrom" => handle_send_from(srv, ctx, &cmd.fields),
+        "sendfromtreasury" => handle_send_from_treasury(srv, ctx, &cmd.fields),
+        "sendmany" => handle_send_many(srv, ctx, &cmd.fields),
+        "sendrawtransaction" => handle_send_raw_transaction(srv, ctx, &cmd.fields),
+        "sendtoaddress" => handle_send_to_address(srv, ctx, &cmd.fields),
+        "sendtomultisig" => handle_send_to_multisig(srv, ctx, &cmd.fields),
+        "sendtotreasury" => handle_send_to_treasury(srv, ctx, &cmd.fields),
+        "signmessage" => handle_sign_message(srv, ctx, &cmd.fields),
+        "signrawtransaction" => handle_sign_raw_transaction(srv, ctx, &cmd.fields),
+        "signrawtransactions" => handle_sign_raw_transactions(srv, ctx, &cmd.fields),
+        "spendoutputs" => handle_spend_outputs(srv, ctx, &cmd.fields),
+        "sweepaccount" => handle_sweep_account(srv, ctx, &cmd.fields),
+
+        // Unreachable for registered wallet methods; kept as defensive fallback.
         _ => Err(err_unimplemented()),
     }
 }

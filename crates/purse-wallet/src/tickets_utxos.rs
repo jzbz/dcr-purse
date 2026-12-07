@@ -955,4 +955,55 @@ impl Wallet {
         }
         Ok(String::from_utf8_lossy(&host).into_owned())
     }
+
+    /// Go's `FetchOutput` (`wallet/wallet.go:219-238`): returns the transaction
+    /// output at `outpoint` from the wallet's transaction store.
+    ///
+    /// Unlike Go (which slices `outTx.TxOut[outPoint.Index]` and panics on an
+    /// out-of-range index — spec 18 Q-B6 / ADR-0012 Rule 2), an out-of-range
+    /// index returns an `Invalid` error.
+    ///
+    /// # Errors
+    ///
+    /// Wrapped in `wallet.FetchOutput`: `Kind::NotExist` when the transaction
+    /// is not stored, `Kind::Invalid` when `outpoint.index` is out of range, or
+    /// any store error.
+    pub fn fetch_output(&self, outpoint: &OutPoint) -> Result<dcroxide_wire::TxOut, AnyError> {
+        const OP: Op = Op::new("wallet.FetchOutput");
+        self.store()
+            .view(|tx| -> Result<dcroxide_wire::TxOut, AnyError> {
+                let mut r = tx;
+                let out_tx = self.tx_store().tx(&mut r, &Hash32(outpoint.hash.0))?;
+                let idx = usize::try_from(outpoint.index).unwrap_or(usize::MAX);
+                out_tx.tx_out.get(idx).cloned().ok_or_else(|| {
+                    e!(
+                        Kind::Invalid,
+                        format!(
+                            "output index {} out of range for transaction {}",
+                            outpoint.index, outpoint.hash
+                        )
+                    )
+                    .into()
+                })
+            })
+            .map_err(wrap(OP))
+    }
+
+    /// Go's `UnstableAPI(w).UnspentMultisigCreditsForAddress`: returns all
+    /// multisig credits stored for P2SH address `addr` (reproducing `QK-0054`
+    /// per Phase 7 OQ7 (a)).
+    ///
+    /// # Errors
+    ///
+    /// Propagates `purse_udb::TxStore::unspent_multisig_credits_for_address`.
+    pub fn unspent_multisig_credits_for_address(
+        &self,
+        addr: &dcroxide_txscript::stdaddr::Address,
+    ) -> Result<Vec<purse_udb::txstore::MultisigCredit>, AnyError> {
+        self.store().view(|tx| -> Result<_, AnyError> {
+            let mut r = tx;
+            self.tx_store()
+                .unspent_multisig_credits_for_address(&mut r, addr)
+        })
+    }
 }

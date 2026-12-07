@@ -12,8 +12,10 @@ pub mod errors;
 pub mod json_wire;
 pub mod server;
 
+mod handlers_mutate_wallet;
 mod handlers_read_chain_stake;
 mod handlers_read_wallet;
+mod handlers_tx_sign_send;
 mod help;
 mod helpers;
 mod transport;

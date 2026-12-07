@@ -12,6 +12,7 @@ repository.workspace = true
 crossbeam-channel.workspace = true
 dcroxide-chaincfg.workspace = true
 dcroxide-chainhash.workspace = true
+dcroxide-crypto.workspace = true
 dcroxide-dcrjson.workspace = true
 dcroxide-gotls.workspace = true
 dcroxide-rpctypes.workspace = true
@@ -26,11 +27,14 @@ purse-errors.workspace = true
 purse-hdkeychain = { path = "../purse-hdkeychain" }
 purse-rpctypes = { path = "../purse-rpctypes" }
 purse-store = { path = "../purse-store" }
+purse-txauthor.workspace = true
+purse-txrules.workspace = true
 purse-udb = { path = "../purse-udb" }
 purse-wallet = { path = "../purse-wallet" }
 rustls.workspace = true
 sha1.workspace = true
 sha2 = { version = "0.11.1", default-features = false }
+zeroize.workspace = true
 
 [dev-dependencies]
 dcroxide-certgen.workspace = true

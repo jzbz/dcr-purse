@@ -6,6 +6,7 @@
 
 use std::str::FromStr;
 use std::sync::Arc;
+use std::thread;
 
 use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
@@ -23,16 +24,22 @@ use dcroxide_txscript::stdaddr::{
     self, Address, decode_address as stdaddr_decode, new_address_pub_key_ecdsa_secp256k1_v0_raw,
 };
 use dcroxide_txscript::stdscript::{self, determine_required_sigs, extract_addrs};
-use dcroxide_wire::{BlockHeader, MsgTx};
+use dcroxide_wire::{BlockHeader, Cursor, MsgTx, OutPoint, TxOut};
 use purse_ctx::Ctx;
 use purse_dcrutil::Amount;
-use purse_errors::{AnyError, e};
+use purse_errors::{AnyError, Kind, e};
 use purse_rpctypes::results::list_transactions_result;
-use purse_wallet::{ListTransactionsResult, LiveTicketQuerier, PreciseStakeQuerier};
+use purse_txauthor::ChangeSource;
+use purse_wallet::{
+    ListTransactionsResult, LiveTicketQuerier, NetworkBackend, PreciseStakeQuerier, Wallet,
+};
 
-use crate::errors::{err_unloaded_wallet, rpc_error};
+use crate::errors::{
+    convert_any_error, err_address_not_in_wallet, err_need_positive_amount, err_unloaded_wallet,
+    rpc_error,
+};
 use crate::json_wire::encode_json_string;
-use crate::server::{PassthroughCaller, ServerInner};
+use crate::server::{PassthroughCaller, ServerInner, WgGuard};
 
 /// Go's `sstxCommitmentString` (`internal/rpc/jsonrpc/methods.go:82`).
 pub const SSTX_COMMITMENT_STRING: &str = "sstxcommitment";
@@ -183,6 +190,95 @@ pub fn opt_str_slice(fields: &[GoValue], idx: usize) -> Result<Option<Vec<String
             format!("invalid string array parameter at index {idx}"),
         )),
     }
+}
+
+pub fn req_f64(fields: &[GoValue], idx: usize) -> Result<f64, RPCError> {
+    match fields.get(idx) {
+        Some(GoValue::Float64(v)) => Ok(*v),
+        Some(GoValue::Float32(v)) => Ok(f64::from(*v)),
+        Some(GoValue::Int(v)) => Ok(*v as f64),
+        Some(GoValue::Uint(v)) => Ok(*v as f64),
+        _ => Err(rpc_error(
+            codes::INVALID_PARAMETER,
+            format!("missing float parameter at index {idx}"),
+        )),
+    }
+}
+
+pub fn opt_f64(fields: &[GoValue], idx: usize) -> Option<f64> {
+    match fields.get(idx) {
+        Some(GoValue::Float64(v)) => Some(*v),
+        Some(GoValue::Float32(v)) => Some(f64::from(*v)),
+        Some(GoValue::Int(v)) => Some(*v as f64),
+        Some(GoValue::Uint(v)) => Some(*v as f64),
+        _ => None,
+    }
+}
+
+pub fn opt_u32(fields: &[GoValue], idx: usize) -> Option<u32> {
+    match fields.get(idx) {
+        Some(GoValue::Uint(n)) => u32::try_from(*n).ok(),
+        Some(GoValue::Int(n)) => u32::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+pub fn req_map_f64(fields: &[GoValue], idx: usize) -> Result<Vec<(String, f64)>, RPCError> {
+    match fields.get(idx) {
+        Some(GoValue::Map(entries)) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                let amt = match v {
+                    GoValue::Float64(n) => *n,
+                    GoValue::Float32(n) => f64::from(*n),
+                    GoValue::Int(n) => *n as f64,
+                    GoValue::Uint(n) => *n as f64,
+                    _ => {
+                        return Err(rpc_error(
+                            codes::INVALID_PARAMETER,
+                            format!("expected numeric amount for key {k:?}"),
+                        ));
+                    }
+                };
+                out.push((k.clone(), amt));
+            }
+            Ok(out)
+        }
+        Some(GoValue::Null) => Ok(Vec::new()),
+        _ => Err(rpc_error(
+            codes::INVALID_PARAMETER,
+            format!("missing map parameter at index {idx}"),
+        )),
+    }
+}
+
+pub fn req_struct_slice(fields: &[GoValue], idx: usize) -> Result<&[GoValue], RPCError> {
+    match fields.get(idx) {
+        Some(GoValue::Array(items)) => Ok(items.as_slice()),
+        Some(GoValue::Null) => Ok(&[]),
+        _ => Err(rpc_error(
+            codes::INVALID_PARAMETER,
+            format!("missing array parameter at index {idx}"),
+        )),
+    }
+}
+
+pub fn opt_struct_slice(fields: &[GoValue], idx: usize) -> Option<&[GoValue]> {
+    match fields.get(idx) {
+        Some(GoValue::Array(items)) => Some(items.as_slice()),
+        _ => None,
+    }
+}
+
+pub fn opt_struct(fields: &[GoValue], idx: usize) -> Option<&[GoValue]> {
+    match fields.get(idx) {
+        Some(GoValue::Struct(inner)) => Some(inner.as_slice()),
+        _ => None,
+    }
+}
+
+pub fn is_nil_or_empty(s: Option<&str>) -> bool {
+    s.is_none_or(str::is_empty)
 }
 
 // -----------------------------------------------------------------------------
@@ -759,4 +855,219 @@ pub fn p2pkh_address_from_pubkey(pubkey: &[u8], params: &Params) -> Result<Addre
     let pkh = stdaddr::hash160(pubkey);
     stdaddr::new_address_pub_key_hash_ecdsa_secp256k1_v0(&pkh, params)
         .map_err(|err| rpc_error(codes::WALLET, err.to_string()))
+}
+
+// -----------------------------------------------------------------------------
+// P4 mutation, signing, sending, multisig & treasury helpers
+// -----------------------------------------------------------------------------
+
+/// Go's `decodeHexStr` (`methods.go:5823-5832`): prepends `'0'` if odd length.
+pub fn decode_hex_str(hex_str: &str) -> Result<Vec<u8>, RPCError> {
+    let padded;
+    let s = if !hex_str.len().is_multiple_of(2) {
+        padded = format!("0{hex_str}");
+        padded.as_str()
+    } else {
+        hex_str
+    };
+    hex_decode(s).map_err(|err| {
+        rpc_error(
+            codes::DECODE_HEX_STRING,
+            format!("hex string decode failed: {err}"),
+        )
+    })
+}
+
+/// Standard base64 encoder matching Go's `base64.StdEncoding.EncodeToString`.
+pub fn encode_base64_std(input: &[u8]) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for chunk in chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(B64[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64[((n >> 12) & 0x3f) as usize] as char);
+        out.push(B64[((n >> 6) & 0x3f) as usize] as char);
+        out.push(B64[(n & 0x3f) as usize] as char);
+    }
+    match rem {
+        [a] => {
+            let n = u32::from(*a) << 16;
+            out.push(B64[((n >> 18) & 0x3f) as usize] as char);
+            out.push(B64[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            out.push(B64[((n >> 18) & 0x3f) as usize] as char);
+            out.push(B64[((n >> 12) & 0x3f) as usize] as char);
+            out.push(B64[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Go's `decodeStakeAddress` (`methods.go:1853-1863`).
+pub fn decode_stake_address(s: &str, params: &Params) -> Result<Address, RPCError> {
+    let addr = decode_address(s, params)?;
+    if addr.pay_from_treasury_script().is_some() {
+        return Ok(addr);
+    }
+    Err(rpc_error(
+        codes::INVALID_ADDRESS_OR_KEY,
+        format!("invalid stake address {}", gojson::go_quote(s)),
+    ))
+}
+
+/// Go's `walletPubKeys` (`methods.go:393-426`).
+pub fn wallet_pub_keys(w: &Wallet, keys: &[String]) -> Result<Vec<Vec<u8>>, RPCError> {
+    let mut pub_keys = Vec::with_capacity(keys.len());
+    for key in keys {
+        let addr = decode_address(key, w.chain_params())?;
+        if let Some(pk) = secp256k1_pubkey_bytes(&addr) {
+            pub_keys.push(pk.to_vec());
+            continue;
+        }
+        let known = match w.known_address(&addr) {
+            Ok(ka) => ka,
+            Err(err) => {
+                if err.is_kind(Kind::NotExist) {
+                    return Err(err_address_not_in_wallet());
+                }
+                return Err(convert_any_error(&err));
+            }
+        };
+        if let Some(pk) = known.pub_key() {
+            pub_keys.push(pk.to_vec());
+        } else {
+            return Err(rpc_error(
+                codes::INVALID_ADDRESS_OR_KEY,
+                "address has no associated public key",
+            ));
+        }
+    }
+    Ok(pub_keys)
+}
+
+/// Go's `parseOutpoint` (`methods.go:5679-5696`).
+pub fn parse_outpoint(s: &str) -> Result<OutPoint, String> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 66 {
+        return Err("parseOutpoint: bad len".to_string());
+    }
+    if bytes[64] != b':' {
+        return Err("parseOutpoint: bad separator".to_string());
+    }
+    let hash_str =
+        std::str::from_utf8(&bytes[..64]).map_err(|err| format!("parseOutpoint: {err}"))?;
+    let hash = Hash::from_str(hash_str).map_err(|err| format!("parseOutpoint: {err}"))?;
+    let idx_str =
+        std::str::from_utf8(&bytes[65..]).map_err(|err| format!("parseOutpoint: {err}"))?;
+    let index: u32 = idx_str
+        .parse()
+        .map_err(|err| format!("parseOutpoint: {err}"))?;
+    Ok(OutPoint {
+        hash,
+        index,
+        tree: 0,
+    })
+}
+
+/// Go's `makeOutputs` (`methods.go:3567-3587`).
+///
+/// Caller passes pairs in deterministic order (sorted by address per Phase 7 OQ8 (a)).
+pub fn make_outputs(pairs: &[(String, Amount)], params: &Params) -> Result<Vec<TxOut>, RPCError> {
+    let mut outputs = Vec::with_capacity(pairs.len());
+    for (addr_str, amt) in pairs {
+        if amt.0 < 0 {
+            return Err(err_need_positive_amount());
+        }
+        let addr = decode_address(addr_str, params)?;
+        let (vers, pk_script) = addr.payment_script();
+        outputs.push(TxOut {
+            value: amt.0,
+            version: vers,
+            pk_script,
+        });
+    }
+    Ok(outputs)
+}
+
+/// Go's `scriptChangeSource` (`methods.go:5207-5231`).
+pub struct ScriptChangeSource {
+    version: u16,
+    script: Vec<u8>,
+}
+
+impl ChangeSource for ScriptChangeSource {
+    fn script(&mut self) -> Result<(Vec<u8>, u16), AnyError> {
+        Ok((self.script.clone(), self.version))
+    }
+
+    fn script_size(&self) -> i64 {
+        self.script.len() as i64
+    }
+}
+
+/// Go's `makeScriptChangeSource` (`methods.go:5220-5231`).
+pub fn make_script_change_source(
+    address: &str,
+    params: &Params,
+) -> Result<ScriptChangeSource, RPCError> {
+    let dest =
+        stdaddr_decode(address, params).map_err(|err| rpc_error(codes::WALLET, err.to_string()))?;
+    let (version, script) = dest.payment_script();
+    Ok(ScriptChangeSource { version, script })
+}
+
+/// Decode a hex-encoded serialized `MsgTx`, returning `ErrRPCDeserialization`
+/// (`-22`) on hex or wire deserialization error (matching Go's
+/// `tx.Deserialize(hex.NewDecoder(strings.NewReader(s)))`).
+pub fn deserialize_tx_hex(hex_str: &str) -> Result<MsgTx, RPCError> {
+    let raw = hex_decode(hex_str).map_err(|err| rpc_error(codes::DESERIALIZATION, err))?;
+    let mut cur = Cursor::new(&raw);
+    MsgTx::decode(&mut cur).map_err(|err| rpc_error(codes::DESERIALIZATION, err.to_string()))
+}
+
+/// Serialize a `MsgTx` to lowercase hex.
+pub fn serialize_tx_hex(tx: &MsgTx) -> String {
+    hex_encode(&tx.serialize())
+}
+
+/// Parse a treasury/tspend policy string (`"abstain"|"invalid"|""`, `"yes"`, `"no"`).
+pub fn parse_treasury_policy(policy: &str) -> Result<u8, RPCError> {
+    match policy {
+        "abstain" | "invalid" | "" => Ok(dcroxide_stake::TREASURY_VOTE_INVALID),
+        "yes" => Ok(dcroxide_stake::TREASURY_VOTE_YES),
+        "no" => Ok(dcroxide_stake::TREASURY_VOTE_NO),
+        other => Err(rpc_error(
+            codes::INVALID_PARAMETER,
+            format!("unknown policy {}", gojson::go_quote(other)),
+        )),
+    }
+}
+
+/// Spawn a background rescan thread tracked by `srv.wg` using `srv.base_ctx`
+/// (matching Go `importprivkey`/`importpubkey`/`importscript` and ADR-0008).
+pub fn spawn_background_rescan(
+    srv: &ServerInner,
+    w: Arc<Wallet>,
+    n: Arc<dyn NetworkBackend>,
+    scan_from: i32,
+) {
+    srv.wg.add(1);
+    let wg = Arc::clone(&srv.wg);
+    let base_ctx = srv.base_ctx.clone();
+    let spawned = thread::Builder::new()
+        .name("jsonrpc-rescan".to_string())
+        .spawn(move || {
+            let _guard = WgGuard(wg);
+            let _ = w.rescan_from_height(&base_ctx, n.as_ref(), scan_from);
+        });
+    if spawned.is_err() {
+        srv.wg.done();
+    }
 }

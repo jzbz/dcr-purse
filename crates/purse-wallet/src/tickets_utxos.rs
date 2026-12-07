@@ -168,6 +168,14 @@ pub trait PreciseStakeQuerier: Send + Sync {
     fn mempool_ticket_count(&self, ctx: &Ctx) -> Result<u32, AnyError>;
 }
 
+/// Live ticket pool query hook for [`Wallet::live_ticket_hashes`] (Go's
+/// `wallet.LiveTicketQuerier`, `wallet/tickets.go:18-23`).
+pub trait LiveTicketQuerier: Send + Sync {
+    /// Returns a boolean per ticket hash indicating whether it is currently in
+    /// the consensus node's live ticket pool (`existslivetickets`).
+    fn exists_live_tickets(&self, ctx: &Ctx, tickets: &[Hash]) -> Result<Vec<bool>, AnyError>;
+}
+
 /// Single-threaded [`HeaderSource`] adapter over a [`TxStore`] read handle.
 pub(crate) struct StoreHeaderSource<'a, R: TxRead + ?Sized> {
     tx_store: &'a TxStore,
@@ -869,5 +877,82 @@ impl Wallet {
         let mut res = self.stake_info_inner(true).map_err(wrap(OP))?;
         res.all_mempool_tix = querier.mempool_ticket_count(ctx).map_err(wrap(OP))?;
         Ok(res)
+    }
+
+    /// Go's `LiveTicketHashes` (`wallet/tickets.go:28-93`): returns the hashes
+    /// of live (and optionally immature) tickets tracked by the wallet. When
+    /// `rpc` is `None` (SPV mode), possibly-live tickets cannot be evaluated
+    /// and only immature tickets (when `include_immature` is true) are returned.
+    ///
+    /// # Errors
+    ///
+    /// Wrapped in `wallet.LiveTicketHashes`.
+    pub fn live_ticket_hashes(
+        &self,
+        ctx: &Ctx,
+        rpc: Option<&dyn LiveTicketQuerier>,
+        include_immature: bool,
+    ) -> Result<Vec<Hash>, AnyError> {
+        const OP: Op = Op::new("wallet.LiveTicketHashes");
+        let mut ticket_hashes = Vec::new();
+        let mut maybe_live = Vec::new();
+
+        self.store()
+            .view(|tx| -> Result<(), AnyError> {
+                let mut r = tx;
+                let (_, tip_height) = self.tx_store().main_chain_tip(&mut r)?;
+                let tickets = self.tx_store().iterate_tickets(&mut r)?;
+                for ticket in &tickets {
+                    if ticket_expired(self.chain_params(), ticket.block.height, tip_height) {
+                        continue;
+                    }
+                    let hash = Hash(ticket.record.hash().0);
+                    if !ticket_matured(self.chain_params(), ticket.block.height, tip_height) {
+                        if include_immature {
+                            ticket_hashes.push(hash);
+                        }
+                        continue;
+                    }
+                    maybe_live.push(hash);
+                }
+                Ok(())
+            })
+            .map_err(wrap(OP))?;
+
+        let Some(rpc) = rpc else {
+            return Ok(ticket_hashes);
+        };
+        if maybe_live.is_empty() {
+            return Ok(ticket_hashes);
+        }
+
+        let live = rpc
+            .exists_live_tickets(ctx, &maybe_live)
+            .map_err(wrap(OP))?;
+        for (i, h) in maybe_live.into_iter().enumerate() {
+            if live.get(i).copied().unwrap_or(false) {
+                ticket_hashes.push(h);
+            }
+        }
+        Ok(ticket_hashes)
+    }
+
+    /// Go's `VSPHostForTicket` (`wallet/wallet.go:5670-5684`): returns the VSP
+    /// host string associated with `ticket_hash`, or `Kind::NotExist` when the
+    /// ticket has no recorded VSP host.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Kind::NotExist` if the ticket has no VSP record or empty host.
+    pub fn vsp_host_for_ticket(&self, ticket_hash: &Hash) -> Result<String, AnyError> {
+        let host = self.store().view(|tx| -> Result<Vec<u8>, AnyError> {
+            let mut r = tx;
+            let data = purse_udb::vsp::get_vsp_ticket(&mut r, &Hash32(ticket_hash.0))?;
+            Ok(data.host)
+        })?;
+        if host.is_empty() {
+            return Err(e!(Kind::NotExist).into());
+        }
+        Ok(String::from_utf8_lossy(&host).into_owned())
     }
 }

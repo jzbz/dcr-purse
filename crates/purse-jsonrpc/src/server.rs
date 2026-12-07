@@ -31,6 +31,24 @@ use crate::errors::{
     PassthroughError, convert_any_error, err_rpc_client_not_connected, err_unimplemented,
     err_unloaded_wallet, rpc_error,
 };
+use crate::handlers_read_chain_stake::{
+    handle_disapprove_percent, handle_get_best_block, handle_get_best_block_hash, handle_get_block,
+    handle_get_block_count, handle_get_block_hash, handle_get_block_header, handle_get_cfilter_v2,
+    handle_get_info, handle_get_peer_info, handle_get_stake_info, handle_get_tickets,
+    handle_get_tx_out, handle_get_vote_choices, handle_get_wallet_fee, handle_sync_status,
+    handle_ticket_info, handle_treasury_policy, handle_tspend_policy,
+    handle_validate_pre_dcp0005_cf, handle_wallet_info,
+};
+use crate::handlers_read_wallet::{
+    handle_account_address_index, handle_account_unlocked, handle_audit_reuse, handle_get_account,
+    handle_get_account_address, handle_get_addresses_by_account, handle_get_balance,
+    handle_get_coinjoins_by_acct, handle_get_master_pubkey, handle_get_multisig_out_info,
+    handle_get_received_by_account, handle_get_received_by_address, handle_get_transaction,
+    handle_get_unconfirmed_balance, handle_list_accounts, handle_list_address_transactions,
+    handle_list_all_transactions, handle_list_lock_unspent, handle_list_received_by_account,
+    handle_list_received_by_address, handle_list_since_block, handle_list_transactions,
+    handle_list_unspent, handle_validate_address, handle_verify_message,
+};
 use crate::help::HelpCache;
 use crate::json_wire::{
     RawRequest, encode_json_string, is_valid_rpc_id, marshal_bare_response, marshal_rpc_response,
@@ -86,6 +104,27 @@ pub enum BackendKind {
     Other,
 }
 
+/// Peer summary returned by SPV backends for `getpeerinfo` and `walletinfo`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpvPeerInfo {
+    /// Peer numeric identifier.
+    pub id: i32,
+    /// Remote peer address (`host:port`).
+    pub addr: String,
+    /// Local socket address (`host:port`).
+    pub addr_local: String,
+    /// Advertised service flags bitmask.
+    pub services: u64,
+    /// Negotiated protocol version.
+    pub version: u32,
+    /// Remote peer user agent string.
+    pub sub_ver: String,
+    /// Peer's advertised starting block height.
+    pub starting_height: i64,
+    /// Peer's current ban score.
+    pub ban_score: i32,
+}
+
 /// Loader/environment abstraction supplied to [`Server`], decoupling the
 /// JSON-RPC server from Phase 8's daemon loader while supporting dynamic
 /// wallet load/unload and backend attachment.
@@ -105,6 +144,12 @@ pub trait WalletSource: Send + Sync {
     /// Return the `dcrd` RPC passthrough caller when running in RPC sync mode.
     fn passthrough_caller(&self) -> Option<Arc<dyn PassthroughCaller>> {
         None
+    }
+
+    /// Return connected SPV peers when running in SPV mode (for `getpeerinfo`
+    /// and `walletinfo`).
+    fn spv_peers(&self) -> Vec<SpvPeerInfo> {
+        Vec::new()
     }
 
     /// Directory where ADR-0018 `backupwallet` writes snapshots
@@ -128,6 +173,7 @@ pub struct StaticWalletSource {
     wallet: Mutex<Option<Arc<Wallet>>>,
     passthrough: Mutex<Option<Arc<dyn PassthroughCaller>>>,
     backend_kind: Mutex<BackendKind>,
+    spv_peers: Mutex<Vec<SpvPeerInfo>>,
     backup_dir: Option<PathBuf>,
     fixed_time: Option<i64>,
 }
@@ -139,9 +185,23 @@ impl StaticWalletSource {
             wallet: Mutex::new(wallet),
             passthrough: Mutex::new(None),
             backend_kind: Mutex::new(BackendKind::None),
+            spv_peers: Mutex::new(Vec::new()),
             backup_dir: None,
             fixed_time: None,
         }
+    }
+
+    /// Configure SPV peers (and mark backend as [`BackendKind::Spv`]).
+    pub fn with_spv_peers(self, peers: Vec<SpvPeerInfo>) -> Self {
+        *self
+            .spv_peers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = peers;
+        *self
+            .backend_kind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = BackendKind::Spv;
+        self
     }
 
     /// Attach a `dcrd` passthrough caller (and mark backend as [`BackendKind::DcrdRpc`]).
@@ -201,6 +261,13 @@ impl WalletSource for StaticWalletSource {
 
     fn passthrough_caller(&self) -> Option<Arc<dyn PassthroughCaller>> {
         self.passthrough
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn spv_peers(&self) -> Vec<SpvPeerInfo> {
+        self.spv_peers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -396,6 +463,7 @@ pub(crate) struct ServerInner {
     pub(crate) wallet_source: Arc<dyn WalletSource>,
     pub(crate) active_net: Params,
     pub(crate) version: VersionInfo,
+    pub(crate) vsp_host: String,
     pub(crate) loggers: Option<Arc<dyn Loggers>>,
     pub(crate) backup_mu: Mutex<()>,
     pub(crate) base_ctx: Ctx,
@@ -495,6 +563,7 @@ impl Server {
             wallet_source,
             active_net: cfg.active_net,
             version: cfg.version,
+            vsp_host: cfg.vsp_host,
             loggers: cfg.loggers,
             backup_mu: Mutex::new(()),
             base_ctx,
@@ -1201,6 +1270,7 @@ pub(crate) fn dispatch_method(
         .map_err(|_| err_rpc_invalid_request())?;
 
     match req.method.as_str() {
+        // Core server & lifecycle handlers (P2)
         "help" => handle_help(srv, ctx, &cmd),
         "version" => handle_version(srv, ctx),
         "debuglevel" => handle_debug_level(srv, &cmd),
@@ -1209,7 +1279,58 @@ pub(crate) fn dispatch_method(
         "walletlock" => handle_wallet_lock(srv),
         "walletpassphrase" => handle_wallet_passphrase(srv, &cmd),
         "backupwallet" => handle_backup_wallet(srv, &cmd),
-        // Remaining wallet handlers are filled in by Phase 7 slices P3 and P4.
+
+        // Wallet read & query handlers (P3)
+        "accountaddressindex" => handle_account_address_index(srv, ctx, &cmd.fields),
+        "accountunlocked" => handle_account_unlocked(srv, ctx, &cmd.fields),
+        "auditreuse" => handle_audit_reuse(srv, ctx, &cmd.fields),
+        "getaccount" => handle_get_account(srv, ctx, &cmd.fields),
+        "getaccountaddress" => handle_get_account_address(srv, ctx, &cmd.fields),
+        "getaddressesbyaccount" => handle_get_addresses_by_account(srv, ctx, &cmd.fields),
+        "getbalance" => handle_get_balance(srv, ctx, &cmd.fields),
+        "getcoinjoinsbyacct" => handle_get_coinjoins_by_acct(srv, ctx, &cmd.fields),
+        "getmasterpubkey" => handle_get_master_pubkey(srv, ctx, &cmd.fields),
+        "getmultisigoutinfo" => handle_get_multisig_out_info(srv, ctx, &cmd.fields),
+        "getreceivedbyaccount" => handle_get_received_by_account(srv, ctx, &cmd.fields),
+        "getreceivedbyaddress" => handle_get_received_by_address(srv, ctx, &cmd.fields),
+        "gettransaction" => handle_get_transaction(srv, ctx, &cmd.fields),
+        "getunconfirmedbalance" => handle_get_unconfirmed_balance(srv, ctx, &cmd.fields),
+        "listaccounts" => handle_list_accounts(srv, ctx, &cmd.fields),
+        "listaddresstransactions" => handle_list_address_transactions(srv, ctx, &cmd.fields),
+        "listalltransactions" => handle_list_all_transactions(srv, ctx, &cmd.fields),
+        "listlockunspent" => handle_list_lock_unspent(srv, ctx, &cmd.fields),
+        "listreceivedbyaccount" => handle_list_received_by_account(srv, ctx, &cmd.fields),
+        "listreceivedbyaddress" => handle_list_received_by_address(srv, ctx, &cmd.fields),
+        "listsinceblock" => handle_list_since_block(srv, ctx, &cmd.fields),
+        "listtransactions" => handle_list_transactions(srv, ctx, &cmd.fields),
+        "listunspent" => handle_list_unspent(srv, ctx, &cmd.fields),
+        "validateaddress" => handle_validate_address(srv, ctx, &cmd.fields),
+        "verifymessage" => handle_verify_message(srv, ctx, &cmd.fields),
+
+        // Chain, status, staking & policy read handlers (P3)
+        "disapprovepercent" => handle_disapprove_percent(srv, ctx, &cmd.fields),
+        "getbestblock" => handle_get_best_block(srv, ctx, &cmd.fields),
+        "getbestblockhash" => handle_get_best_block_hash(srv, ctx, &cmd.fields),
+        "getblock" => handle_get_block(srv, ctx, &cmd.fields),
+        "getblockcount" => handle_get_block_count(srv, ctx, &cmd.fields),
+        "getblockhash" => handle_get_block_hash(srv, ctx, &cmd.fields),
+        "getblockheader" => handle_get_block_header(srv, ctx, &cmd.fields),
+        "getcfilterv2" => handle_get_cfilter_v2(srv, ctx, &cmd.fields),
+        "getinfo" => handle_get_info(srv, ctx, &cmd.fields),
+        "getpeerinfo" => handle_get_peer_info(srv, ctx, &cmd.fields),
+        "getstakeinfo" => handle_get_stake_info(srv, ctx, &cmd.fields),
+        "gettickets" => handle_get_tickets(srv, ctx, &cmd.fields),
+        "gettxout" => handle_get_tx_out(srv, ctx, &cmd.fields),
+        "getvotechoices" => handle_get_vote_choices(srv, ctx, &cmd.fields),
+        "getwalletfee" => handle_get_wallet_fee(srv, ctx, &cmd.fields),
+        "syncstatus" => handle_sync_status(srv, ctx, &cmd.fields),
+        "ticketinfo" => handle_ticket_info(srv, ctx, &cmd.fields),
+        "treasurypolicy" => handle_treasury_policy(srv, ctx, &cmd.fields),
+        "tspendpolicy" => handle_tspend_policy(srv, ctx, &cmd.fields),
+        "validatepredcp0005cf" => handle_validate_pre_dcp0005_cf(srv, ctx, &cmd.fields),
+        "walletinfo" => handle_wallet_info(srv, ctx, &cmd.fields),
+
+        // Remaining mutation/signing/sending handlers are filled in by Phase 7 slice P4.
         _ => Err(err_unimplemented()),
     }
 }

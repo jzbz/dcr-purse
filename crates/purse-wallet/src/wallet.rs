@@ -9,7 +9,7 @@
 //! (`wallet/wallet.go`, `wallet/network.go:58-80`).
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use dcroxide_chaincfg::Params;
@@ -133,6 +133,12 @@ pub struct Wallet {
     initial_height: i32,
     /// Go's `relayFee` under `relayFeeMu`.
     relay_fee: AtomicI64,
+    /// Go's `disapprovePercent` (`wallet/wallet.go:207-215`).
+    disapprove_percent: AtomicU32,
+    /// Go's `votingEnabled` (`wallet/wallet.go:241-246`).
+    voting_enabled: AtomicBool,
+    /// Go's `manualTickets` (`wallet/wallet.go:5334-5336`).
+    manual_tickets: AtomicBool,
     /// Go's `networkBackend` under `networkBackendMu`.
     network_backend: Mutex<Option<Arc<dyn NetworkBackend>>>,
     /// Go's `lockedOutpoints` under `lockedOutpointMu`: the key is the
@@ -408,6 +414,9 @@ impl Wallet {
             disable_coin_type_upgrades: cfg.disable_coin_type_upgrades,
             initial_height,
             relay_fee: AtomicI64::new(cfg.relay_fee.0),
+            disapprove_percent: AtomicU32::new(0),
+            voting_enabled: AtomicBool::new(false),
+            manual_tickets: AtomicBool::new(false),
             network_backend: Mutex::new(None),
             locked_outpoints: Mutex::new(HashSet::new()),
             recently_published: Mutex::new(HashSet::new()),
@@ -508,6 +517,36 @@ impl Wallet {
     /// Go's `AllowsHighFees` (`wallet/wallet.go:5094-5096`).
     pub fn allows_high_fees(&self) -> bool {
         self.allow_high_fees
+    }
+
+    /// Go's `DisapprovePercent` (`wallet/wallet.go:207-209`).
+    pub fn disapprove_percent(&self) -> u32 {
+        self.disapprove_percent.load(Ordering::SeqCst)
+    }
+
+    /// Go's `SetDisapprovePercent` (`wallet/wallet.go:213-215`).
+    pub fn set_disapprove_percent(&self, percent: u32) {
+        self.disapprove_percent.store(percent, Ordering::SeqCst);
+    }
+
+    /// Go's `VotingEnabled` (`wallet/wallet.go:241-246`).
+    pub fn voting_enabled(&self) -> bool {
+        self.voting_enabled.load(Ordering::SeqCst)
+    }
+
+    /// Enable or disable local voting mode (reported by `walletinfo`).
+    pub fn set_voting_enabled(&self, enabled: bool) {
+        self.voting_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Go's `ManualTickets` (`wallet/wallet.go:5334-5336`).
+    pub fn manual_tickets(&self) -> bool {
+        self.manual_tickets.load(Ordering::SeqCst)
+    }
+
+    /// Set whether manual ticket mode is enabled (reported by `walletinfo`).
+    pub fn set_manual_tickets(&self, manual: bool) {
+        self.manual_tickets.store(manual, Ordering::SeqCst);
     }
 
     fn backend_slot(&self) -> MutexGuard<'_, Option<Arc<dyn NetworkBackend>>> {

@@ -536,7 +536,7 @@ pub use policies::{TreasuryKeyPolicy, VoteBits, current_agendas, vote_version};
 pub use queries::{
     AccountTotalReceivedResult, Block, CreditCategory, ListTransactionsResult,
     ListTransactionsTxType, TransactionSummary, TransactionSummaryInput, TransactionSummaryOutput,
-    TransactionType, is_either_coinbase_tx, tx_transaction_type,
+    TransactionType, is_either_coinbase_tx, possible_coinjoin, tx_transaction_type,
 };
 pub use rescan::{MainChainFilter, RescanFilter, RescanProgress};
 pub use scripted::{FilterLoad, NOT_SCRIPTED_TEXT, ScriptedBackend, ScriptedError};
@@ -548,6 +548,7 @@ pub use sign::{
 };
 pub use split::{PurchaseTicketsRequest, needed_per_ticket};
 pub use tickets_utxos::{
-    ListUnspentResult, OutputInfo, PreciseStakeQuerier, StakeInfoData, TicketStatus, TicketSummary,
+    ListUnspentResult, LiveTicketQuerier, OutputInfo, PreciseStakeQuerier, StakeInfoData,
+    TicketStatus, TicketSummary,
 };
 pub use wallet::{Config, HeldOutpoints, LockedOutpoint, Wallet, create, create_watch_only};

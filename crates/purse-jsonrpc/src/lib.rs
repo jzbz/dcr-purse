@@ -12,7 +12,10 @@ pub mod errors;
 pub mod json_wire;
 pub mod server;
 
+mod handlers_read_chain_stake;
+mod handlers_read_wallet;
 mod help;
+mod helpers;
 mod transport;
 
 pub use auth::{AuthCheck, AuthConfig, TlsConfig};
@@ -20,6 +23,6 @@ pub use errors::{PassthroughError, convert_any_error, rpc_error};
 pub use json_wire::{RawRequest, marshal_bare_response, marshal_rpc_response, parse_raw_request};
 pub use server::{
     BackendKind, JSONRPC_SEMVER_MAJOR, JSONRPC_SEMVER_MINOR, JSONRPC_SEMVER_PATCH,
-    JSONRPC_SEMVER_STRING, Loggers, PassthroughCaller, Server, ServerConfig, StaticWalletSource,
-    VersionInfo, WalletSource,
+    JSONRPC_SEMVER_STRING, Loggers, PassthroughCaller, Server, ServerConfig, SpvPeerInfo,
+    StaticWalletSource, VersionInfo, WalletSource,
 };

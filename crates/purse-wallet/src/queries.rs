@@ -7,7 +7,7 @@
 //! aggregations (`wallet/wallet.go:2276-2817`, `:3248-3332`, `:4357-4568`;
 //! `wallet/notifications.go:59-181`, `:384-465`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
@@ -1015,4 +1015,101 @@ impl Wallet {
             })
             .map_err(wrap(OP))
     }
+
+    /// Go's `GetCoinjoinTxsSumbByAcct` (`wallet/wallet.go:5556-5609`): counts
+    /// mixed outputs matching the detected coinjoin denomination per wallet
+    /// account across all main-chain regular transactions.
+    ///
+    /// # Errors
+    ///
+    /// Wrapped in `wallet.GetCoinjoinTxsSumbByAcct`.
+    pub fn get_coinjoin_txs_sum_by_acct(&self) -> Result<BTreeMap<u32, usize>, AnyError> {
+        const OP: Op = Op::new("wallet.GetCoinjoinTxsSumbByAcct");
+        let mut sums: BTreeMap<u32, usize> = BTreeMap::new();
+        self.store()
+            .view(|tx| -> Result<(), AnyError> {
+                let mut r = tx;
+                let (_, tip_height) = self.tx_store().main_chain_tip(&mut r)?;
+                let mut mix_addrs: Vec<Address> = Vec::new();
+                self.tx_store()
+                    .range_transactions(&mut r, 0, tip_height, |details| {
+                        for detail in details {
+                            if detail.record.tx_type() != TxType::Regular {
+                                continue;
+                            }
+                            let msg_tx = detail.record.msg_tx();
+                            let (is_mix, mix_denom, _) = possible_coinjoin(msg_tx);
+                            if !is_mix {
+                                continue;
+                            }
+                            for output in &msg_tx.tx_out {
+                                if output.value != mix_denom {
+                                    continue;
+                                }
+                                let (_, addrs) = stdscript::extract_addrs(
+                                    output.version,
+                                    &output.pk_script,
+                                    self.chain_params(),
+                                );
+                                if addrs.len() == 1 {
+                                    mix_addrs.push(addrs[0].clone());
+                                }
+                            }
+                        }
+                        Ok(false)
+                    })?;
+                for addr in &mix_addrs {
+                    if let Ok(acct) = self.manager().addr_account(&mut r, addr) {
+                        let e = sums.entry(acct).or_insert(0);
+                        *e = e.saturating_add(1);
+                    }
+                }
+                Ok(())
+            })
+            .map_err(wrap(OP))?;
+        Ok(sums)
+    }
+}
+
+/// Go's `PossibleCoinJoin` (`wallet/mixing.go:517-557`): heuristically checks
+/// whether `tx` looks like a CoinJoin mix transaction, returning
+/// `(is_mix, mix_denom, mix_count)`.
+pub fn possible_coinjoin(tx: &MsgTx) -> (bool, i64, u32) {
+    let number_of_outputs = tx.tx_out.len();
+    let number_of_inputs = tx.tx_in.len();
+    if number_of_outputs < 3 || number_of_inputs < 3 {
+        return (false, 0, 0);
+    }
+
+    let mut mixed_outs: HashMap<i64, u32> = HashMap::new();
+    let mut scripts: HashSet<&[u8]> = HashSet::with_capacity(number_of_outputs);
+    for o in &tx.tx_out {
+        if !scripts.insert(o.pk_script.as_slice()) {
+            return (false, 0, 0);
+        }
+        if o.value == 0 {
+            continue;
+        }
+        let e = mixed_outs.entry(o.value).or_insert(0);
+        *e = e.saturating_add(1);
+    }
+
+    let mut mix_denom: i64 = 0;
+    let mut mix_count: u32 = 0;
+    for (val, count) in mixed_outs {
+        if count < 3 {
+            continue;
+        }
+        if val > mix_denom {
+            mix_denom = val;
+            mix_count = count;
+        }
+        let outputs_with_not_same_amount = (number_of_outputs as u32).saturating_sub(count);
+        if outputs_with_not_same_amount > number_of_inputs as u32 {
+            return (false, 0, 0);
+        }
+    }
+
+    let is_mix = mix_count >= (number_of_outputs / 2) as u32;
+    (is_mix, mix_denom, mix_count)
 }

@@ -15,11 +15,18 @@ dcroxide-chainhash.workspace = true
 dcroxide-dcrjson.workspace = true
 dcroxide-gotls.workspace = true
 dcroxide-rpctypes.workspace = true
+dcroxide-stake.workspace = true
+dcroxide-standalone.workspace = true
 dcroxide-tlscrypto.workspace = true
+dcroxide-txscript.workspace = true
+dcroxide-wire.workspace = true
 purse-ctx.workspace = true
+purse-dcrutil.workspace = true
 purse-errors.workspace = true
+purse-hdkeychain = { path = "../purse-hdkeychain" }
 purse-rpctypes = { path = "../purse-rpctypes" }
 purse-store = { path = "../purse-store" }
+purse-udb = { path = "../purse-udb" }
 purse-wallet = { path = "../purse-wallet" }
 rustls.workspace = true
 sha1.workspace = true
@@ -27,9 +34,9 @@ sha2 = { version = "0.11.1", default-features = false }
 
 [dev-dependencies]
 dcroxide-certgen.workspace = true
+dcroxide-gcs.workspace = true
 purse-snacl = { path = "../purse-snacl" }
 purse-testutil.workspace = true
-purse-udb = { path = "../purse-udb" }
 purse-wsrpc.workspace = true
 
 [lints]

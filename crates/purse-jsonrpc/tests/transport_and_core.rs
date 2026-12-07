@@ -965,3 +965,167 @@ fn wallet_lock_passphrase_qk0137_and_adr0018_backupwallet() {
     srv.stop();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Regression test for macOS CI failure: when a TLS 1.3 mTLS client sends its
+/// final handshake flight (`Certificate`, `CertificateVerify`, `Finished`) and
+/// its first encrypted HTTP request coalesced in one TCP segment,
+/// `dcroxide_gotls::handshake` decrypts the HTTP request into `conn.reader()`.
+/// `TransportReader::Tls` must drain that buffered plaintext before blocking on
+/// `TcpStream::read`.
+#[test]
+fn tls13_coalesced_mtls_handshake_and_http_request() {
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::crypto::verify_tls13_signature;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+    use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
+
+    #[derive(Debug)]
+    struct PinnedCertVerifier {
+        expected: Vec<u8>,
+        algs: rustls::crypto::WebPkiSupportedAlgorithms,
+    }
+    impl ServerCertVerifier for PinnedCertVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            if end_entity.as_ref() == self.expected.as_slice() {
+                Ok(ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::General("unexpected cert".to_string()))
+            }
+        }
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Err(rustls::Error::General("tls12 not used".to_string()))
+        }
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            verify_tls13_signature(message, cert, dss, &self.algs)
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.algs.supported_schemes()
+        }
+    }
+
+    let mut env_srv = TestCertEnv::new(41);
+    let until_srv = env_srv.now + 86_400;
+    let srv_pair = new_tls_cert_pair(
+        &mut env_srv,
+        Curve::P256,
+        "dcr-purse-srv-coalesced",
+        until_srv,
+        &["127.0.0.1".to_string()],
+    )
+    .expect("generate server p256 cert");
+
+    let mut env_cli = TestCertEnv::new(43);
+    let until_cli = env_cli.now + 86_400;
+    let cli_pair = new_tls_cert_pair(
+        &mut env_cli,
+        Curve::P256,
+        "dcr-purse-cli-coalesced",
+        until_cli,
+        &["127.0.0.1".to_string()],
+    )
+    .expect("generate client p256 cert");
+
+    let mut cfg = ServerConfig::new(simnet_params());
+    cfg.auth = AuthConfig::ClientCert;
+    cfg.tls = Some(
+        TlsConfig::from_pem(&srv_pair.cert, &srv_pair.key, Some(&cli_pair.cert), true).unwrap(),
+    );
+    let src = Arc::new(StaticWalletSource::new(None));
+    let srv = Server::start(Ctx::background(), cfg, src, vec![bind_ephemeral()]).unwrap();
+    let addr = srv.listen_addrs()[0];
+
+    let srv_cert = CertificateDer::from_pem_slice(&srv_pair.cert).expect("parse srv cert");
+    let cli_cert = CertificateDer::from_pem_slice(&cli_pair.cert).expect("parse cli cert");
+    let cli_key = PrivateKeyDer::from_pem_slice(&cli_pair.key).expect("parse cli key");
+    let provider = Arc::new(dcroxide_tlscrypto::default_provider());
+    let verifier = Arc::new(PinnedCertVerifier {
+        expected: srv_cert.as_ref().to_vec(),
+        algs: provider.signature_verification_algorithms,
+    });
+
+    let client_cfg = Arc::new(
+        ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("tls 1.3")
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(vec![cli_cert], cli_key)
+            .expect("client auth cert"),
+    );
+
+    let server_name = ServerName::try_from("127.0.0.1").expect("ip server name");
+    let mut conn = ClientConnection::new(client_cfg, server_name).expect("client conn");
+    let mut tcp = TcpStream::connect(addr).expect("connect");
+    let _ = tcp.set_nodelay(true);
+    tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    tcp.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+
+    // 1. Send ClientHello.
+    while conn.wants_write() {
+        conn.write_tls(&mut tcp).expect("write ClientHello");
+    }
+    // 2. Read server's TLS 1.3 flight until client finishes handshaking,
+    //    WITHOUT flushing the client's final flight yet.
+    while conn.is_handshaking() {
+        let n = conn.read_tls(&mut tcp).expect("read server flight");
+        assert!(n > 0, "unexpected EOF during TLS handshake");
+        conn.process_new_packets().expect("process server flight");
+    }
+    assert!(
+        conn.wants_write(),
+        "TLS 1.3 client must still have final flight queued"
+    );
+
+    // 3. Queue the HTTP POST request BEFORE writing the client's final TLS
+    //    flight, then flush both in one single TCP write so the server's
+    //    handshake read receives Finished + application data together.
+    let body = r#"{"jsonrpc":"1.0","method":"getcurrentnet","params":[],"id":77}"#;
+    let http_req = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    conn.writer()
+        .write_all(http_req.as_bytes())
+        .expect("queue HTTP POST");
+
+    let mut coalesced = Vec::new();
+    while conn.wants_write() {
+        conn.write_tls(&mut coalesced).expect("serialize coalesced");
+    }
+    tcp.write_all(&coalesced)
+        .expect("send coalesced Finished + HTTP POST");
+
+    // 4. Read the HTTP response — must succeed immediately without hanging for
+    //    RPC_READ_TIMEOUT (10 s).
+    let mut tls_stream = rustls::Stream::new(&mut conn, &mut tcp);
+    let mut resp = Vec::new();
+    let _ = tls_stream.read_to_end(&mut resp);
+    let resp_str = String::from_utf8_lossy(&resp);
+    let (head, resp_body) = resp_str
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("invalid coalesced TLS HTTP response: {resp_str:?}"));
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "head={head:?}");
+    let v: Value = serde_json::from_str(resp_body).expect("json body");
+    assert_eq!(v["result"], simnet_params().net.0);
+    assert_eq!(v["id"], 77);
+
+    srv.stop();
+}

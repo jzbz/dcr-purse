@@ -303,6 +303,39 @@ impl TransportReader {
                 if !plain.available().is_empty() {
                     return Ok(plain.available().len());
                 }
+                // Drain any plaintext already decrypted inside `rustls` (e.g.
+                // TLS 1.3 application data coalesced with the client's final
+                // handshake flight and read by `dcroxide_gotls::handshake`)
+                // BEFORE blocking on `read_tcp.read`.
+                let mut need_flush = false;
+                {
+                    let mut conn = shared.lock_conn();
+                    let mut tmp = [0u8; 8192];
+                    loop {
+                        match conn.reader().read(&mut tmp) {
+                            Ok(0) => {
+                                *eof = true;
+                                break;
+                            }
+                            Ok(k) => plain.push_slice(&tmp[..k]),
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                                *eof = true;
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if conn.wants_write() {
+                        need_flush = true;
+                    }
+                }
+                if need_flush {
+                    let _ = shared.flush_tls_writes();
+                }
+                if !plain.available().is_empty() {
+                    return Ok(plain.available().len());
+                }
                 if *eof {
                     return Ok(0);
                 }
@@ -369,7 +402,10 @@ impl TransportReader {
                             }
                             loop {
                                 match conn.reader().read(&mut tmp) {
-                                    Ok(0) => break,
+                                    Ok(0) => {
+                                        *eof = true;
+                                        break;
+                                    }
                                     Ok(k) => plain.push_slice(&tmp[..k]),
                                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {

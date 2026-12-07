@@ -169,7 +169,7 @@ pub fn marshal_rpc_response(
     marshal_response(jsonrpc, id, result_json, rpc_err).map_err(|e| e.to_string())
 }
 
-/// Marshal a bare `dcrjson.Response` (omitting `"jsonrpc"`, matching Go's
+/// Marshal a bare `dcrjson.Response` (emitting `"jsonrpc":""`, matching Go's
 /// `json.Marshal(makeResponse(id, result, err))` used on WebSocket
 /// `authenticate`, `stop`, and unmarshal error responses in `server.go`).
 pub fn marshal_bare_response(
@@ -177,7 +177,7 @@ pub fn marshal_bare_response(
     result_json: Option<&str>,
     rpc_err: Option<&RPCError>,
 ) -> String {
-    let mut out = String::from("{\"result\":");
+    let mut out = String::from("{\"jsonrpc\":\"\",\"result\":");
     if rpc_err.is_some() {
         out.push_str("null");
     } else {

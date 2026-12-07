@@ -484,14 +484,18 @@ pub(crate) fn handle_set_account_passphrase(
     Ok("null".to_string())
 }
 
-/// `setdisapprovepercent` (`methods.go:3855-3870`; Phase 7 OQ7 (a)).
+/// `setdisapprovepercent` (`methods.go:3855-3870`; Phase 7 OQ7 (a) / Q-B1).
+///
+/// Reproduces Go's mainnet error quirk: Go returns `dcrjson.ErrInvalidRequest`
+/// (a `dcrjson.Error`, not `*dcrjson.RPCError`), which `convertError` maps to
+/// `ErrRPCWallet` (`-4`) with message `"-32600: Invalid request"`.
 pub(crate) fn handle_set_disapprove_percent(
     srv: &ServerInner,
     _ctx: &Ctx,
     fields: &[GoValue],
 ) -> Result<String, RPCError> {
     if srv.active_net.net == CurrencyNet::MAIN_NET {
-        return Err(err_rpc_invalid_request());
+        return Err(rpc_error(codes::WALLET, "-32600: Invalid request"));
     }
     let percent = req_u32(fields, 0)?;
     if percent > 100 {

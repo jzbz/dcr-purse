@@ -571,10 +571,6 @@ impl Server {
             let addr = lis
                 .local_addr()
                 .map_err(|e| format!("listener local_addr: {e}"))?;
-            // Non-blocking accept with short poll allows clean cross-platform
-            // shutdown on Linux, macOS, and Windows without self-connect hacks.
-            lis.set_nonblocking(true)
-                .map_err(|e| format!("listener set_nonblocking: {e}"))?;
             addrs.push(addr);
         }
 
@@ -656,6 +652,20 @@ impl Server {
         for _ in 0..1024 {
             let _ = self.inner.quit_tx.try_send(());
         }
+        // Wake blocking accept_loop threads on all platforms by connecting to
+        // each listener's local address after setting `quit = true`.
+        for &addr in &self.addrs {
+            let wake_addr = match addr {
+                SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                    SocketAddr::from(([127, 0, 0, 1], v4.port()))
+                }
+                SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                    SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], v6.port()))
+                }
+                other => other,
+            };
+            let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(200));
+        }
         // Join accept threads first so no new connections arrive.
         let handles: Vec<JoinHandle<()>> = {
             let mut guard = self
@@ -683,7 +693,12 @@ fn accept_loop(srv: Arc<ServerInner>, lis: TcpListener) {
     while !srv.quit.load(Ordering::SeqCst) {
         match lis.accept() {
             Ok((stream, _peer)) => {
+                if srv.quit.load(Ordering::SeqCst) {
+                    drop(stream);
+                    break;
+                }
                 let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
                 srv.wg.add(1);
                 let srv_conn = Arc::clone(&srv);
                 let spawned = thread::Builder::new()
@@ -696,9 +711,6 @@ fn accept_loop(srv: Arc<ServerInner>, lis: TcpListener) {
                     // ADR-0008 item 3/4: OS refused thread -> drop connection.
                     srv.wg.done();
                 }
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5));
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => {

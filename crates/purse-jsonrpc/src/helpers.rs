@@ -476,6 +476,17 @@ pub fn encode_string_array(items: &[String]) -> String {
 // ListTransactionsResult & TxRawResult builders
 // -----------------------------------------------------------------------------
 
+/// Convert a [`ListTransactionsResult`] amount to coins, preserving IEEE-754
+/// `-0.0` on zero-value `"send"` entries (`result.Amount = -amountF64` in Go
+/// `wallet/wallet.go:2507`), which Go's `encoding/json` serializes as `-0`.
+pub fn list_tx_amount_coin(item: &ListTransactionsResult) -> f64 {
+    if item.category == "send" && item.amount.0 == 0 {
+        -0.0
+    } else {
+        item.amount.to_coin()
+    }
+}
+
 /// Convert a [`purse_wallet::ListTransactionsResult`] to a [`GoValue`] matching
 /// `purse_rpctypes::results::list_transactions_result()`.
 pub fn list_tx_to_go_value(item: &ListTransactionsResult) -> GoValue {
@@ -498,7 +509,7 @@ pub fn list_tx_to_go_value(item: &ListTransactionsResult) -> GoValue {
     GoValue::Struct(vec![
         GoValue::String(bytes_to_string(&item.account)),
         GoValue::String(item.address.clone()),
-        GoValue::Float64(item.amount.to_coin()),
+        GoValue::Float64(list_tx_amount_coin(item)),
         GoValue::String(block_hash),
         GoValue::Null,
         GoValue::Int(item.block_time),

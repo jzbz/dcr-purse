@@ -553,8 +553,8 @@ fn websocket_auth_ping_fragmentation_oq3_and_stop() {
     let (op, payload) = ws_read_server_frame(&mut ws).unwrap();
     assert_eq!(op, 0x1);
     let txt = String::from_utf8(payload).unwrap();
-    // Bare makeResponse omits "jsonrpc".
-    assert_eq!(txt, r#"{"result":null,"error":null,"id":1}"#);
+    // Bare makeResponse emits "jsonrpc":"" matching Go's dcrjson.Response.
+    assert_eq!(txt, r#"{"jsonrpc":"","result":null,"error":null,"id":1}"#);
 
     // Ping -> Pong echo.
     ws.write_all(&ws_client_frame(0x9, true, b"hello", [1, 1, 1, 1]))
@@ -598,7 +598,7 @@ fn websocket_auth_ping_fragmentation_oq3_and_stop() {
     assert_eq!(op, 0x1);
     assert_eq!(
         String::from_utf8(payload).unwrap(),
-        r#"{"result":"dcrwallet stopping.","error":null,"id":9}"#
+        r#"{"jsonrpc":"","result":"dcrwallet stopping.","error":null,"id":9}"#
     );
     let (op, _) = ws_read_server_frame(&mut ws).expect("expected close frame after stop");
     assert_eq!(op, 0x8);

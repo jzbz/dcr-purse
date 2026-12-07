@@ -36,9 +36,9 @@ use crate::errors::{
 use crate::helpers::{
     addr_hash160, addr_serialized_pubkey, bytes_to_string, confirms, decode_address,
     decode_base64_std, encode_go, encode_list_transactions, encode_string_array, hex_encode,
-    is_secp256k1_p2pkh, list_tx_to_go_value, loaded_wallet, non_standard_script_name, opt_i32,
-    opt_i64, opt_str, opt_str_slice, p2pkh_address_from_pubkey, parse_hash, req_i64, req_str,
-    req_str_slice, req_u32, secp256k1_pubkey_bytes,
+    is_secp256k1_p2pkh, list_tx_amount_coin, list_tx_to_go_value, loaded_wallet,
+    non_standard_script_name, opt_i32, opt_i64, opt_str, opt_str_slice, p2pkh_address_from_pubkey,
+    parse_hash, req_i64, req_str, req_str_slice, req_u32, secp256k1_pubkey_bytes,
 };
 use crate::json_wire::encode_json_string;
 use crate::server::ServerInner;
@@ -1095,6 +1095,7 @@ pub fn handle_get_transaction(
     let details_vals: Vec<GoValue> = details_list
         .into_iter()
         .map(|d| {
+            let amt_coin = list_tx_amount_coin(&d);
             let fee_val = match d.fee {
                 Some(f) => GoValue::Float64(f.to_coin()),
                 None => GoValue::Null,
@@ -1105,7 +1106,7 @@ pub fn handle_get_transaction(
             GoValue::Struct(vec![
                 GoValue::String(bytes_to_string(&d.account)),
                 GoValue::String(d.address),
-                GoValue::Float64(d.amount.to_coin()),
+                GoValue::Float64(amt_coin),
                 GoValue::String(d.category),
                 GoValue::Bool(false),
                 fee_val,

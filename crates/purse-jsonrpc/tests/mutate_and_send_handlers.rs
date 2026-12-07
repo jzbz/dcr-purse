@@ -718,8 +718,9 @@ fn test_wallet_mutation_import_lock_policy_handlers() {
         vec![bind_ephemeral()],
     )
     .expect("start mainnet server");
-    let (code, _) = err_code(main_srv.listen_addrs()[0], "setdisapprovepercent", "[10]");
-    assert_eq!(code, -32600);
+    let (code, msg) = err_code(main_srv.listen_addrs()[0], "setdisapprovepercent", "[10]");
+    assert_eq!(code, -4);
+    assert_eq!(msg, "-32600: Invalid request");
     main_srv.stop();
 
     // settreasurypolicy + settspendpolicy + setvotechoice

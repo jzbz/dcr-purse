@@ -101,6 +101,8 @@ dcroxide-crypto = { workspace = true, features = ["rand"] }
 # only, so the cycle is the dev-dependency kind Cargo allows.
 purse-wallet = { path = "../purse-wallet" }
 purse-chain = { path = "../purse-chain" }
+purse-jsonrpc = { path = "../purse-jsonrpc" }
+purse-ctx.workspace = true
 
 [lints]
 workspace = true

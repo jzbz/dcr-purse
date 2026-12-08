@@ -52,6 +52,7 @@ purse-testutil = { path = "crates/purse-testutil" }
 purse-txauthor = { path = "crates/purse-txauthor" }
 purse-txrules = { path = "crates/purse-txrules" }
 purse-udb = { path = "crates/purse-udb" }
+purse-vsp = { path = "crates/purse-vsp" }
 purse-wallet = { path = "crates/purse-wallet" }
 purse-wsrpc = { path = "crates/purse-wsrpc" }
 

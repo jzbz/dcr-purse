@@ -127,7 +127,7 @@ pub(crate) fn read_db_vote_bits(
     Ok(vb)
 }
 
-fn read_db_ticket_vote_bits(
+pub(crate) fn read_db_ticket_vote_bits(
     params: &Params,
     r: &mut (impl TxRead + ?Sized),
     ticket_hash: &Hash,

@@ -491,8 +491,11 @@ mod secrets;
 mod select;
 mod sign;
 mod split;
+mod tickets;
 mod tickets_utxos;
 mod unmined;
+mod voting;
+mod vsp;
 mod wallet;
 mod watch;
 
@@ -547,8 +550,19 @@ pub use sign::{
     SignatureError, outpoint_key, validate_msg_tx, validate_tx_input,
 };
 pub use split::{PurchaseTicketsRequest, needed_per_ticket};
+pub use tickets::{
+    ERR_VSP_FEE_REQUIRES_UTXO_SPLIT, PurchaseTicketsResponse, REVOCATION_FEE_LIMIT,
+    is_vsp_fee_requires_utxo_split, make_ticket,
+};
 pub use tickets_utxos::{
     ListUnspentResult, LiveTicketQuerier, OutputInfo, PreciseStakeQuerier, StakeInfoData,
     TicketStatus, TicketSummary,
+};
+pub use voting::{
+    MAX_TREASURY_VOTES_PER_SSGEN, append_treasury_votes, create_unsigned_vote, new_vote_script,
+};
+pub use vsp::{
+    ERR_FEE_PROCESSING_STOPPED, IMMATURE_JITTER, LIVE_JITTER, TicketInfo, UNMINED_JITTER,
+    VspClient, VspClientConfig, VspFeeState, VspPolicy, VspTicket, VspTicketInfo, fee_jitter,
 };
 pub use wallet::{Config, HeldOutpoints, LockedOutpoint, Wallet, create, create_watch_only};

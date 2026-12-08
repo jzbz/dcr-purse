@@ -106,6 +106,8 @@
 //! fit in memory ends the process in both (Go's runtime reports it out of
 //! memory), and no test runs one.
 
+use std::sync::Arc;
+
 use dcroxide_wire::{MsgTx, TxOut};
 use purse_dcrutil::Amount;
 use purse_errors::{AnyError, Op, e};
@@ -118,37 +120,45 @@ use purse_txrules::txsizes::{
 use crate::addresses::GapPolicy;
 use crate::createtx::AuthorTx;
 use crate::ctx::Ctx;
-use crate::select::ProcessRandom;
+use crate::select::{Input, ProcessRandom};
 use crate::unmined::unix_now;
+use crate::vsp::VspClient;
 use crate::wallet::Wallet;
 
-/// The fields of Go's `PurchaseTicketsRequest` (`wallet/wallet.go:
-/// 1550-1575`) that `individualSplit` reads: `Count`, `SourceAccount`,
-/// `ChangeAccount`, `MinConf` and `DontSignTx`.
-///
-/// The subset Phase 9's ticket purchase extends with the others
-/// (`VotingAccount`, `Expiry`, the mixing fields, the VSP client and the
-/// extra split output). `individualSplit` reads no voting or ticket
-/// address: the split outputs pay an internal address of the source
-/// account.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// Go's `PurchaseTicketsRequest` (`wallet/wallet.go:1550-1575`): parameters
+/// controlling ticket purchase, split transaction authoring, and optional VSP
+/// registration.
+#[derive(Clone, Debug, Default)]
 pub struct PurchaseTicketsRequest {
-    /// `Count` (Go's `int`): how many split outputs to create. A count of
-    /// 0 or below creates none.
+    /// `Count` (Go's `int`): how many tickets / split outputs to create.
     pub count: i64,
-    /// `SourceAccount`: the account the inputs come from, and whose next
-    /// internal address the split outputs pay.
+    /// `SourceAccount`: the account funding the split transaction and (when
+    /// not mixing) receiving ticket reward commitments.
     pub source_account: u32,
-    /// `ChangeAccount`: the account whose next internal address takes the
-    /// change (account 0 for the imported account, as the change source
-    /// maps it).
+    /// `VotingAccount`: the account deriving internal-branch voting addresses.
+    pub voting_account: u32,
+    /// `ChangeAccount`: the account whose next internal address takes change
+    /// (account 0 for the imported account, as the change source maps it).
     pub change_account: u32,
-    /// `MinConf`: the confirmations an input needs.
+    /// `MinConf`: minimum confirmations required for selected inputs.
     pub min_conf: i32,
-    /// `DontSignTx`: author the transaction without signing, recording or
-    /// publishing it; dcr-purse still writes the change address's row
-    /// (QK-0272).
+    /// `Expiry`: block height after which tickets expire (`0` means no expiry).
+    pub expiry: i32,
+    /// `DontSignTx`: author without signing, recording, or publishing.
     pub dont_sign_tx: bool,
+    /// `Mixing`: whether to mix split outputs via CoinShuffle++ (Phase 11).
+    pub mixing: bool,
+    /// `MixedAccount`: account receiving commitments when mixing.
+    pub mixed_account: u32,
+    /// `MixedAccountBranch`: branch of `mixed_account` (`0` or `1`).
+    pub mixed_account_branch: u32,
+    /// `MixedSplitAccount`: account receiving mixed split outputs.
+    pub mixed_split_account: u32,
+    /// `VSPClient`: optional VSP client to register purchased tickets with.
+    pub vsp_client: Option<Arc<VspClient>>,
+    /// Funding output populated internally by the UTXO-split retry path
+    /// (`PurchaseTickets`, spec 11 §5.2); callers leave this as `None`.
+    pub extra_split_output: Option<Input>,
 }
 
 /// The amount `purchaseTickets` asks of each split output
@@ -301,6 +311,7 @@ mod tests {
             change_account: 0,
             min_conf: 1,
             dont_sign_tx: false,
+            ..PurchaseTicketsRequest::default()
         }
     }
 

@@ -437,11 +437,11 @@ impl Wallet {
         let mut watch_outpoints: Vec<OutPoint> = Vec::new();
 
         let mut locked = self.outpoints();
-        let db_res = self.store().update(|dbtx| -> Result<(), AnyError> {
+        let db_res = self.store().update(|dbtx| -> Result<Vec<Hash>, AnyError> {
             let (tip_hash_32, tip_height) = self.tx_store().main_chain_tip(dbtx)?;
             let tip_hash = Hash(tip_hash_32.0);
             if tip_hash == last_node.hash {
-                return Ok(());
+                return Ok(Vec::new());
             }
 
             // Record processed-marker main-chain height BEFORE rollback so
@@ -628,23 +628,31 @@ impl Wallet {
             } else {
                 0
             };
+            let mut pruned_hashes = Vec::new();
             if let Ok(pruned) = self.tx_store().prune_unmined(dbtx, sdiff) {
                 for h in pruned {
                     let hash = Hash(h.0);
                     self.notify_removed_transaction(&hash);
+                    pruned_hashes.push(hash);
                     let _ = purse_udb::vsp::delete_vsp_ticket(dbtx, &h);
                 }
             }
 
-            Ok(())
+            Ok(pruned_hashes)
         });
         drop(locked);
 
-        if let Err(err) = db_res {
-            // OQ5 (b) / QK-0199 / QK-0235: never leak staged block notifications
-            // from a rolled-back or failed ChainSwitch.
-            self.ntfn_server().discard_staged_tx_notification();
-            return Err(e!(OP, err).into());
+        let pruned_hashes = match db_res {
+            Ok(hashes) => hashes,
+            Err(err) => {
+                // OQ5 (b) / QK-0199 / QK-0235: never leak staged block notifications
+                // from a rolled-back or failed ChainSwitch.
+                self.ntfn_server().discard_staged_tx_notification();
+                return Err(e!(OP, err).into());
+            }
+        };
+        for hash in &pruned_hashes {
+            self.remove_pruned_ticket_from_vsps(hash);
         }
 
         if !chain_tip_changes.attached_blocks.is_empty() {

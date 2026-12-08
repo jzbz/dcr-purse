@@ -1513,6 +1513,7 @@ dependencies = [
 name = "purse-wallet"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "dcroxide-chaincfg",
  "dcroxide-chainhash",
  "dcroxide-crypto",
@@ -1529,12 +1530,14 @@ dependencies = [
  "purse-errors",
  "purse-export-check",
  "purse-hdkeychain",
+ "purse-logging",
  "purse-snacl",
  "purse-store",
  "purse-testutil",
  "purse-txauthor",
  "purse-txrules",
  "purse-udb",
+ "purse-vsp",
  "redb",
  "serde_json",
  "zeroize",

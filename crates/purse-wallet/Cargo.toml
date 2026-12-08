@@ -9,6 +9,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# Interruptible timer loops for VSP fee payment jobs (Phase 9 OQ6 (a)).
+crossbeam-channel.workspace = true
 # The wallet's network parameters (dcrwallet's `*chaincfg.Params`), and the
 # address prefixes `LockedOutpoints` extracts addresses with.
 dcroxide-chaincfg.workspace = true
@@ -74,6 +76,8 @@ purse-hdkeychain = { path = "../purse-hdkeychain", features = ["chaincfg"] }
 # The random source creation and opening draw from, and the scrypt cost
 # bound.
 purse-snacl = { path = "../purse-snacl" }
+# Subsystem loggers for wallet (`WLLT`) and VSP client (`VSPC`) logging.
+purse-logging.workspace = true
 # The wallet store (ADR-0003), which the wallet holds as dcrwallet's
 # `Wallet` holds its `walletdb.DB`.
 purse-store = { path = "../purse-store" }
@@ -85,6 +89,8 @@ purse-txrules.workspace = true
 # The address manager and the transaction store (dcrwallet's
 # `wallet/udb`), and wallet creation (`Initialize`, `InitializeWatchOnly`).
 purse-udb = { path = "../purse-udb" }
+# Pure-Rust VSP v3 HTTP/HTTPS client and wire types (Phase 9 OQ1 (a)).
+purse-vsp.workspace = true
 # The key bytes CreateSignature and signP2PKHMsgTx copy out of the address
 # manager are wiped on drop (the copies SignTransaction and the secrets
 # sources hand purse-txauthor are wiped there). Already in the graph

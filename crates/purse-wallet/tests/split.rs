@@ -119,6 +119,7 @@ fn req(count: i64, source: u32, change: u32, min_conf: i32) -> PurchaseTicketsRe
         change_account: change,
         min_conf,
         dont_sign_tx: false,
+        ..PurchaseTicketsRequest::default()
     }
 }
 

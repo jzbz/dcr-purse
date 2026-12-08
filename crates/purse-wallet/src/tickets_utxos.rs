@@ -310,7 +310,7 @@ fn make_ticket_summary<R: TxRead + StoreRead + ?Sized>(
     }
 }
 
-fn has_voting_authority<R: StoreRead + ?Sized>(
+pub(crate) fn has_voting_authority<R: StoreRead + ?Sized>(
     w: &Wallet,
     r: &mut R,
     ticket_purchase: &MsgTx,

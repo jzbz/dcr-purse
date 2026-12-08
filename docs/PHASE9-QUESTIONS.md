@@ -27,8 +27,8 @@ recommendations").
 |---|---|---|
 | **P0** | Record OQ1–OQ10 (`PHASE9-QUESTIONS.md`, spec 11 §13, brief), `deny.toml` (`CDLA-Permissive-2.0`), `serde_json` update (`RUSTSEC-2026-0649`) | done |
 | **P1** | `crates/purse-vsp` (`vspd/client/v4`, `types/v3`, pure-Rust HTTP/HTTPS client, `ED25519`, mock VSP, upstream tests) + `tools/oracle/cmd/staking` differential | done |
-| **P2** | `purse-wallet::{tickets,voting}` (`make_ticket`, `purchase_tickets` + UTXO-split retry & VSP reservation, `create_unsigned_vote`, `sign_vote`, `vote_on_owned_tickets`, `revoke_owned_tickets`) + Go oracle byte-equality tests | pending |
-| **P3** | `purse-wallet::vsp` (`VspClient`, `VspTicket`, fee-payment state machine, `create_vsp_payment`, queries, `ChainSwitch` prune hook) + mock-VSP state-machine tests | pending |
+| **P2** | `purse-wallet::{tickets,voting}` (`make_ticket`, `purchase_tickets` + UTXO-split retry & VSP reservation, `create_unsigned_vote`, `sign_vote`, `vote_on_owned_tickets`, `revoke_owned_tickets`) + Go oracle byte-equality tests | done |
+| **P3** | `purse-wallet::vsp` (`VspClient`, `VspTicket`, fee-payment state machine, `create_vsp_payment`, queries, `ChainSwitch` prune hook) + mock-VSP state-machine tests | done |
 | **P4** | `crates/purse-ticketbuyer` (`Config`, `TB`, window arithmetic, balance-to-maintain, concurrent/cancelled purchases, `TKBY` logging) + window oracle tests | pending |
 | **P5** | Wiring in `purse-rpcsync` (`WalletVotingHook`), `purse-jsonrpc` (`purchaseticket`, `processunmanagedticket`, VSP propagation in `setvotechoice`/`settreasurypolicy`/`settspendpolicy`), and `dcr-purse` (enable `--enablevoting`, `--enableticketbuyer`, `--vsp.*`, `--ticketbuyer.*`, startup/teardown) + `daemon_e2e` tests | pending |
 | **P6** | Milestone M4 live simnet acceptance (`dcrd release-v2.1.7` + real `vspd` + Go `dcrwallet 54b85b33` + `dcr-purse`: solo/VSP purchase, agenda & tspend byte-equal voting, fee expiry & restart recovery) | pending |

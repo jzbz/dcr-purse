@@ -8,7 +8,7 @@
 //! relay fee, the network backend slot and the outpoint lock set
 //! (`wallet/wallet.go`, `wallet/network.go:58-80`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -16,21 +16,27 @@ use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
 use dcroxide_stake::TxType;
 use dcroxide_txscript::stdscript;
-use purse_chain::{DifficultyValidator, checkpoint_hash, checkpoint_heights};
+use dcroxide_wire::BlockHeader;
+use purse_chain::{DCP0001, DifficultyValidator, checkpoint_hash, checkpoint_heights};
 use purse_dcrutil::Amount;
 use purse_errors::{AnyError, Kind, Op, e};
+use purse_logging::SubsystemLogger;
 use purse_snacl::{Limits, RandomSource};
 use purse_store::{Hash32, Store};
 use purse_udb::Manager;
 use purse_udb::addrmgr::{BoxedRandom, ChainParams};
 use purse_udb::txstore::{TxStore, check_decoded};
+use purse_vsp::DialFn;
 
 use crate::addresses::{Buffers, load_buffers};
+use crate::ctx::{Cancel, Ctx};
 use crate::lock::{LockLog, LockState, Timeout};
 use crate::network::NetworkBackend;
 use crate::notifications::{NotificationLimits, NotificationServer, WalletView};
 use crate::notify::{NotificationSink, TxView};
 use crate::policies::{StakeSettings, load_stake_settings};
+use crate::tickets_utxos::StoreHeaderSource;
+use crate::vsp::VspClient;
 
 /// The options [`Wallet::open`] takes from dcrwallet's `Config`
 /// (`wallet/wallet.go:183-204`) at this stage of the port.
@@ -179,6 +185,18 @@ pub struct Wallet {
     /// Go's `defaultVoteBits`, `tspends`, and treasury policies under
     /// `stakeSettingsLock`.
     pub(crate) stake_settings: Mutex<StakeSettings>,
+    /// Optional custom dialer for VSP HTTP/HTTPS connections (e.g. `--proxy`).
+    dialer: Mutex<Option<DialFn>>,
+    /// Optional `WLLT` subsystem logger for wallet runtime events.
+    wallet_log: Mutex<Option<SubsystemLogger>>,
+    /// Optional `VSPC` subsystem logger for VSP clients and jobs.
+    vsp_log: Mutex<Option<SubsystemLogger>>,
+    /// Go's `vspClients` map keyed by canonicalized base URL (Phase 9 OQ5 (a)).
+    pub(crate) vsp_clients: Mutex<BTreeMap<String, Arc<VspClient>>>,
+    /// Shared cancellation context bound to wallet shutdown for VSP jobs (OQ6 (a)).
+    pub(crate) vsp_shutdown_ctx: Ctx,
+    /// Cancel handle for `vsp_shutdown_ctx`, fired by `stop_vsp_clients` and `Drop`.
+    pub(crate) vsp_shutdown_cancel: Mutex<Option<Cancel>>,
     lock: Arc<LockState>,
 }
 
@@ -416,6 +434,7 @@ impl Wallet {
             },
             NotificationLimits::default(),
         );
+        let (vsp_shutdown_ctx, vsp_shutdown_cancel) = Ctx::background().with_cancel();
         Ok(Wallet {
             store,
             lock: Arc::new(LockState::new(Arc::clone(&manager))),
@@ -444,6 +463,12 @@ impl Wallet {
             notification_sink: Mutex::new(None),
             address_buffers: Mutex::new(buffers),
             stake_settings: Mutex::new(stake_settings),
+            dialer: Mutex::new(None),
+            wallet_log: Mutex::new(None),
+            vsp_log: Mutex::new(None),
+            vsp_clients: Mutex::new(BTreeMap::new()),
+            vsp_shutdown_ctx,
+            vsp_shutdown_cancel: Mutex::new(Some(vsp_shutdown_cancel)),
         })
     }
 
@@ -663,6 +688,112 @@ impl Wallet {
         if let Some(sink) = self.notification_sink() {
             sink.account_properties(props);
         }
+    }
+
+    /// Sets the custom dialer used by VSP HTTP/HTTPS clients (e.g. SOCKS5 proxy).
+    pub fn set_dialer(&self, dialer: Option<DialFn>) {
+        *self.dialer.lock().unwrap_or_else(PoisonError::into_inner) = dialer;
+    }
+
+    /// Returns the configured custom dialer for VSP HTTP/HTTPS clients, if any.
+    pub fn dialer(&self) -> Option<DialFn> {
+        self.dialer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Installs the `WLLT` subsystem logger used by ticket purchase, voting,
+    /// and VSP payment helpers.
+    pub fn set_wallet_logger(&self, log: Option<SubsystemLogger>) {
+        *self
+            .wallet_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = log;
+    }
+
+    /// Returns the installed `WLLT` subsystem logger, if any.
+    pub fn wallet_logger(&self) -> Option<SubsystemLogger> {
+        self.wallet_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Installs the `VSPC` subsystem logger used by newly created VSP clients.
+    pub fn set_vsp_logger(&self, log: Option<SubsystemLogger>) {
+        *self.vsp_log.lock().unwrap_or_else(PoisonError::into_inner) = log;
+    }
+
+    /// Returns the installed `VSPC` subsystem logger, if any.
+    pub fn vsp_logger(&self) -> Option<SubsystemLogger> {
+        self.vsp_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Go's `NextStakeDifficulty` (`wallet/difficulty.go:790-810`): computes
+    /// the next required DCP0001 stake difficulty after the current main-chain
+    /// tip header.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Kind::Deployment` (`"DCP0001 is not known to be active"`) when
+    /// DCP0001 is not active at the tip height, or wraps header/difficulty
+    /// errors in `wallet.NextStakeDifficulty`.
+    pub fn next_stake_difficulty(&self) -> Result<Amount, AnyError> {
+        const OP: Op = Op::new("wallet.NextStakeDifficulty");
+        self.store
+            .view(|tx| -> Result<Amount, AnyError> {
+                let mut r = tx;
+                let (tip_hash, tip_height) = self.tx_store.main_chain_tip(&mut r)?;
+                if !DCP0001.active(tip_height, self.params.net) {
+                    return Err(e!(Kind::Deployment, "DCP0001 is not known to be active").into());
+                }
+                let raw = self.tx_store.get_block_header(&mut r, &tip_hash)?;
+                let (header, _) = BlockHeader::from_bytes(&raw.0)
+                    .map_err(|err| AnyError::new(err.to_string()))?;
+                let src = StoreHeaderSource::new(&self.tx_store, &mut r);
+                self.difficulty
+                    .next_required_dcp0001_pos_difficulty(&src, Some(&header), &[])
+            })
+            .map_err(wrap(OP))
+    }
+
+    /// Go's `NextStakeDifficultyAfterHeader` (`wallet/difficulty.go:812-835`):
+    /// computes the next required DCP0001 stake difficulty after `header`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Kind::Deployment` (`"DCP0001 is not known to be active"`) when
+    /// DCP0001 is not active at `header.height`, or wraps errors in
+    /// `wallet.NextStakeDifficultyAfterHeader`.
+    pub fn next_stake_difficulty_after_header(
+        &self,
+        header: &BlockHeader,
+    ) -> Result<Amount, AnyError> {
+        const OP: Op = Op::new("wallet.NextStakeDifficultyAfterHeader");
+        if !DCP0001.active(header.height as i32, self.params.net) {
+            return Err(e!(OP, Kind::Deployment, "DCP0001 is not known to be active").into());
+        }
+        self.store
+            .view(|tx| -> Result<Amount, AnyError> {
+                let mut r = tx;
+                let src = StoreHeaderSource::new(&self.tx_store, &mut r);
+                self.difficulty
+                    .next_required_dcp0001_pos_difficulty(&src, Some(header), &[])
+            })
+            .map_err(wrap(OP))
+    }
+
+    /// Adds `hash` to Go's `recentlyPublished` set (`wallet/createtx.go:1476`,
+    /// `:1588`, `wallet/chainntfns.go:883`).
+    pub(crate) fn mark_recently_published(&self, hash: Hash) {
+        self.recently_published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(hash);
     }
 
     /// Whether `hash` is in Go's `recentlyPublished` set.
@@ -943,6 +1074,7 @@ impl Wallet {
 
 impl Drop for Wallet {
     fn drop(&mut self) {
+        self.stop_vsp_clients();
         self.ntfn_server.close();
     }
 }

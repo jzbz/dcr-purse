@@ -94,6 +94,7 @@ impl Runner {
             change_account,
             min_conf,
             dont_sign_tx,
+            ..PurchaseTicketsRequest::default()
         };
         let mark = Mark::new(self.session_backend(a.op)?);
         self.restart_stream(a)?;

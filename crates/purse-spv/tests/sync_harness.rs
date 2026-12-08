@@ -1265,3 +1265,76 @@ fn cfilter_watchdog_recovers_after_stall_and_straggler_disconnected() {
     peer.shutdown();
     straggler.shutdown();
 }
+
+#[test]
+fn pipelined_multi_batch_sync_keeps_healthy_peers_and_deduplicates_cfilters() {
+    let params = simnet_params();
+    let tmp = tempfile::tempdir().unwrap();
+    let seed = [0x66u8; 32];
+
+    // 4,050-block simnet chain -> 3 authentic Decred `getheaders` batches
+    // (2000 + 2000 + 50) across 2 healthy peers. Exercises multi-batch
+    // Stage 1->2 pipelining and `disconnect_stragglers` when an earlier-batch
+    // peer has `last_height = 2000 < tip_height - 6` while `initial_height = 4050`.
+    let mut chain = Vec::with_capacity(4050);
+    let mut prev = params.genesis_block.header;
+    for h in 1..=4050u32 {
+        let blk = mine_simnet_block(&prev, 10, Vec::new(), h);
+        prev = blk.header;
+        chain.push(blk);
+    }
+
+    let mut peer1 = FakePeerHandle::spawn(chain.clone(), PeerBehavior::default());
+    let mut peer2 = FakePeerHandle::spawn(chain, PeerBehavior::default());
+
+    let wallet = create_simnet_wallet(tmp.path(), seed, None);
+    let cfg = SyncerConfig {
+        header_pipeline_depth: 4,
+        max_backoff_override: Some(Duration::from_millis(50)),
+        ..SyncerConfig::default()
+    };
+    let syncer = fast_syncer(
+        Arc::clone(&wallet),
+        tmp.path(),
+        vec![peer1.addr_string(), peer2.addr_string()],
+        cfg,
+    );
+
+    let (ctx, cancel) = Ctx::background().with_cancel();
+    let s_bg = Arc::clone(&syncer);
+    let c_bg = ctx.clone();
+    let run_handle = thread::spawn(move || s_bg.run(&c_bg));
+
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            syncer.synced_status().0 && wallet.main_chain_tip().1 == 4050
+        }),
+        "multi-batch pipelined sync did not reach height 4050"
+    );
+
+    // Regression 1: neither healthy peer was falsely disconnected by
+    // `disconnect_stragglers` despite earlier batches setting `last_height` < tip - 6.
+    assert_eq!(
+        peer1.disconnect_count.load(Ordering::Acquire),
+        0,
+        "healthy peer1 was unexpectedly disconnected during multi-batch sync"
+    );
+    assert_eq!(
+        peer2.disconnect_count.load(Ordering::Acquire),
+        0,
+        "healthy peer2 was unexpectedly disconnected during multi-batch sync"
+    );
+
+    // Regression 2: Stage 1->2 prefix trimming ensures each block's cfilter is
+    // requested at most once across pipelined batches (exact count == 4050).
+    let total_cf_reqs = peer1.cfilter_requests().len() + peer2.cfilter_requests().len();
+    assert_eq!(
+        total_cf_reqs, 4050,
+        "expected exactly 4050 unique cfilter requests across 3 pipelined batches, got {total_cf_reqs}"
+    );
+
+    cancel.cancel();
+    let _ = run_handle.join().unwrap();
+    peer1.shutdown();
+    peer2.shutdown();
+}

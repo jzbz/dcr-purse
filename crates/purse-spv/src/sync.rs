@@ -229,6 +229,8 @@ impl DiscoveryBlockCache {
     }
 }
 
+type CFilterPeerLease = (Arc<RemotePeer>, Arc<AtomicU32>);
+
 /// Single-use SPV synchronizer mirroring Go's `spv.Syncer` (`spv/sync.go:55-106`)
 /// and implementing [`NetworkBackend`].
 pub struct Syncer {
@@ -1087,9 +1089,10 @@ impl Syncer {
             self.remotes_cv.notify_all();
         }
 
-        // Track highest advertised height during initial sync (`S12`).
+        // Track initial-sync target height (`S12`), ignoring small tip creep
+        // while a long initial sync is running.
         let mut cur_target = self.initial_sync_target_height.load(Ordering::Acquire);
-        while rp.initial_height() > cur_target {
+        while cur_target == 0 || rp.initial_height() > cur_target.saturating_add(100) {
             match self.initial_sync_target_height.compare_exchange(
                 cur_target,
                 rp.initial_height(),
@@ -1248,7 +1251,8 @@ impl Syncer {
         ctx: &Ctx,
         last_header_height: i32,
         prefer_exclude: Option<u64>,
-    ) -> Result<(Arc<RemotePeer>, Arc<AtomicU32>), AnyError> {
+        deadline: Instant,
+    ) -> Result<Option<CFilterPeerLease>, AnyError> {
         let max_per_peer = self.cfg.max_cfilters_per_peer.max(1);
         let mut st = self
             .remotes_mu
@@ -1258,6 +1262,10 @@ impl Syncer {
         loop {
             if let Some(err) = ctx.err() {
                 return Err(err);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
             }
             let active_hdr = self.active_header_peer.load(Ordering::Acquire);
             let mut eligible: Vec<&PeerEntry> = st
@@ -1270,9 +1278,12 @@ impl Syncer {
                 .collect();
 
             if eligible.is_empty() {
+                let wait_dur = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(25));
                 let (guard, _) = self
                     .remotes_cv
-                    .wait_timeout(st, Duration::from_millis(25))
+                    .wait_timeout(st, wait_dur)
                     .unwrap_or_else(PoisonError::into_inner);
                 st = guard;
                 continue;
@@ -1305,7 +1316,10 @@ impl Syncer {
 
             let chosen = Self::pick_s10(&eligible);
             chosen.in_flight_cf.fetch_add(1, Ordering::AcqRel);
-            return Ok((Arc::clone(&chosen.rp), Arc::clone(&chosen.in_flight_cf)));
+            return Ok(Some((
+                Arc::clone(&chosen.rp),
+                Arc::clone(&chosen.in_flight_cf),
+            )));
         }
     }
 
@@ -1537,6 +1551,7 @@ impl Syncer {
         out_tx: Sender<HeaderBatchMsg>,
     ) -> Result<(), AnyError> {
         let mut likely_best_chain: Vec<BlockNode> = Vec::new();
+        let mut last_sent_tip: Option<Hash> = None;
         let mut last_gen = inv_gen.load(Ordering::Acquire);
         let mut agreed_tip_peers: HashSet<u64> = HashSet::new();
         let mut last_failed_peer: Option<u64> = None;
@@ -1549,6 +1564,7 @@ impl Syncer {
             if cur_gen != last_gen {
                 last_gen = cur_gen;
                 likely_best_chain.clear();
+                last_sent_tip = None;
                 agreed_tip_peers.clear();
             }
 
@@ -1605,7 +1621,7 @@ impl Syncer {
                                 Ok(hdrs) => {
                                     // Peer actually had newer headers! Process them normally.
                                     agreed_tip_peers.clear();
-                                    if let Some(batch) = self.process_fetched_headers(
+                                    if let Some(mut batch) = self.process_fetched_headers(
                                         ctx,
                                         &check_peer,
                                         hdrs,
@@ -1613,12 +1629,26 @@ impl Syncer {
                                         last_gen,
                                     )? {
                                         likely_best_chain = batch.best_chain.clone();
-                                        if !send_with_invalidation(
-                                            ctx, inv_gen, last_gen, &out_tx, batch,
-                                        )? {
-                                            last_gen = inv_gen.load(Ordering::Acquire);
-                                            likely_best_chain.clear();
-                                            continue;
+                                        let new_tip = batch.best_chain.last().map(|n| n.hash);
+                                        if let Some(prev_hash) = last_sent_tip
+                                            && let Some(idx) = batch
+                                                .best_chain
+                                                .iter()
+                                                .rposition(|n| n.hash == prev_hash)
+                                        {
+                                            batch.best_chain =
+                                                batch.best_chain.split_off(idx.saturating_add(1));
+                                        }
+                                        if !batch.best_chain.is_empty() {
+                                            if !send_with_invalidation(
+                                                ctx, inv_gen, last_gen, &out_tx, batch,
+                                            )? {
+                                                last_gen = inv_gen.load(Ordering::Acquire);
+                                                likely_best_chain.clear();
+                                                last_sent_tip = None;
+                                                continue;
+                                            }
+                                            last_sent_tip = new_tip;
                                         }
                                     }
                                     continue;
@@ -1697,7 +1727,8 @@ impl Syncer {
             agreed_tip_peers.clear();
             agreed_tip_peers.insert(rp.id());
 
-            let Some(batch) = self.process_fetched_headers(ctx, &rp, headers, inv_gen, last_gen)?
+            let Some(mut batch) =
+                self.process_fetched_headers(ctx, &rp, headers, inv_gen, last_gen)?
             else {
                 continue;
             };
@@ -1705,15 +1736,30 @@ impl Syncer {
             if inv_gen.load(Ordering::Acquire) != last_gen {
                 last_gen = inv_gen.load(Ordering::Acquire);
                 likely_best_chain.clear();
+                last_sent_tip = None;
                 continue;
             }
 
             // ADR-0014 S2/S5: advance likely_best_chain immediately so next
-            // `getheaders` pipelines ahead while Stage 2/3 process this batch.
+            // `getheaders` pipelines ahead while Stage 2/3 process this batch,
+            // and trim already-pipelined prefix before sending to Stage 2 so
+            // cfilters are NEVER re-fetched across pipelined batches!
             likely_best_chain = batch.best_chain.clone();
+            let new_tip = batch.best_chain.last().map(|n| n.hash);
+            if let Some(prev_hash) = last_sent_tip
+                && let Some(idx) = batch.best_chain.iter().rposition(|n| n.hash == prev_hash)
+            {
+                batch.best_chain = batch.best_chain.split_off(idx.saturating_add(1));
+            }
+            if batch.best_chain.is_empty() {
+                continue;
+            }
             if !send_with_invalidation(ctx, inv_gen, last_gen, &out_tx, batch)? {
                 last_gen = inv_gen.load(Ordering::Acquire);
                 likely_best_chain.clear();
+                last_sent_tip = None;
+            } else {
+                last_sent_tip = new_tip;
             }
         }
     }
@@ -2116,52 +2162,16 @@ impl Syncer {
                 return Ok(());
             }
 
-            // Build a per-attempt watchdog context so `acquire_cfilter_peer`
-            // wakes promptly when the 2-minute watchdog expires.
-            let now = Instant::now();
-            if now >= watchdog_deadline {
-                return self.trigger_cfilter_watchdog(nodes);
-            }
-            let remaining = watchdog_deadline.saturating_duration_since(now);
-            let (wd_ctx, wd_cancel) = ctx.with_cancel();
-            let wd_cancel_cell = Arc::new(Mutex::new(Some(wd_cancel)));
-            let wd_timer_cancel = Arc::clone(&wd_cancel_cell);
-            let wd_done_flag = Arc::new(AtomicBool::new(false));
-            let wd_done_bg = Arc::clone(&wd_done_flag);
-
-            // Spawn lightweight timeout waiter only if remaining < 10 minutes
-            // (bounded by thread scope below).
-            let (rp, counter) = {
-                let (wd_stop_tx, wd_stop_rx) = bounded::<()>(1);
-                let timer_h = thread::Builder::new()
-                    .name("spv-cf-wd".to_string())
-                    .spawn(move || {
-                        select! {
-                            recv(wd_stop_rx) -> _ => {}
-                            default(remaining) => {
-                                wd_done_bg.store(true, Ordering::Release);
-                                let _ = wd_timer_cancel
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .take();
-                            }
-                        }
-                    })
-                    .ok();
-                let res = self.acquire_cfilter_peer(&wd_ctx, last_height, last_failed_peer);
-                let _ = wd_stop_tx.send(());
-                if let Some(h) = timer_h {
-                    let _ = h.join();
-                }
-                match res {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        if wd_done_flag.load(Ordering::Acquire) && !ctx.is_done() {
-                            return self.trigger_cfilter_watchdog(nodes);
-                        }
-                        return Err(err);
-                    }
-                }
+            // Acquire a cfilter peer slot directly under the watchdog deadline
+            // (zero per-chunk thread spawning!).
+            let (rp, counter) = match self.acquire_cfilter_peer(
+                ctx,
+                last_height,
+                last_failed_peer,
+                watchdog_deadline,
+            )? {
+                Some(pair) => pair,
+                None => return self.trigger_cfilter_watchdog(nodes),
             };
 
             struct InFlightGuard<'a> {
@@ -2609,12 +2619,12 @@ impl Syncer {
             let init_h = rp.initial_height();
             let peer_h = last_h.max(init_h);
             let is_straggler = if during_initial_sync {
-                // ADR-0014 S12: during initial sync only drop peers that were
-                // queried and fell behind OR joined far behind the initial sync
-                // start target; never drop peers solely because new blocks
-                // arrived while other peers served headers!
-                (last_h > 0 && tip_height.saturating_sub(last_h) > 6)
-                    || (init_target > 6 && init_target.saturating_sub(peer_h) > 6)
+                // ADR-0014 S12: during initial sync compare `peer_h` (never raw
+                // `last_h`, which records earlier `getheaders` batch end heights!)
+                // against `tip_height` and `init_target` so healthy peers aren't
+                // dropped while serving batches or when new blocks arrive mid-sync.
+                tip_height.saturating_sub(peer_h) > 6
+                    && (init_target == 0 || init_target.saturating_sub(peer_h) > 6)
             } else {
                 tip_height.saturating_sub(peer_h) > 6
             };

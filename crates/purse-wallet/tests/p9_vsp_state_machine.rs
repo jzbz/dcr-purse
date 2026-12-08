@@ -542,16 +542,22 @@ fn vsp_purchase_happy_path_single_payfee_q9_hex_and_confirmation() {
             })
             .to_string(),
         ),
-        "/api/v3/feeaddress" => MockResponse::ok_signed(
-            json!({
-                "timestamp": 1_700_000_001,
-                "feeaddress": fee_addr_clone,
-                "feeamount": 100_000,
-                "expiration": 1_700_003_600,
-                "request": base64_std_encode(&req.body),
-            })
-            .to_string(),
-        ),
+        "/api/v3/feeaddress" => {
+            // Exceed the 15 ms jitter override to verify synchronous Process
+            // never races with a background reconcile timer on slow VSP/Tor
+            // roundtrips.
+            std::thread::sleep(Duration::from_millis(40));
+            MockResponse::ok_signed(
+                json!({
+                    "timestamp": 1_700_000_001,
+                    "feeaddress": fee_addr_clone,
+                    "feeamount": 100_000,
+                    "expiration": 1_700_003_600,
+                    "request": base64_std_encode(&req.body),
+                })
+                .to_string(),
+            )
+        }
         "/api/v3/payfee" => {
             let parsed: Value = serde_json::from_slice(&req.body).unwrap();
             *payfee_body_bg.lock().unwrap() = Some(parsed);

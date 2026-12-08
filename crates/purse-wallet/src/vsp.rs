@@ -1334,10 +1334,15 @@ impl VspClient {
     }
 
     /// Get-or-create the in-memory fee-payment job for `ticket` (spec 11 §5.8.2).
+    ///
+    /// Pass `initial_task = None` when the caller is about to run a synchronous
+    /// pass on the returned job (e.g. `process`) so a background timer cannot
+    /// fire concurrently with the synchronous `feeaddress`/`payfee` roundtrip.
     fn fee_payment(
         self: &Arc<Self>,
         ticket: Arc<VspTicket>,
         paid_confirmed: bool,
+        initial_task: Option<JobTask>,
     ) -> Arc<VspFeePayment> {
         let hash = ticket.hash();
         if let Some(existing) = self
@@ -1401,8 +1406,8 @@ impl VspClient {
             }
         };
 
-        if inserted {
-            winner.schedule(Some(JobTask::ReconcilePayment));
+        if inserted && let Some(task) = initial_task {
+            winner.schedule(Some(task));
         }
         winner
     }
@@ -1435,7 +1440,11 @@ impl VspClient {
 
         match fee_status {
             VSP_FEE_PROCESS_STARTED | VSP_FEE_PROCESS_ERRORED => {
-                let fp = self.fee_payment(Arc::clone(&ticket), false);
+                // Do not arm the background reconcile timer until the
+                // synchronous pass completes so a slow HTTP roundtrip cannot
+                // race with reconcile_payment and send duplicate feeaddress /
+                // payfee requests.
+                let fp = self.fee_payment(Arc::clone(&ticket), false, None);
                 if let Some(tx) = fee_tx.clone() {
                     let mut st = fp.state.lock().unwrap_or_else(PoisonError::into_inner);
                     if st.fee_tx.is_none() {
@@ -1449,6 +1458,7 @@ impl VspClient {
                             ticket.hash()
                         ));
                     }
+                    fp.schedule(Some(JobTask::ReconcilePayment));
                     return ticket.update_fee_errored(self.url(), self.pub_key());
                 }
                 if let Err(err) = fp.make_fee_tx(ctx, fee_tx) {
@@ -1458,6 +1468,7 @@ impl VspClient {
                             ticket.hash()
                         ));
                     }
+                    fp.schedule(Some(JobTask::ReconcilePayment));
                     return ticket.update_fee_errored(self.url(), self.pub_key());
                 }
                 match fp.submit_payment(ctx) {
@@ -1479,7 +1490,15 @@ impl VspClient {
                         fp.schedule(Some(JobTask::ConfirmPayment));
                         Ok(())
                     }
+                    Err(VspSubmitError::Api {
+                        code: ErrorCode::TICKET_CANNOT_VOTE,
+                        err,
+                    }) => {
+                        fp.remove("ticket cannot vote");
+                        Err(err)
+                    }
                     Err(VspSubmitError::Api { err, .. }) | Err(VspSubmitError::Other(err)) => {
+                        fp.schedule(Some(JobTask::ReconcilePayment));
                         Err(err)
                     }
                 }
@@ -1493,7 +1512,7 @@ impl VspClient {
                         "ticket already paid or confirmed with another vsp",
                     ));
                 }
-                let fp = self.fee_payment(ticket, true);
+                let fp = self.fee_payment(ticket, true, None);
                 fp.confirm_payment(ctx)
             }
             _ => Ok(()),
@@ -1598,9 +1617,9 @@ impl VspClient {
             if !status.fee_tx_hash.is_empty() {
                 let fee_hash = parse_hash_str(&status.fee_tx_hash)?;
                 ticket.update_fee_paid(fee_hash, self.url(), self.pub_key())?;
-                let _ = self.fee_payment(ticket, true);
+                let _ = self.fee_payment(ticket, true, Some(JobTask::ReconcilePayment));
             } else {
-                let _ = self.fee_payment(ticket, false);
+                let _ = self.fee_payment(ticket, false, Some(JobTask::ReconcilePayment));
             }
         }
         Ok(())

@@ -36,6 +36,7 @@ use dcroxide_wire::{
 use purse_ctx::Ctx;
 use purse_dcrutil::{Amount, MAX_AMOUNT, SignatureType, Wif, new_amount};
 use purse_errors::{AnyError, Kind};
+use purse_rpctypes::methods::create_unsigned_ticket_result;
 use purse_rpctypes::results::{
     create_multisig_result, create_signature_result, fund_raw_transaction_result,
     redeem_multisig_out_result, redeem_multisig_outs_result, send_to_multisig_result,
@@ -48,8 +49,8 @@ use purse_txrules::{
 };
 use purse_udb::addrmgr::{DEFAULT_ACCOUNT_NUM, IMPORTED_ADDR_ACCOUNT_NAME};
 use purse_wallet::{
-    GapPolicy, OutputSelectionAlgorithm, PrevScripts, ProcessRandom, SCRIPT_VERSION_ASSUMED,
-    Wallet, outpoint_key,
+    GapPolicy, OutputSelectionAlgorithm, PrevScripts, ProcessRandom, PurchaseTicketsRequest,
+    SCRIPT_VERSION_ASSUMED, VspClientConfig, VspPolicy, Wallet, outpoint_key,
 };
 use zeroize::Zeroizing;
 
@@ -1231,26 +1232,39 @@ pub(crate) fn handle_sweep_account(
 // (Phase 7 OQ9 (a): full parameter validation & pre-backend error exits)
 // -----------------------------------------------------------------------------
 
-/// `purchaseticket` (`methods.go:3356-3518`; Phase 9 deferred backend).
+/// `purchaseticket` (`methods.go:3356-3518`, Phase 9 Slice P5).
 pub(crate) fn handle_purchase_ticket(
     srv: &ServerInner,
-    _ctx: &Ctx,
+    ctx: &Ctx,
     fields: &[GoValue],
 ) -> Result<String, RPCError> {
     let w = loaded_wallet(srv)?;
-    let _n = w.network_backend().map_err(|err| convert_any_error(&err))?;
+    let n = w.network_backend().map_err(|err| convert_any_error(&err))?;
 
     let from_account = req_str(fields, 0)?;
-    let _account = account_number_or_not_found(&w, from_account)?;
+    let account = account_number_or_not_found(&w, from_account)?;
 
-    if let Some(min_conf) = opt_i32(fields, 1)
-        && min_conf < 0
-    {
+    let min_conf = opt_i32(fields, 1).unwrap_or(1);
+    if min_conf < 0 {
         return Err(rpc_error(codes::INVALID_PARAMETER, "negative minconf"));
     }
 
+    let num_tickets = match opt_i32(fields, 2) {
+        Some(n) if n > 1 => i64::from(n),
+        _ => 1,
+    };
+    let expiry = opt_i32(fields, 3).unwrap_or(0);
+    let dont_sign_tx = opt_bool(fields, 5).unwrap_or(false);
+
+    let mut voting_account = account;
+    let mut change_account = account;
+    let mut mixed_account = 0u32;
+    let mut mixed_account_branch = 0u32;
+    let mut mixed_split_account = 0u32;
+
     if srv.mixing_enabled {
-        w.account_number(srv.mix_account.as_bytes())
+        mixed_account = w
+            .account_number(srv.mix_account.as_bytes())
             .map_err(|err| {
                 rpc_error(
                     codes::INVALID_PARAMETER,
@@ -1263,32 +1277,97 @@ pub(crate) fn handle_purchase_ticket(
                 "MixedAccountBranch should be 0 or 1.",
             ));
         }
-        w.account_number(srv.ticket_split_account.as_bytes())
+        mixed_account_branch = srv.mix_branch;
+        mixed_split_account = w
+            .account_number(srv.ticket_split_account.as_bytes())
             .map_err(|err| {
                 rpc_error(
                     codes::INVALID_PARAMETER,
                     format!("Mixing enabled, but error on mixedSplitAccount: {err}"),
                 )
             })?;
-        w.account_number(srv.mix_change_account.as_bytes())
+        change_account = w
+            .account_number(srv.mix_change_account.as_bytes())
             .map_err(|err| {
                 rpc_error(
                     codes::INVALID_PARAMETER,
                     format!("Mixing enabled, but error on changeAccount: {err}"),
                 )
             })?;
+        voting_account = mixed_account;
     }
 
-    Err(rpc_error(
-        codes::UNIMPLEMENTED,
-        "ticket purchasing is not yet implemented (Phase 9)",
+    let vsp_client = if !srv.vsp_host.is_empty() {
+        let client = w
+            .vsp(VspClientConfig {
+                url: srv.vsp_host.clone(),
+                pub_key: srv.vsp_pubkey.clone(),
+                policy: VspPolicy {
+                    max_fee: w.vsp_max_fee(),
+                    fee_acct: account,
+                    change_acct: change_account,
+                },
+            })
+            .map_err(|err| convert_any_error(&err))?;
+        Some(client)
+    } else {
+        None
+    };
+
+    let mut req = PurchaseTicketsRequest {
+        count: num_tickets,
+        source_account: account,
+        voting_account,
+        change_account,
+        min_conf,
+        expiry,
+        dont_sign_tx,
+        mixing: srv.mixing_enabled,
+        mixed_account,
+        mixed_account_branch,
+        mixed_split_account,
+        vsp_client,
+        extra_split_output: None,
+    };
+
+    let resp = w
+        .purchase_tickets(ctx, &*n, &mut req)
+        .map_err(|err| convert_any_error(&err))?;
+
+    if dont_sign_tx {
+        let unsigned_tickets: Vec<GoValue> = resp
+            .tickets
+            .iter()
+            .map(|t| GoValue::String(serialize_tx_hex(t)))
+            .collect();
+        let split_hex = resp
+            .split_tx
+            .as_ref()
+            .map(serialize_tx_hex)
+            .unwrap_or_default();
+        let val = GoValue::Struct(vec![
+            GoValue::Array(unsigned_tickets),
+            GoValue::String(split_hex),
+        ]);
+        return Ok(encode_go(&create_unsigned_ticket_result(), &val));
+    }
+
+    let hashes = GoValue::Array(
+        resp.ticket_hashes
+            .into_iter()
+            .map(|h| GoValue::String(h.to_string()))
+            .collect(),
+    );
+    Ok(encode_go(
+        &dcroxide_dcrjson::GoType::String.slice(),
+        &hashes,
     ))
 }
 
-/// `processunmanagedticket` (`methods.go:3522-3561`; Phase 9 deferred backend).
+/// `processunmanagedticket` (`methods.go:3522-3561`, Phase 9 Slice P5).
 pub(crate) fn handle_process_unmanaged_ticket(
     srv: &ServerInner,
-    _ctx: &Ctx,
+    ctx: &Ctx,
     fields: &[GoValue],
 ) -> Result<String, RPCError> {
     let ticket_hash = req_str(fields, 0)?;
@@ -1298,7 +1377,7 @@ pub(crate) fn handle_process_unmanaged_ticket(
             "ticket hash must be provided",
         ));
     }
-    let _hash = Hash::from_str(ticket_hash)
+    let hash = Hash::from_str(ticket_hash)
         .map_err(|err| rpc_error(codes::INVALID_PARAMETER, err.to_string()))?;
 
     if srv.vsp_host.is_empty() {
@@ -1308,11 +1387,16 @@ pub(crate) fn handle_process_unmanaged_ticket(
         ));
     }
 
-    let _w = loaded_wallet(srv)?;
-    Err(rpc_error(
-        codes::UNIMPLEMENTED,
-        "VSP ticket management is not yet implemented (Phase 9)",
-    ))
+    let w = loaded_wallet(srv)?;
+    let vsp = w
+        .lookup_vsp(&srv.vsp_host)
+        .map_err(|err| convert_any_error(&err))?;
+    let ticket = w
+        .new_vsp_ticket(hash)
+        .map_err(|err| convert_any_error(&err))?;
+    vsp.process(ctx, ticket, None)
+        .map_err(|err| convert_any_error(&err))?;
+    Ok("null".to_string())
 }
 
 /// `mixaccount` (`methods.go:5649-5677`; Phase 11 deferred backend).

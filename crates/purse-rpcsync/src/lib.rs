@@ -16,7 +16,9 @@ pub mod syncer;
 
 pub use addr::normalize_address;
 pub use callbacks::Callbacks;
-pub use hooks::{LogLevel, MixAcceptError, MixingHook, SyncLogger, VotingHook, ZERO_MIX_SOURCE};
+pub use hooks::{
+    LogLevel, MixAcceptError, MixingHook, SyncLogger, VotingHook, WalletVotingHook, ZERO_MIX_SOURCE,
+};
 pub use semver::{REQUIRED_API_VERSION, Semver, semver_compatible};
 pub use syncer::{
     DEFAULT_RECONNECT_DELAY, DEFAULT_WAIT_POLL_LONG, DEFAULT_WAIT_POLL_SHORT, RpcOptions, Syncer,

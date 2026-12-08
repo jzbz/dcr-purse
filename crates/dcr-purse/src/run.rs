@@ -13,11 +13,13 @@ use std::sync::Arc;
 use std::thread;
 
 use dcroxide_wire::CurrencyNet;
+use purse_config::socks::{SocksProxy, build_dial_fn};
 use purse_config::{
     Config, ConfigEnv, CreateTempAction, FileLoggingSpec, INSECURE_PUB_PASSPHRASE, LoadOutcome,
     LoadedConfig, SIMULATION_PASSPHRASE, load_config, version,
 };
 use purse_ctx::Ctx;
+use purse_dcrutil::Amount;
 use purse_errors::Kind;
 use purse_ipc::PipeTx;
 use purse_jsonrpc::{BackendKind, Server};
@@ -27,7 +29,8 @@ use purse_loader::{
 };
 use purse_logging::{LogBackend, SubsystemLogger};
 use purse_prompt::{PromptIo, pass_prompt};
-use purse_wallet::{OfflineNetworkBackend, Wallet};
+use purse_ticketbuyer::{Config as TicketBuyerConfig, TB};
+use purse_wallet::{OfflineNetworkBackend, VspClient, VspClientConfig, VspPolicy, Wallet};
 use zeroize::Zeroizing;
 
 use crate::rpcsetup::{DaemonWalletSource, start_rpc_servers};
@@ -225,7 +228,7 @@ fn run_inner(
     }
 
     // Phase 8 OQ7 (a): fail explicitly with clear phase-deferred errors for
-    // Phases 9, 10, and 11 features.
+    // Phases 10 and 11 features.
     if let Some(reason) = check_phase_deferred_flags(&cfg) {
         dcrw_log.error(reason);
         return 1;
@@ -246,6 +249,8 @@ fn run_inner(
 
     // Open wallet on startup unless --noinitialload is set.
     let mut loaded_wallet: Option<Arc<Wallet>> = None;
+    let mut captured_pass: Option<Zeroizing<Vec<u8>>> = None;
+    let mut vsp_client: Option<Arc<VspClient>> = None;
     if !cfg.no_initial_load {
         let wallet_pass = if cfg.prompt_public_pass {
             match prompt_pass_cancellable(&ctx, "Enter public wallet passphrase", false) {
@@ -267,14 +272,98 @@ fn run_inner(
             Err(OpenOutcome::Failed) => return 1,
         };
 
+        // Attach subsystem loggers and SOCKS proxy dialer for VSP HTTP calls.
+        w.set_wallet_logger(Some(log_backend.logger("WLLT")));
+        w.set_vsp_logger(Some(log_backend.logger("VSPC")));
+        if !cfg.proxy.is_empty() {
+            let circuit_limit = u32::try_from(cfg.circuit_limit.max(0)).unwrap_or(0);
+            let dial_fn = build_dial_fn(Some(SocksProxy {
+                addr: cfg.proxy.clone(),
+                username: cfg.proxy_user.clone(),
+                password: cfg.proxy_pass.clone(),
+                tor_isolation: cfg.tor_isolation,
+                circuit_limit,
+            }));
+            w.set_dialer(Some(dial_fn));
+        }
+
         if !cfg.pass.is_empty() {
             let priv_pass = Zeroizing::new(cfg.pass.as_bytes().to_vec());
             if let Err(_err) = w.unlock(&priv_pass, None) {
                 dcrw_log.error("Incorrect passphrase in pass config setting.");
                 return 1;
             }
+            captured_pass = Some(priv_pass);
         } else {
-            start_prompt_pass(&ctx, &w, &cfg, dcrw_log);
+            captured_pass = start_prompt_pass(&ctx, &w, &cfg, dcrw_log);
+        }
+
+        // Configure VSP client and optionally resume managed tickets (`--vsp.sync`).
+        if !cfg.vsp_opts.url.is_empty() {
+            let purchase_name = if cfg.purchase_account.is_empty() {
+                "default"
+            } else {
+                cfg.purchase_account.as_str()
+            };
+            let purchase_acct = match w.account_number(purchase_name.as_bytes()) {
+                Ok(n) => n,
+                Err(err) => {
+                    dcrw_log.error(&format!(
+                        "Unable to resolve purchase account {purchase_name}: {err}"
+                    ));
+                    return 1;
+                }
+            };
+            let change_acct = if !cfg.change_account.is_empty() {
+                match w.account_number(cfg.change_account.as_bytes()) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        dcrw_log.error(&format!(
+                            "Unable to resolve change account {}: {err}",
+                            cfg.change_account
+                        ));
+                        return 1;
+                    }
+                }
+            } else {
+                if !cfg.mixing_enabled {
+                    dcrw_log
+                        .warn("No change account specified; using purchase account for VSP change");
+                }
+                purchase_acct
+            };
+
+            let vsp_cfg = VspClientConfig {
+                url: cfg.vsp_opts.url.clone(),
+                pub_key: cfg.vsp_opts.pub_key.clone(),
+                policy: VspPolicy {
+                    max_fee: w.vsp_max_fee(),
+                    fee_acct: purchase_acct,
+                    change_acct,
+                },
+            };
+            let client = match w.vsp(vsp_cfg) {
+                Ok(c) => c,
+                Err(err) => {
+                    dcrw_log.error(&format!("Unable to create VSP client: {err}"));
+                    return 1;
+                }
+            };
+
+            if cfg.vsp_opts.sync {
+                let tickets = match w.processed_tickets() {
+                    Ok(t) => t,
+                    Err(err) => {
+                        dcrw_log.error(&format!("Getting VSP tickets failed: {err}"));
+                        Vec::new()
+                    }
+                };
+                if let Err(err) = client.process_managed_tickets(&ctx, tickets) {
+                    dcrw_log.error(&format!("Adding tickets to VSP client failed: {err}"));
+                }
+            }
+
+            vsp_client = Some(client);
         }
 
         loaded_wallet = Some(w);
@@ -307,13 +396,17 @@ fn run_inner(
         log: dcrw_log.clone(),
     };
 
-    // Start chain synchronization or attach OfflineNetworkBackend when loaded.
+    // Start chain synchronization or attach OfflineNetworkBackend when loaded,
+    // and start the automatic ticket buyer if enabled (`dcrwallet.go:289-366`).
     let mut sync_handle = None;
+    let mut tb_handle = None;
     if let Some(w) = loaded_wallet.take() {
         if ctx.is_done() {
+            w.stop_vsp_clients();
             drop(w);
             return 0;
         }
+        let w_for_tb = Arc::clone(&w);
         if cfg.offline {
             w.set_network_backend(Some(Arc::new(OfflineNetworkBackend)));
             wallet_source.set_backend_kind(BackendKind::Other);
@@ -330,6 +423,90 @@ fn run_inner(
                 Ok(h) => sync_handle = Some(h),
                 Err(err) => {
                     dcrw_log.error(&err);
+                    w_for_tb.stop_vsp_clients();
+                    return 1;
+                }
+            }
+        }
+
+        if cfg.enable_ticket_buyer {
+            let purchase_name = if cfg.purchase_account.is_empty() {
+                "default"
+            } else {
+                cfg.purchase_account.as_str()
+            };
+            let purchase_acct = match w_for_tb.account_number(purchase_name.as_bytes()) {
+                Ok(n) => n,
+                Err(err) => {
+                    dcrw_log.error(&format!(
+                        "Unable to resolve purchase account {purchase_name}: {err}"
+                    ));
+                    w_for_tb.stop_vsp_clients();
+                    return 1;
+                }
+            };
+            let voting_acct = if !cfg.tb_opts.voting_account.is_empty() {
+                match w_for_tb.account_number(cfg.tb_opts.voting_account.as_bytes()) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        dcrw_log.error(&format!(
+                            "Unable to resolve voting account {}: {err}",
+                            cfg.tb_opts.voting_account
+                        ));
+                        w_for_tb.stop_vsp_clients();
+                        return 1;
+                    }
+                }
+            } else {
+                purchase_acct
+            };
+            let change_acct = if !cfg.change_account.is_empty() {
+                match w_for_tb.account_number(cfg.change_account.as_bytes()) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        dcrw_log.error(&format!(
+                            "Unable to resolve change account {}: {err}",
+                            cfg.change_account
+                        ));
+                        w_for_tb.stop_vsp_clients();
+                        return 1;
+                    }
+                }
+            } else {
+                purchase_acct
+            };
+
+            let tb_cfg = TicketBuyerConfig {
+                buy_tickets: cfg.enable_ticket_buyer,
+                account: purchase_acct,
+                voting_account: voting_acct,
+                maintain: Amount(cfg.tb_opts.balance_to_maintain_absolute),
+                limit: i64::try_from(cfg.tb_opts.limit).unwrap_or(i64::MAX),
+                mixing: cfg.mixing_enabled,
+                mixed_account: 0,
+                mixed_account_branch: cfg.mixed_branch,
+                ticket_split_account: 0,
+                change_account: change_acct,
+                mix_change: cfg.mix_change,
+                vsp: vsp_client.clone(),
+            };
+            let tb = TB::new(w_for_tb, tb_cfg).with_logger(Some(log_backend.logger("TKBY")));
+            let tb_ctx = ctx.clone();
+            let tb_pass = captured_pass.take().unwrap_or_default();
+            let tb_dcrw_log = dcrw_log.clone();
+            dcrw_log.info("Starting auto transaction creator");
+            match thread::Builder::new()
+                .name("ticketbuyer".to_string())
+                .spawn(move || {
+                    if let Err(err) = tb.run(&tb_ctx, &tb_pass)
+                        && !tb_ctx.is_done()
+                    {
+                        tb_dcrw_log.error(&format!("Transaction creator ended: {err}"));
+                    }
+                }) {
+                Ok(h) => tb_handle = Some(h),
+                Err(err) => {
+                    dcrw_log.error(&format!("failed to spawn ticketbuyer thread: {err}"));
                     return 1;
                 }
             }
@@ -342,13 +519,21 @@ fn run_inner(
     let _ = done.recv();
 
     // Reverse teardown order:
-    // 1. Wait for chain sync loop to stop and drop its Arc<Wallet>.
+    // 1. Wait for ticket buyer and chain sync loop to stop and drop their Arc<Wallet>.
+    if let Some(h) = tb_handle {
+        let _ = h.join();
+    }
     if let Some(h) = sync_handle {
         let _ = h.join();
     }
-    // 2. Drop `_rpc_guard` -> stops JSON-RPC server & waits for active calls.
-    // 3. Drop `_unload_guard` -> calls `loader.unload_wallet()` & closes store.
-    // 4. Drop `rotator_guard` -> flushes and closes gzip log rotator.
+    // 2. Stop any active VSP fee-payment background workers before unloading.
+    if let Some(w) = loader.loaded_wallet() {
+        w.stop_vsp_clients();
+    }
+    drop(vsp_client);
+    // 3. Drop `_rpc_guard` -> stops JSON-RPC server & waits for active calls.
+    // 4. Drop `_unload_guard` -> calls `loader.unload_wallet()` & closes store.
+    // 5. Drop `rotator_guard` -> flushes and closes gzip log rotator.
     let _ = &rotator_guard;
     if shutdown.is_requested() || ctx.is_done() {
         0
@@ -431,24 +616,10 @@ fn init_log_file(backend: &LogBackend, spec: &FileLoggingSpec) -> io::Result<()>
     backend.init_log_rotator(&spec.log_file, spec.size_kib)
 }
 
-/// Checks for features deferred past Phase 8 (Phase 8 OQ7 (a)).
+/// Checks for features deferred past Phase 9 (Phase 8 OQ7 (a)).
 fn check_phase_deferred_flags(cfg: &Config) -> Option<&'static str> {
     if cfg.spv {
         return Some("--spv mode is deferred to Phase 10 (not yet implemented in dcr-purse)");
-    }
-    if cfg.enable_voting {
-        return Some("--enablevoting is deferred to Phase 9 (not yet implemented in dcr-purse)");
-    }
-    if cfg.enable_ticket_buyer {
-        return Some(
-            "--enableticketbuyer is deferred to Phase 9 (not yet implemented in dcr-purse)",
-        );
-    }
-    if cfg.vsp_opts.sync || !cfg.vsp_opts.url.is_empty() {
-        return Some(
-            "VSP client options (--vsp.url / --vsp.sync) are deferred to Phase 9 \
-             (not yet implemented in dcr-purse)",
-        );
     }
     if cfg.mixing_enabled || cfg.mix_change {
         return Some(
@@ -529,12 +700,18 @@ fn prompt_pass_cancellable(
 }
 
 /// Prompts for the wallet's private passphrase on startup if `--promptpass` is
-/// set or the wallet needs initial account discovery (`dcrwallet.go:468-529`).
-fn start_prompt_pass(ctx: &Ctx, w: &Wallet, cfg: &Config, log: &SubsystemLogger) {
+/// set, `--enableticketbuyer` is enabled, or the wallet needs initial account
+/// discovery (`dcrwallet.go:468-529`).
+fn start_prompt_pass(
+    ctx: &Ctx,
+    w: &Wallet,
+    cfg: &Config,
+    log: &SubsystemLogger,
+) -> Option<Zeroizing<Vec<u8>>> {
     let mut should_prompt = cfg.prompt_pass;
 
     if w.watching_only() {
-        return;
+        return None;
     }
 
     match w.needs_accounts_sync() {
@@ -564,25 +741,25 @@ fn start_prompt_pass(ctx: &Ctx, w: &Wallet, cfg: &Config, log: &SubsystemLogger)
     }
 
     if !should_prompt {
-        return;
+        return None;
     }
 
     loop {
         if ctx.is_done() {
-            return;
+            return None;
         }
         if w.chain_params().net == CurrencyNet::SIM_NET
             && w.unlock(SIMULATION_PASSPHRASE.as_bytes(), None).is_ok()
         {
-            return;
+            return Some(Zeroizing::new(SIMULATION_PASSPHRASE.as_bytes().to_vec()));
         }
 
         let Ok(passphrase) = prompt_pass_cancellable(ctx, "Enter private passphrase", false) else {
-            return;
+            return None;
         };
 
         if w.unlock(&passphrase, None).is_ok() {
-            return;
+            return Some(passphrase);
         }
         println!("Incorrect password entered. Please try again.");
     }

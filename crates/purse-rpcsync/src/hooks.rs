@@ -5,11 +5,13 @@
 //! Optional voting, mixing, and logging hooks for [`Syncer`](crate::Syncer)
 //! (decided Phase 6 OQ9 (a), Spec 15 §5.2, §5.6, §8.3).
 
+use std::sync::Arc;
+
 use dcroxide_chainhash::Hash;
 use purse_ctx::Ctx;
 use purse_dcrd_client::MixMessage;
 use purse_errors::AnyError;
-use purse_wallet::VoteBits;
+use purse_wallet::{VoteBits, Wallet};
 
 /// Source ID attributed to mixing messages relayed by `dcrd`
 /// (`mixpool.ZeroSource`, Spec 15 §6).
@@ -47,6 +49,46 @@ pub trait VotingHook: Send + Sync {
         block_hash: &Hash,
         height: i32,
     ) -> Result<(), AnyError>;
+}
+
+/// Live [`VotingHook`] backed by [`Wallet`] (Phase 9 Slice P5): forwards
+/// `voting_enabled`, `manual_tickets`, `vote_bits`, and `vote_on_owned_tickets`
+/// directly to the loaded wallet.
+pub struct WalletVotingHook {
+    wallet: Arc<Wallet>,
+}
+
+impl WalletVotingHook {
+    /// Creates a voting hook backed by `wallet`.
+    #[must_use]
+    pub fn new(wallet: Arc<Wallet>) -> Self {
+        Self { wallet }
+    }
+}
+
+impl VotingHook for WalletVotingHook {
+    fn voting_enabled(&self) -> bool {
+        self.wallet.voting_enabled()
+    }
+
+    fn manual_tickets(&self) -> bool {
+        self.wallet.manual_tickets()
+    }
+
+    fn vote_bits(&self) -> VoteBits {
+        self.wallet.vote_bits()
+    }
+
+    fn vote_on_owned_tickets(
+        &self,
+        ctx: &Ctx,
+        winners: &[Hash],
+        block_hash: &Hash,
+        height: i32,
+    ) -> Result<(), AnyError> {
+        self.wallet
+            .vote_on_owned_tickets(ctx, winners, block_hash, height)
+    }
 }
 
 /// Outcome error from [`MixingHook::accept_mix_message_by_source`],

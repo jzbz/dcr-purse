@@ -251,13 +251,8 @@ fn createtemp_misuse_and_phase_deferred_flags_exit_1() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
 
-    // OQ7 (a): phase-deferred flags fail explicitly with clear message.
-    for (flag, expected_phase) in [
-        ("--spv", "Phase 10"),
-        ("--enablevoting", "Phase 9"),
-        ("--enableticketbuyer", "Phase 9"),
-        ("--mixing", "Phase 11"),
-    ] {
+    // OQ7 (a): remaining phase-deferred flags fail explicitly with clear message.
+    for (flag, expected_phase) in [("--spv", "Phase 10"), ("--mixing", "Phase 11")] {
         let out = Command::new(bin_path())
             .arg(format!("--appdata={}", tmp.path().display()))
             .arg("--simnet")
@@ -573,6 +568,72 @@ fn pipe_ipc_issueclientcert_mtls_and_piperx_shutdown() {
     assert!(
         status.success(),
         "expected clean exit 0 on --piperx EOF, got {status:?}"
+    );
+}
+
+#[test]
+fn enablevoting_and_enableticketbuyer_start_and_stop_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let port = free_loopback_port();
+    let listen_addr = format!("127.0.0.1:{port}");
+
+    let child = Command::new(bin_path())
+        .arg(format!("--appdata={}", tmp.path().display()))
+        .arg("--simnet")
+        .arg("--createtemp")
+        .arg("--offline")
+        .arg("--enablevoting")
+        .arg("--enableticketbuyer")
+        .arg("--ticketbuyer.limit=1")
+        .arg("--nogrpc")
+        .arg(format!("--rpclisten={listen_addr}"))
+        .arg("--username=testuser")
+        .arg("--password=testpass")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dcr-purse");
+
+    let cert_path = tmp.path().join("rpc.cert");
+    let ca_pem = wait_for_file(&cert_path, Duration::from_secs(10));
+    wait_for_tcp(&listen_addr, Duration::from_secs(10));
+
+    let (status, resp) = tls_jsonrpc_post(
+        &listen_addr,
+        &ca_pem,
+        None,
+        Some(("testuser", "testpass")),
+        r#"{"jsonrpc":"1.0","id":1,"method":"getvotechoices","params":[]}"#,
+    );
+    assert_eq!(status, 200);
+    assert!(resp["error"].is_null(), "{resp}");
+    assert!(resp["result"]["choices"].is_array(), "{resp}");
+
+    let (status, resp) = tls_jsonrpc_post(
+        &listen_addr,
+        &ca_pem,
+        None,
+        Some(("testuser", "testpass")),
+        r#"{"jsonrpc":"1.0","id":2,"method":"stop","params":[]}"#,
+    );
+    assert_eq!(status, 200);
+    assert!(resp["error"].is_null(), "{resp}");
+
+    let output = child.wait_with_output().expect("wait child");
+    assert!(
+        output.status.success(),
+        "expected exit 0, got {:?}; stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("Starting auto transaction creator"),
+        "expected ticketbuyer startup log, got: {combined}"
     );
 }
 

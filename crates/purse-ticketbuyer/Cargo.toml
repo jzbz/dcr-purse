@@ -1,0 +1,33 @@
+[package]
+name = "purse-ticketbuyer"
+description = "Automatic stake ticket buyer porting dcrwallet's ticketbuyer package (spec 11 §3.8, §5.13)"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+dcroxide-wire.workspace = true
+purse-ctx.workspace = true
+purse-dcrutil.workspace = true
+purse-errors.workspace = true
+purse-logging.workspace = true
+purse-wallet.workspace = true
+
+[dev-dependencies]
+dcroxide-chaincfg.workspace = true
+dcroxide-chainhash.workspace = true
+dcroxide-gcs.workspace = true
+dcroxide-stake.workspace = true
+dcroxide-txscript.workspace = true
+purse-snacl.workspace = true
+purse-store.workspace = true
+purse-testutil.workspace = true
+purse-udb.workspace = true
+redb.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -6,6 +6,7 @@
 #![allow(clippy::arithmetic_side_effects)]
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use dcroxide_chainhash::Hash;
 use dcroxide_dcrjson::{
@@ -512,7 +513,7 @@ pub(crate) fn handle_set_disapprove_percent(
 /// `settreasurypolicy` (`methods.go:3877-3931`).
 pub(crate) fn handle_set_treasury_policy(
     srv: &ServerInner,
-    _ctx: &Ctx,
+    ctx: &Ctx,
     fields: &[GoValue],
 ) -> Result<String, RPCError> {
     let w = loaded_wallet(srv)?;
@@ -548,14 +549,26 @@ pub(crate) fn handle_set_treasury_policy(
     w.set_treasury_key_policy(&pikey, policy, ticket_hash.as_ref())
         .map_err(|err| convert_any_error(&err))?;
 
-    check_vsp_vote_choice_update(&w, ticket_hash.as_ref())?;
+    let mut treasury_policy = BTreeMap::new();
+    treasury_policy.insert(
+        key_hex.to_ascii_lowercase(),
+        treasury_policy_str(policy).to_string(),
+    );
+    update_vsp_vote_choices(
+        &w,
+        ctx,
+        ticket_hash.as_ref(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &treasury_policy,
+    )?;
     Ok("null".to_string())
 }
 
 /// `settspendpolicy` (`methods.go:4008-4064`).
 pub(crate) fn handle_set_tspend_policy(
     srv: &ServerInner,
-    _ctx: &Ctx,
+    ctx: &Ctx,
     fields: &[GoValue],
 ) -> Result<String, RPCError> {
     let w = loaded_wallet(srv)?;
@@ -594,7 +607,16 @@ pub(crate) fn handle_set_tspend_policy(
     w.set_tspend_policy(&hash, policy, ticket_hash.as_ref())
         .map_err(|err| convert_any_error(&err))?;
 
-    check_vsp_vote_choice_update(&w, ticket_hash.as_ref())?;
+    let mut tspend_policy = BTreeMap::new();
+    tspend_policy.insert(hash.to_string(), treasury_policy_str(policy).to_string());
+    update_vsp_vote_choices(
+        &w,
+        ctx,
+        ticket_hash.as_ref(),
+        &BTreeMap::new(),
+        &tspend_policy,
+        &BTreeMap::new(),
+    )?;
     Ok("null".to_string())
 }
 
@@ -618,7 +640,7 @@ pub(crate) fn handle_set_tx_fee(
 /// `setvotechoice` (`methods.go:4780-4808`).
 pub(crate) fn handle_set_vote_choice(
     srv: &ServerInner,
-    _ctx: &Ctx,
+    ctx: &Ctx,
     fields: &[GoValue],
 ) -> Result<String, RPCError> {
     let w = loaded_wallet(srv)?;
@@ -640,7 +662,14 @@ pub(crate) fn handle_set_vote_choice(
     w.set_agenda_choices(ticket_hash.as_ref(), &choices)
         .map_err(|err| convert_any_error(&err))?;
 
-    check_vsp_vote_choice_update(&w, ticket_hash.as_ref())?;
+    update_vsp_vote_choices(
+        &w,
+        ctx,
+        ticket_hash.as_ref(),
+        &choices,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )?;
     Ok("null".to_string())
 }
 
@@ -716,42 +745,60 @@ fn account_number_or_not_found(w: &Wallet, name: &str) -> Result<u32, RPCError> 
     })
 }
 
-/// Mirrors Go's `updateVSPVoteChoices` (`methods.go:4810-4864`) up to the
-/// Phase 9 VSP client boundary: succeeds immediately when neither the named
-/// ticket nor any unspent unexpired ticket is registered with a VSP, and
-/// returns `ErrRPCUnimplemented` if a live VSP update would be required.
-fn check_vsp_vote_choice_update(w: &Wallet, ticket_hash: Option<&Hash>) -> Result<(), RPCError> {
-    if let Some(th) = ticket_hash {
-        match w.vsp_host_for_ticket(th) {
-            Ok(_) => {
-                return Err(rpc_error(
-                    codes::UNIMPLEMENTED,
-                    "VSP vote-choice synchronization is not yet implemented (Phase 9)",
-                ));
-            }
+fn treasury_policy_str(policy: u8) -> &'static str {
+    match policy {
+        dcroxide_stake::TREASURY_VOTE_YES => "yes",
+        dcroxide_stake::TREASURY_VOTE_NO => "no",
+        _ => "abstain",
+    }
+}
+
+/// Mirrors Go's `updateVSPVoteChoices` (`methods.go:4810-4864`, spec 11 §5.10):
+/// pushes updated agenda, tspend, or treasury-key preferences to the
+/// registered VSP client(s) for either a single ticket or all unspent
+/// unexpired tickets.
+fn update_vsp_vote_choices(
+    w: &Arc<Wallet>,
+    ctx: &Ctx,
+    ticket_hash: Option<&Hash>,
+    choices: &BTreeMap<String, String>,
+    tspend_policy: &BTreeMap<String, String>,
+    treasury_policy: &BTreeMap<String, String>,
+) -> Result<(), RPCError> {
+    let update_one = |th: &Hash| -> Result<(), AnyError> {
+        let host = match w.vsp_host_for_ticket(th) {
+            Ok(h) => h,
             Err(err) if err.is_kind(Kind::NotExist) => return Ok(()),
-            Err(err) => return Err(convert_any_error(&err)),
-        }
+            Err(err) => return Err(err),
+        };
+        let vsp = w.lookup_vsp(&host)?;
+        let ticket = w.new_vsp_ticket(*th)?;
+        vsp.set_vote_choice(ctx, &ticket, choices, tspend_policy, treasury_policy)
+    };
+
+    if let Some(th) = ticket_hash {
+        return update_one(th).map_err(|err| convert_any_error(&err));
     }
 
-    let mut vsp_needed = false;
+    let mut errs: Vec<String> = Vec::new();
+    let mut locked_err: Option<AnyError> = None;
     w.for_unspent_unexpired_tickets(|hash| -> Result<(), AnyError> {
-        match w.vsp_host_for_ticket(hash) {
-            Ok(_) => {
-                vsp_needed = true;
-                Ok(())
+        if let Err(err) = update_one(hash) {
+            if err.is_kind(Kind::Locked) && locked_err.is_none() {
+                locked_err = Some(err);
+            } else {
+                errs.push(err.to_string());
             }
-            Err(err) if err.is_kind(Kind::NotExist) => Ok(()),
-            Err(err) => Err(err),
         }
+        Ok(())
     })
     .map_err(|err| convert_any_error(&err))?;
 
-    if vsp_needed {
-        return Err(rpc_error(
-            codes::UNIMPLEMENTED,
-            "VSP vote-choice synchronization is not yet implemented (Phase 9)",
-        ));
+    if let Some(err) = locked_err {
+        return Err(convert_any_error(&err));
+    }
+    if !errs.is_empty() {
+        return Err(rpc_error(codes::WALLET, errs.join("; ")));
     }
     Ok(())
 }

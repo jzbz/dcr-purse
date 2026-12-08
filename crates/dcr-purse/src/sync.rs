@@ -17,7 +17,8 @@ use purse_ctx::Ctx;
 use purse_jsonrpc::BackendKind;
 use purse_logging::SubsystemLogger;
 use purse_rpcsync::{
-    DEFAULT_RECONNECT_DELAY, LogLevel as SyncLogLevel, RpcOptions, SyncLogger, rpc_sync_loop,
+    DEFAULT_RECONNECT_DELAY, LogLevel as SyncLogLevel, RpcOptions, SyncLogger, VotingHook,
+    WalletVotingHook, rpc_sync_loop,
 };
 use purse_wallet::Wallet;
 
@@ -81,6 +82,8 @@ pub(crate) fn spawn_rpc_sync_loop(
         .name("rpc-sync-loop".to_string())
         .spawn(move || {
             let source_for_cb = Arc::clone(&wallet_source);
+            let voting_hook: Arc<dyn VotingHook> =
+                Arc::new(WalletVotingHook::new(Arc::clone(&wallet)));
             rpc_sync_loop(
                 &ctx,
                 wallet,
@@ -106,6 +109,7 @@ pub(crate) fn spawn_rpc_sync_loop(
                     opts
                 },
                 move |syncer| {
+                    syncer.set_voting_hook(Some(Arc::clone(&voting_hook)));
                     source_for_cb.set_active_syncer(Some(Arc::downgrade(syncer)));
                 },
                 DEFAULT_RECONNECT_DELAY,

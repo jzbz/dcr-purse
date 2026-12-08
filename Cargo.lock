@@ -361,6 +361,7 @@ dependencies = [
  "dcroxide-wire",
  "purse-config",
  "purse-ctx",
+ "purse-dcrutil",
  "purse-errors",
  "purse-hdkeychain",
  "purse-ipc",
@@ -370,6 +371,7 @@ dependencies = [
  "purse-prompt",
  "purse-rpcsync",
  "purse-snacl",
+ "purse-ticketbuyer",
  "purse-wallet",
  "purse-wsrpc",
  "rustls",
@@ -1403,6 +1405,29 @@ dependencies = [
 name = "purse-testutil"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "purse-ticketbuyer"
+version = "0.1.0"
+dependencies = [
+ "dcroxide-chaincfg",
+ "dcroxide-chainhash",
+ "dcroxide-gcs",
+ "dcroxide-stake",
+ "dcroxide-txscript",
+ "dcroxide-wire",
+ "purse-ctx",
+ "purse-dcrutil",
+ "purse-errors",
+ "purse-logging",
+ "purse-snacl",
+ "purse-store",
+ "purse-testutil",
+ "purse-udb",
+ "purse-wallet",
+ "redb",
  "serde_json",
 ]
 

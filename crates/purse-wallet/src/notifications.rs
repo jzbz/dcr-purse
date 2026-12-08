@@ -1527,6 +1527,17 @@ impl MainTipChangedNotificationsClient {
         self.rx.as_ref()?.recv().ok()
     }
 
+    /// Blocks up to `timeout` waiting for the next tip-change notification.
+    pub fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Arc<MainTipChangedNotification>, std::sync::mpsc::RecvTimeoutError> {
+        match self.rx.as_ref() {
+            Some(rx) => rx.recv_timeout(timeout),
+            None => Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+        }
+    }
+
     /// Deregisters this client. Drops the rendezvous receiver first so any
     /// producer currently blocked in `notify_main_chain_tip_changed` unblocks
     /// immediately before acquiring the server lock.

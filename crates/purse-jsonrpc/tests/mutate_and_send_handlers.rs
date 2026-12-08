@@ -1367,9 +1367,9 @@ fn test_phase9_and_phase11_deferred_stubs_and_dead_names() {
     // negative minconf -> -8
     let (code, _) = err_code(addr, "purchaseticket", r#"["default", -1]"#);
     assert_eq!(code, -8);
-    // valid args -> -1 (ErrRPCUnimplemented, Phase 9 deferred)
+    // valid args on unfunded wallet -> reaches real purchase_tickets (-6 insufficient funds)
     let (code, _) = err_code(addr, "purchaseticket", r#"["default", 1]"#);
-    assert_eq!(code, -1);
+    assert_eq!(code, -6);
 
     // processunmanagedticket pre-backend exits
     let (code, _) = err_code(addr, "processunmanagedticket", r#"[""]"#);
@@ -1416,12 +1416,14 @@ fn test_phase9_and_phase11_deferred_stubs_and_dead_names() {
         .expect("start server 2");
     let addr2 = srv2.listen_addrs()[0];
 
-    let (code, _) = err_code(
+    let (code, msg) = err_code(
         addr2,
         "processunmanagedticket",
         &format!(r#"["{good_hash}"]"#),
     );
-    assert_eq!(code, -1);
+    // Live handler now calls Wallet::lookup_vsp -> NotExist (-4 wallet error).
+    assert_eq!(code, -4, "unexpected err: {msg}");
+    assert!(msg.contains("not found"), "unexpected msg: {msg}");
     let (code, _) = err_code(addr2, "mixaccount", "[]");
     assert_eq!(code, -1);
     let (code, _) = err_code(addr2, "mixoutput", r#"["bad-op"]"#);
@@ -1429,4 +1431,58 @@ fn test_phase9_and_phase11_deferred_stubs_and_dead_names() {
     let (code, _) = err_code(addr2, "mixoutput", &format!(r#"["{good_hash}:0"]"#));
     assert_eq!(code, -1);
     srv2.stop();
+}
+
+#[test]
+fn test_purchaseticket_signed_and_unsigned_jsonrpc() {
+    let dir = temp_test_dir("purchaseticket");
+    let w = simnet_test_wallet(&dir, 0x65);
+    let backend = Arc::new(RecordingBackend::new());
+    w.set_network_backend(Some(Arc::clone(&backend) as Arc<dyn NetworkBackend>));
+    let src: Arc<dyn WalletSource> = Arc::new(StaticWalletSource::new(Some(Arc::clone(&w))));
+    let srv = Server::start(
+        Ctx::background(),
+        ServerConfig::new(simnet_params()),
+        src,
+        vec![bind_ephemeral()],
+    )
+    .expect("start server");
+    let addr = srv.listen_addrs()[0];
+
+    // Seed a confirmed UTXO well above simnet minimum stake difficulty (2 DCR).
+    let a0 = ok_result(addr, "getnewaddress", "[]")
+        .as_str()
+        .unwrap()
+        .to_string();
+    let decoded = decode_address(&a0, &simnet_params()).unwrap();
+    seed_confirmed_funding_tx(&w, vec![(decoded, 10_000_000_000)]);
+
+    // 1. Unsigned ticket purchase (`dontsigntx = true`) returns CreateUnsignedTicketResult.
+    let unsigned = ok_result(
+        addr,
+        "purchaseticket",
+        r#"["default", 1, 1, 0, null, true]"#,
+    );
+    let tickets = unsigned["unsignedtickets"]
+        .as_array()
+        .expect("unsignedtickets array");
+    assert_eq!(tickets.len(), 1);
+    assert!(!tickets[0].as_str().unwrap().is_empty());
+    assert!(!unsigned["splittx"].as_str().unwrap().is_empty());
+
+    // 2. Signed ticket purchase rejects while wallet is locked (-13), then
+    // publishes split + ticket once unlocked and returns [ticket_hash].
+    let (code, _) = err_code(addr, "purchaseticket", r#"["default", 1, 1]"#);
+    assert_eq!(code, -13);
+    w.unlock(PRIV_PASS, None).expect("unlock wallet");
+    let signed = ok_result(addr, "purchaseticket", r#"["default", 1, 1]"#);
+    let hashes = signed.as_array().expect("ticket hashes array");
+    assert_eq!(hashes.len(), 1);
+    assert_eq!(hashes[0].as_str().unwrap().len(), 64);
+    assert!(
+        backend.published_hashes().len() >= 2,
+        "expected split + ticket published"
+    );
+
+    srv.stop();
 }

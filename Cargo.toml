@@ -74,6 +74,7 @@ redb = "=5.0.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.11"
+webpki-roots = "1"
 zeroize = "1.9"
 
 # redb is built with optimisations in test builds too: the store's

@@ -267,6 +267,7 @@ Phases are ordered by dependency and sized S/M/L/XL including tests. Every exit 
 
 - Ticket and vote construction, the purchase flow, vote orchestration with agenda/tspend/treasury policies, VSP client and fee-payment state machine, ticket buyer.
 - **Exit — milestone M4:** on simnet, dcr-purse buys tickets (solo and through a real vspd), votes on every block it is called for across an agenda vote and a tspend vote, and its votes are byte-equal to those a Go wallet with the same keys and preferences produces for the same blocks; the VSP request sequence equals Go's for scripted scenarios including fee expiry and restart.
+- **Status (2026-12-07):** open-question triage for [spec 11 §13](specs/11-staking-vsp.md) and Phase 0–8 carry-overs (`QK-0282`) is recorded in [PHASE9-QUESTIONS.md](PHASE9-QUESTIONS.md) and spec 11 §13; all ten questions (**OQ1 to OQ10**) are **decided (project owner, 2026-12-07)**, each as recommended **(a)**. Implementation is underway starting with slices P0–P1 (`purse-vsp` + `tools/oracle/cmd/staking`).
 
 ### Phase 10 — SPV *(L)* — spec 14
 

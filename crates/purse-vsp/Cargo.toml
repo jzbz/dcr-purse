@@ -1,0 +1,30 @@
+[package]
+name = "purse-vsp"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Decred VSP v3 HTTP/HTTPS client and wire types (vspd/client/v4 and vspd/types/v3)"
+
+[lints]
+workspace = true
+
+[dependencies]
+dcroxide-certgen.workspace = true
+dcroxide-dcrjson.workspace = true
+dcroxide-tlscrypto.workspace = true
+dcroxide-txscript.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+purse-ctx.workspace = true
+purse-errors.workspace = true
+purse-logging.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+dcroxide-chaincfg.workspace = true
+purse-testutil.workspace = true

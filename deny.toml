@@ -15,6 +15,9 @@ allow = [
     "BSD-3-Clause",
     "Unicode-3.0",
     "CC0-1.0",
+    # The Mozilla CA certificate bundle shipped by webpki-roots (rustls),
+    # matching dcroxide's deny.toml (Phase 9 OQ1 (a)).
+    "CDLA-Permissive-2.0",
 ]
 
 [bans]

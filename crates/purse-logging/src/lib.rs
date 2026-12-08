@@ -205,6 +205,13 @@ pub struct SubsystemLogger {
 }
 
 impl SubsystemLogger {
+    /// Returns the current configured [`LogLevel`] for this subsystem
+    /// (mirrors `slog.Logger.Level()`).
+    #[must_use]
+    pub fn level(&self) -> LogLevel {
+        self.backend.level(self.tag)
+    }
+
     /// Logs a `TRC` message.
     pub fn trace(&self, msg: &str) {
         self.backend

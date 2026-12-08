@@ -1512,6 +1512,8 @@ A mock VSP (HTTP server signing with a fixed Ed25519 key) is needed for state-ma
 
 ## 13. Open questions
 
+*(2026-12-07, decided, project owner — [PHASE9-QUESTIONS.md](../PHASE9-QUESTIONS.md)): all 18 items below were triaged into OQ1–OQ10 and decided as recommended `(a)` — Q9 hex-encoded (OQ4), Q12 reset on `ErrFeeExpired` + Q6/QK-0282/Q38 fixed (OQ2), single `payfee` on clean sync 200 OK while keeping `ErrFeeAlreadyReceived` recovery (OQ3), Q10 canonical URL key + Q15 opt-in `--vsp.sync` + Q22 key-len validation (OQ5), shutdown `Ctx` + cancellable 30 s/60 s HTTP timeouts + redacted `votingkey` trace dumps (OQ6), Q40–Q42/Q16/Q30/Q51 fixed with 7-tspend cap & `check_ssgen` (OQ7), Q19/Q39/Q43/Q47 kept with live `vspd` M4 verification (OQ8), `dcroxide_tlscrypto::verify::ED25519` pinned differentially against Go 1.27.4 (OQ9), and Milestone M4 live `vspd` simnet acceptance (OQ10).)*
+
 1. **Q9 (raw-byte treasury keys in `payfee`)**: reproduce the malformed request or hex-encode like the other paths? What vspd does with such a request was not checked (vspd server source is not among the pinned modules).
 2. **Q12**: confirm by experiment that an expired fee after a restart can reach `CreateVspPayment` with a nil fee address, and decide whether the port re-requests the fee address after `ErrFeeExpired`.
 3. **Q11**: what the VSP returns for a second identical `payfee` is assumed to be `ErrFeeAlreadyReceived` from the client's handling; UNVERIFIED against vspd.

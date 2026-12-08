@@ -250,6 +250,10 @@ pub struct Syncer {
     /// Snapshot of highest peer `InitialHeight` when initial sync started
     /// (`S12`: avoids dropping healthy peers during a long initial sync).
     initial_sync_target_height: AtomicI32,
+    /// Monotonic start instant of the active `Syncer::run` session, used to
+    /// allow every peer in the initial connect burst to raise
+    /// `initial_sync_target_height` before freezing against mid-sync tip creep.
+    run_started_at: Mutex<Option<Instant>>,
     /// Peer ID currently serving an in-flight `getheaders` (`S6`).
     active_header_peer: AtomicU64,
 
@@ -313,6 +317,7 @@ impl Syncer {
             run_started: AtomicBool::new(false),
             initial_sync_finished: AtomicBool::new(false),
             initial_sync_target_height: AtomicI32::new(0),
+            run_started_at: Mutex::new(None),
             active_header_peer: AtomicU64::new(0),
             remotes_mu: Mutex::new(RemotesState {
                 connecting: HashSet::new(),
@@ -601,6 +606,13 @@ impl Syncer {
             // Still validate rescan_point header exists (Spec 14 §4.12 step 5).
             let _ = self.wallet.block_header(&rp_hash)?;
         }
+
+        // Reset initial-sync target snapshot for this `run()` session.
+        self.initial_sync_target_height.store(0, Ordering::Release);
+        *self
+            .run_started_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
 
         // Start AddrBook (restart-safe per OQ2 (a)).
         self.lp.addr_book().start();
@@ -1089,18 +1101,35 @@ impl Syncer {
             self.remotes_cv.notify_all();
         }
 
-        // Track initial-sync target height (`S12`), ignoring small tip creep
-        // while a long initial sync is running.
-        let mut cur_target = self.initial_sync_target_height.load(Ordering::Acquire);
-        while cur_target == 0 || rp.initial_height() > cur_target.saturating_add(100) {
-            match self.initial_sync_target_height.compare_exchange(
-                cur_target,
-                rp.initial_height(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(v) => cur_target = v,
+        // Track initial-sync target height (`S12`). During the initial
+        // peer-connect burst (first 30 s of `Syncer::run`), always take the
+        // maximum positive advertised height so a straggler connecting first
+        // cannot pin `initial_sync_target_height` below the honest peers' tip.
+        // After the burst, ignore small mid-sync tip creep (<= 100 blocks) so
+        // healthy peers connected at sync start are not dropped during a long
+        // initial sync.
+        const INITIAL_PEER_BURST_WINDOW: Duration = Duration::from_secs(30);
+        let peer_init_h = rp.initial_height();
+        if peer_init_h > 0 {
+            let in_startup_burst = self
+                .run_started_at
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none_or(|t| t.elapsed() < INITIAL_PEER_BURST_WINDOW);
+            let mut cur_target = self.initial_sync_target_height.load(Ordering::Acquire);
+            while cur_target == 0
+                || (in_startup_burst && peer_init_h > cur_target)
+                || peer_init_h > cur_target.saturating_add(100)
+            {
+                match self.initial_sync_target_height.compare_exchange(
+                    cur_target,
+                    peer_init_h,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(v) => cur_target = v,
+                }
             }
         }
 

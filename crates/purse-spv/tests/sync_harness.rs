@@ -1230,7 +1230,10 @@ fn cfilter_watchdog_recovers_after_stall_and_straggler_disconnected() {
     let syncer = fast_syncer(
         Arc::clone(&wallet),
         tmp.path(),
-        vec![peer.addr_string(), straggler.addr_string()],
+        // List straggler first so it often wins the initial handshake race
+        // before the honest peer connects (verifying `initial_sync_target_height`
+        // still rises to the honest peer's tip during the startup burst).
+        vec![straggler.addr_string(), peer.addr_string()],
         cfg,
     );
 

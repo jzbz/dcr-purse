@@ -1,0 +1,35 @@
+[package]
+name = "purse-p2p"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Decred SPV P2P protocol-11 peer client, address book, LRU, and HTTPS seeder (dcrwallet p2p/ and lru/)"
+
+[lints]
+workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+dcroxide-addrmgr.workspace = true
+dcroxide-chaincfg.workspace = true
+dcroxide-chainhash.workspace = true
+dcroxide-connmgr.workspace = true
+dcroxide-crypto.workspace = true
+dcroxide-gcs.workspace = true
+dcroxide-tlscrypto.workspace = true
+dcroxide-wire.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+purse-config.workspace = true
+purse-ctx.workspace = true
+purse-errors.workspace = true
+purse-logging.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+purse-testutil.workspace = true
+tempfile = "3"

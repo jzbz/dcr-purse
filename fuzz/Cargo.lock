@@ -334,6 +334,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "dcroxide-addrmgr"
+version = "0.1.0"
+source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+dependencies = [
+ "dcroxide-crypto",
+ "dcroxide-dcrjson",
+ "dcroxide-wire",
+ "serde",
+ "serde_json",
+ "sha3",
+]
+
+[[package]]
 name = "dcroxide-base58"
 version = "0.1.0"
 source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
@@ -373,6 +386,27 @@ version = "0.1.0"
 source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
 dependencies = [
  "dcroxide-crypto",
+]
+
+[[package]]
+name = "dcroxide-connmgr"
+version = "0.1.0"
+source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+dependencies = [
+ "dcroxide-addrmgr",
+ "dcroxide-containers",
+ "dcroxide-crypto",
+ "dcroxide-dcrjson",
+ "dcroxide-ratelimit",
+ "siphasher",
+]
+
+[[package]]
+name = "dcroxide-containers"
+version = "0.1.0"
+source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+dependencies = [
+ "siphasher",
 ]
 
 [[package]]
@@ -430,6 +464,11 @@ dependencies = [
  "rustls-webpki",
  "zeroize",
 ]
+
+[[package]]
+name = "dcroxide-ratelimit"
+version = "0.1.0"
+source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
 
 [[package]]
 name = "dcroxide-rpctypes"
@@ -599,7 +638,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1054,6 +1093,7 @@ version = "0.1.0"
 name = "purse-fuzz"
 version = "0.0.0"
 dependencies = [
+ "dcroxide-addrmgr",
  "dcroxide-chaincfg",
  "dcroxide-chainhash",
  "dcroxide-dcrec",
@@ -1067,6 +1107,7 @@ dependencies = [
  "purse-hdkeychain",
  "purse-jsonrpc",
  "purse-mixsolver",
+ "purse-p2p",
  "purse-rpctypes",
  "purse-seed",
  "purse-store",
@@ -1135,6 +1176,29 @@ name = "purse-mixsolver"
 version = "0.1.0"
 dependencies = [
  "dcroxide-crypto",
+]
+
+[[package]]
+name = "purse-p2p"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "dcroxide-addrmgr",
+ "dcroxide-chaincfg",
+ "dcroxide-chainhash",
+ "dcroxide-connmgr",
+ "dcroxide-crypto",
+ "dcroxide-gcs",
+ "dcroxide-tlscrypto",
+ "dcroxide-wire",
+ "flate2",
+ "purse-config",
+ "purse-ctx",
+ "purse-errors",
+ "purse-logging",
+ "rustls",
+ "serde_json",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -1406,7 +1470,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1564,6 +1628,17 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+]
+
+[[package]]
+name = "sha3"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
+dependencies = [
+ "digest",
+ "keccak",
+ "sponge-cursor",
 ]
 
 [[package]]

@@ -18,6 +18,7 @@ cargo-fuzz = true
 # networks from, and the script engine it verifies signatures with: already
 # in the graph through purse-txauthor.  The rev is the root workspace's
 # dcroxide pin and moves with it.
+dcroxide-addrmgr = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-dcrec = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
@@ -31,6 +32,7 @@ purse-errors = { path = "../crates/purse-errors" }
 purse-hdkeychain = { path = "../crates/purse-hdkeychain" }
 purse-jsonrpc = { path = "../crates/purse-jsonrpc" }
 purse-mixsolver = { path = "../crates/purse-mixsolver" }
+purse-p2p = { path = "../crates/purse-p2p" }
 purse-rpctypes = { path = "../crates/purse-rpctypes" }
 purse-seed = { path = "../crates/purse-seed" }
 purse-store = { path = "../crates/purse-store" }
@@ -142,6 +144,13 @@ bench = false
 [[bin]]
 name = "jsonrpc_parse"
 path = "fuzz_targets/jsonrpc_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "p2p_peer"
+path = "fuzz_targets/p2p_peer.rs"
 test = false
 doc = false
 bench = false

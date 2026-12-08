@@ -2659,3 +2659,5 @@ scheduled as such.
 12. **Peer selection randomness**: Go's map iteration gives non-uniform but effectively random
     selection. The port needs an explicit policy (uniform random among eligible peers is
     proposed).
+
+*(2026-12-08, decided, project owner — [PHASE10-QUESTIONS.md](../PHASE10-QUESTIONS.md): all nine Phase 10 open questions OQ1–OQ9 were decided as recommended `(a)`, settling items 1–12 above, ADR-0009 Open point 3 (`dcroxide-addrmgr` verified differentially against Go `addrmgr v3.0.0`), ADR-0014 SPV pipeline scope (`S1–S6`, `S10`, `S12`, `S13`, `S15`, `R6–R8`, with `S8` added only if profiling requires it), and Milestone M5 live acceptance + benchmark scope.)*

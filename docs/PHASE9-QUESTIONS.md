@@ -31,5 +31,5 @@ recommendations").
 | **P3** | `purse-wallet::vsp` (`VspClient`, `VspTicket`, fee-payment state machine, `create_vsp_payment`, queries, `ChainSwitch` prune hook) + mock-VSP state-machine tests | done |
 | **P4** | `crates/purse-ticketbuyer` (`Config`, `TB`, window arithmetic, balance-to-maintain, concurrent/cancelled purchases, `TKBY` logging) + window oracle tests | done |
 | **P5** | Wiring in `purse-rpcsync` (`WalletVotingHook`), `purse-jsonrpc` (`purchaseticket`, `processunmanagedticket`, VSP propagation in `setvotechoice`/`settreasurypolicy`/`settspendpolicy`), and `dcr-purse` (enable `--enablevoting`, `--enableticketbuyer`, `--vsp.*`, `--ticketbuyer.*`, startup/teardown) + `daemon_e2e` tests | done |
-| **P6** | Milestone M4 live simnet acceptance (`dcrd release-v2.1.7` + real `vspd` + Go `dcrwallet 54b85b33` + `dcr-purse`: solo/VSP purchase, agenda & tspend byte-equal voting, fee expiry & restart recovery) | pending |
-| **P7** | `docs/PARITY.md`, `docs/QUIRKS.md`, `docs/PHASE9-EXIT.md`, `README.md`, and 4-platform CI verification | pending |
+| **P6** | Milestone M4 live simnet acceptance (`dcrd release-v2.1.7` + real `vspd release-v1.5.0` + Go `dcrwallet 54b85b33` + `dcr-purse`: solo/VSP purchase, agenda & tspend byte-equal voting, fee expiry & restart recovery) | done |
+| **P7** | `docs/PARITY.md`, `docs/QUIRKS.md`, `docs/PHASE9-EXIT.md`, `README.md`, and 4-platform CI verification | done |

@@ -49,7 +49,10 @@ ctrlc = "3.5"
 dcroxide-winsvc.workspace = true
 
 [dev-dependencies]
+dcroxide-chainhash.workspace = true
+dcroxide-stake.workspace = true
 dcroxide-tlscrypto.workspace = true
 purse-hdkeychain.workspace = true
+purse-vsp.workspace = true
 rustls.workspace = true
 tempfile = "3"

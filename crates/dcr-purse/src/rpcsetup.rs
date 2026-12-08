@@ -27,11 +27,12 @@ use purse_errors::AnyError;
 use purse_ipc::PipeTx;
 use purse_jsonrpc::{
     AuthConfig, BackendKind, Loggers, PassthroughCaller, PassthroughError, Server, ServerConfig,
-    TlsConfig, VersionInfo, WalletSource,
+    SpvPeerInfo, TlsConfig, VersionInfo, WalletSource,
 };
 use purse_loader::Loader;
 use purse_logging::{LogBackend, SubsystemLogger};
 use purse_rpcsync::Syncer;
+use purse_spv::Syncer as SpvSyncer;
 use purse_wallet::Wallet;
 use serde_json::value::RawValue;
 
@@ -43,6 +44,7 @@ pub(crate) struct DaemonWalletSource {
     loader: Arc<Loader>,
     backend_kind: Mutex<BackendKind>,
     active_syncer: Mutex<Option<Weak<Syncer>>>,
+    active_spv_syncer: Mutex<Option<Weak<SpvSyncer>>>,
     backup_dir: PathBuf,
 }
 
@@ -53,11 +55,12 @@ impl DaemonWalletSource {
             loader,
             backend_kind: Mutex::new(BackendKind::None),
             active_syncer: Mutex::new(None),
+            active_spv_syncer: Mutex::new(None),
             backup_dir,
         }
     }
 
-    /// Updates the reported backend kind (e.g. `DcrdRpc`, `Other`, `None`).
+    /// Updates the reported backend kind (e.g. `DcrdRpc`, `Spv`, `Other`, `None`).
     pub(crate) fn set_backend_kind(&self, kind: BackendKind) {
         *self
             .backend_kind
@@ -70,6 +73,15 @@ impl DaemonWalletSource {
     pub(crate) fn set_active_syncer(&self, syncer: Option<Weak<Syncer>>) {
         *self
             .active_syncer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = syncer;
+    }
+
+    /// Updates the currently active SPV [`SpvSyncer`] used for `getpeerinfo`
+    /// and `walletinfo`.
+    pub(crate) fn set_active_spv_syncer(&self, syncer: Option<Weak<SpvSyncer>>) {
+        *self
+            .active_spv_syncer
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = syncer;
     }
@@ -96,6 +108,43 @@ impl WalletSource for DaemonWalletSource {
             .and_then(Weak::upgrade)?;
         syncer.rpc()?;
         Some(Arc::new(SyncerPassthrough { syncer }))
+    }
+
+    fn spv_peers(&self) -> Vec<SpvPeerInfo> {
+        let Some(syncer) = self
+            .active_spv_syncer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(Weak::upgrade)
+        else {
+            return Vec::new();
+        };
+        let mut peers: Vec<SpvPeerInfo> = syncer
+            .get_remote_peers()
+            .into_values()
+            .map(|rp| SpvPeerInfo {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_possible_wrap,
+                    reason = "Spec 14 §3.7 truncates u64 peer id to int32(rp.ID())"
+                )]
+                id: rp.id() as i32,
+                addr: rp.remote_addr().to_string(),
+                addr_local: rp.local_addr().to_string(),
+                services: rp.services().0,
+                version: rp.pver(),
+                sub_ver: rp.ua().to_string(),
+                starting_height: i64::from(rp.initial_height()),
+                #[allow(
+                    clippy::cast_possible_wrap,
+                    reason = "Spec 14 §3.7 casts ban score to int32"
+                )]
+                ban_score: rp.ban_score() as i32,
+            })
+            .collect();
+        peers.sort_by_key(|p| p.id);
+        peers
     }
 
     fn backup_dir(&self) -> Option<PathBuf> {

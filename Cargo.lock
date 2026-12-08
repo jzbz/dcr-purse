@@ -357,7 +357,9 @@ dependencies = [
  "dcroxide-chaincfg",
  "dcroxide-chainhash",
  "dcroxide-dcrjson",
+ "dcroxide-gcs",
  "dcroxide-stake",
+ "dcroxide-standalone",
  "dcroxide-tlscrypto",
  "dcroxide-winsvc",
  "dcroxide-wire",
@@ -370,9 +372,11 @@ dependencies = [
  "purse-jsonrpc",
  "purse-loader",
  "purse-logging",
+ "purse-p2p",
  "purse-prompt",
  "purse-rpcsync",
  "purse-snacl",
+ "purse-spv",
  "purse-ticketbuyer",
  "purse-vsp",
  "purse-wallet",
@@ -1453,6 +1457,35 @@ dependencies = [
  "sha2",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "purse-spv"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "dcroxide-addrmgr",
+ "dcroxide-chaincfg",
+ "dcroxide-chainhash",
+ "dcroxide-crypto",
+ "dcroxide-dcrec",
+ "dcroxide-gcs",
+ "dcroxide-stake",
+ "dcroxide-standalone",
+ "dcroxide-txscript",
+ "dcroxide-wire",
+ "purse-chain",
+ "purse-ctx",
+ "purse-dcrutil",
+ "purse-errors",
+ "purse-logging",
+ "purse-p2p",
+ "purse-snacl",
+ "purse-store",
+ "purse-testutil",
+ "purse-wallet",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

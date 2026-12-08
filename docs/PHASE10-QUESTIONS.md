@@ -45,9 +45,9 @@ Prior ADRs already govern the fixed invariants carried into Phase 10:
 |---|---|---|
 | **P0** | Record OQ1–OQ9 (`PHASE10-QUESTIONS.md`, spec 14 §12, brief), add `dcroxide-addrmgr`/`dcroxide-connmgr` to workspace, build `tools/oracle/cmd/spv` (`addrmgr v3.0.0`, `version`, `lru`, `backoff`, `banscore`, `seeders`), verify `dcroxide-addrmgr` differential (ADR-0009 Open point 3) | done |
 | **P1** | `crates/purse-p2p` (`lru::Cache`, `AddrBook` over `dcroxide-addrmgr`, HTTPS seeder, `LocalPeer`, `RemotePeer`, pver-11 handshake, OS-threaded reader/writer/trickler/pinger, request/handler state machines, `DynamicBanScore`) + fake-peer tests + `fuzz/fuzz_targets/p2p_peer.rs` | done |
-| **P2** | `crates/purse-spv` core (`rescan.rs` filter matching, `NetworkBackend` impl, peer management & backoff, `getinitstate` tspend validation, `inv`/`getdata` relay, `sendheaders` announcement & reorg handling, `Notifications`) | pending |
-| **P3** | `crates/purse-spv` ADR-0014 initial-sync pipeline (`S1–S6`, `S10`, `S12`, `S13`, `S15` + ADR-0019 `FB1`/`FB2`/`FB11–13`, `R6–R8`) + adversarial fake-peer integration test suite | pending |
-| **P4** | Wire `--spv`, `--spvconnect`, `--spvdisablerelaytx`, `spv_loop`, `PEER`/`SYNC`/`AMGR` loggers, and `spv_peers` into `crates/dcr-purse` & `crates/purse-jsonrpc` + `daemon_e2e` SPV tests | pending |
+| **P2** | `crates/purse-spv` core (`rescan.rs` filter matching, `NetworkBackend` impl, peer management & backoff, `getinitstate` tspend validation, `inv`/`getdata` relay, `sendheaders` announcement & reorg handling, `Notifications`) | done |
+| **P3** | `crates/purse-spv` ADR-0014 initial-sync pipeline (`S1–S6`, `S10`, `S12`, `S13`, `S15` + ADR-0019 `FB1`/`FB2`/`FB11–13`, `R6–R8`) + adversarial fake-peer integration test suite | done |
+| **P4** | Wire `--spv`, `--spvconnect`, `--spvdisablerelaytx`, `spv_loop`, `PEER`/`SYNC`/`AMGR` loggers, and `spv_peers` into `crates/dcr-purse` & `crates/purse-jsonrpc` + `daemon_e2e` SPV tests | done |
 | **P5** | Live Milestone M5 acceptance (`dcrd release-v2.1.7` + `dcroxide 1587ca1` mixed simnet + live `testnet3` paired SPV sync against Go `dcrwallet 54b85b33`) | pending |
 | **P6** | ADR-0014 Phase 10 SPV benchmark harness (8 local nodes + 20/50/150 ms RTT + bandwidth-cap relay + Go counterpart) + quiet `machine d1` run of record | pending |
 | **P7** | `docs/PARITY.md`, `docs/QUIRKS.md`, `docs/SKEW.md`, `docs/PHASE10-EXIT.md`, `docs/bench-ledger.md`, `README.md`, and 4-platform CI verification | pending |

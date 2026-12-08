@@ -45,10 +45,12 @@ purse-ipc = { path = "crates/purse-ipc" }
 purse-jsonrpc = { path = "crates/purse-jsonrpc" }
 purse-loader = { path = "crates/purse-loader" }
 purse-logging = { path = "crates/purse-logging" }
+purse-p2p = { path = "crates/purse-p2p" }
 purse-prompt = { path = "crates/purse-prompt" }
 purse-rpcsync = { path = "crates/purse-rpcsync" }
 purse-seed = { path = "crates/purse-seed" }
 purse-snacl = { path = "crates/purse-snacl" }
+purse-spv = { path = "crates/purse-spv" }
 purse-store = { path = "crates/purse-store" }
 purse-testutil = { path = "crates/purse-testutil" }
 purse-ticketbuyer = { path = "crates/purse-ticketbuyer" }

@@ -47,7 +47,9 @@ use purse_chain::{
     checkpoint_hash,
 };
 use purse_errors::{AnyError, Kind, Op, e, errorf};
-use purse_store::{BirthState, CFilterRow, Hash32, HeaderBytes, WriteTx};
+use purse_store::{
+    BirthState, BlockRow, CFilterRow, ChainBlock, Hash32, HeaderBytes, InitialSync, WriteTx,
+};
 use purse_udb::txstore::{TxRead, TxRecord, TxStore, birth_state, set_birth_state};
 
 use crate::ctx::Ctx;
@@ -370,6 +372,182 @@ impl Wallet {
             }
         }
         Ok(watch)
+    }
+
+    /// Initial-sync fast path for [`chain_switch`](Self::chain_switch) using
+    /// ADR-0014 S3 relaxed batch durability (`InitialSync::batch` /
+    /// `SyncBatch::connect_blocks`, durable at least every 50 batches and on
+    /// `InitialSync::finish`).
+    ///
+    /// Takes the relaxed bulk-connect path ONLY when:
+    /// - `chain` is purely extending the current main-chain tip (`no reorg`),
+    /// - `have_cfilters_row` is set,
+    /// - no node carries `relevant_txs`, stake disapproval (`vote_bits & 1 == 0`),
+    ///   a checkpoint mismatch, or a pending birthday resolution, and
+    /// - no unmined transactions are present to prune.
+    ///
+    /// Otherwise transparently delegates to the full durable
+    /// [`chain_switch`](Self::chain_switch).
+    ///
+    /// # Errors
+    ///
+    /// Wrapped in `wallet.ChainSwitch`.
+    pub fn chain_switch_initial_sync(
+        &self,
+        ctx: &Ctx,
+        sync: &mut InitialSync<'_>,
+        forest: &mut SidechainForest,
+        chain: &[BlockNode],
+    ) -> Result<Vec<BlockNode>, AnyError> {
+        const OP: Op = Op::new("wallet.ChainSwitch");
+        if chain.is_empty() {
+            return Err(e!(OP, Kind::Invalid, "zero-length chain").into());
+        }
+
+        // Pre-check eligibility in a single read view.
+        let (tip_hash, tip_height, have_cfilters, birth, has_unmined) = self
+            .store()
+            .view(|tx| -> Result<_, AnyError> {
+                let mut r = tx;
+                let (th, h) = self.tx_store().main_chain_tip(&mut r)?;
+                let have_cf = r
+                    .have_cfilters_row()
+                    .map_err(|err| AnyError::new(err.to_string()))?;
+                let bs = birth_state(&mut r)?;
+                let unmined = !self.tx_store().unmined_txs(&mut r)?.is_empty();
+                Ok((Hash(th.0), h, have_cf, bs, unmined))
+            })
+            .map_err(wrap(OP))?;
+
+        let first_height = i32::try_from(chain[0].header.height)
+            .map_err(|_| e!(OP, Kind::Invalid, "fork height exceeds i32::MAX"))?;
+        let last_node = &chain[chain.len().saturating_sub(1)];
+        let new_tip_height = i32::try_from(last_node.header.height)
+            .map_err(|_| e!(OP, Kind::Invalid, "tip height exceeds i32::MAX"))?;
+
+        let is_pure_extension = have_cfilters
+            && !has_unmined
+            && tip_height.checked_add(1) == Some(first_height)
+            && chain[0].header.prev_block == tip_hash;
+
+        let mut can_use_relaxed = is_pure_extension;
+        if can_use_relaxed {
+            let mut expected_prev = tip_hash;
+            let mut expected_h = chain[0].header.height;
+            for n in chain {
+                if n.relevant_txs.is_some()
+                    || (n.header.vote_bits & 1) == 0
+                    || n.header.height == 0
+                    || n.header.height != expected_h
+                    || n.header.prev_block != expected_prev
+                {
+                    can_use_relaxed = false;
+                    break;
+                }
+                let nh = i32::try_from(n.header.height)
+                    .map_err(|_| e!(OP, Kind::Invalid, "block height exceeds i32::MAX"))?;
+                if let Some(ckpt) = checkpoint_hash(self.chain_params().net, nh)
+                    && n.hash != ckpt
+                {
+                    return Err(e!(
+                        OP,
+                        Kind::Consensus,
+                        errorf!(
+                            "block hash {} does not satisfy checkpoint hash {ckpt} for height {nh}",
+                            n.hash
+                        )
+                    )
+                    .into());
+                }
+                if let Some(bs) = &birth {
+                    let resolves_time = bs.set_from_time && i64::from(n.header.timestamp) > bs.time;
+                    let resolves_height =
+                        bs.set_from_height && Some(n.header.height) == bs.height.checked_add(1);
+                    if resolves_time || resolves_height {
+                        can_use_relaxed = false;
+                        break;
+                    }
+                    let takes_no_filter = match (bs.set_from_height, bs.set_from_time) {
+                        (_, false) => n.header.height < bs.height,
+                        (false, true) => i64::from(n.header.timestamp) <= bs.time,
+                        (true, true) => {
+                            n.header.height < bs.height && i64::from(n.header.timestamp) <= bs.time
+                        }
+                    };
+                    if n.filter_v2.is_none() && !takes_no_filter {
+                        return Err(e!(
+                            OP,
+                            Kind::Invalid,
+                            "a block at or above the birthday height needs its committed filter"
+                        )
+                        .into());
+                    }
+                } else if n.filter_v2.is_none() {
+                    return Err(e!(
+                        OP,
+                        Kind::Invalid,
+                        "a block at or above the birthday height needs its committed filter"
+                    )
+                    .into());
+                }
+                expected_prev = n.hash;
+                expected_h = expected_h.saturating_add(1);
+            }
+        }
+
+        if !can_use_relaxed {
+            return self.chain_switch(ctx, forest, chain);
+        }
+
+        // Materialize bulk rows outside the write lock, then connect in one
+        // relaxed SyncBatch transaction (ADR-0014 S3).
+        let mut rows = Vec::with_capacity(chain.len());
+        let mut headers = Vec::with_capacity(chain.len());
+        let mut filters: Vec<Option<CFilterRow>> = Vec::with_capacity(chain.len());
+        let mut attached_hashes = Vec::with_capacity(chain.len());
+        for n in chain {
+            rows.push(BlockRow {
+                hash: Hash32(n.hash.0),
+                time: i64::from(n.header.timestamp),
+                vote_bits: n.header.vote_bits,
+                invalid: false,
+                wallet_txs: 0,
+            });
+            headers.push(HeaderBytes(n.header.serialize()));
+            filters.push(n.filter_v2.as_ref().map(|f| CFilterRow {
+                key: blockcf2::key(&n.header.merkle_root),
+                filter: f.bytes().to_vec(),
+            }));
+            attached_hashes.push(n.hash);
+        }
+
+        let start_height = chain[0].header.height;
+        sync.batch(|batch| -> Result<(), purse_store::Error> {
+            let blocks: Vec<ChainBlock<'_>> = rows
+                .iter()
+                .zip(headers.iter())
+                .zip(filters.iter())
+                .map(|((row, header), filter)| ChainBlock {
+                    row,
+                    header,
+                    filter: filter.as_ref(),
+                })
+                .collect();
+            batch.connect_blocks(start_height, &blocks)
+        })
+        .map_err(|err| e!(OP, AnyError::new(err.to_string())))?;
+
+        forest.prune_chain(chain);
+        forest.prune(new_tip_height, self.chain_params());
+
+        self.ntfn_server()
+            .notify_main_chain_tip_changed(MainTipChangedNotification {
+                attached_blocks: attached_hashes,
+                detached_blocks: Vec::new(),
+                new_height: new_tip_height,
+            });
+
+        Ok(Vec::new())
     }
 
     /// Go's `ChainSwitch` (`wallet/chainntfns.go:91-316`): extends the wallet's

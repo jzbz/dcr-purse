@@ -183,30 +183,23 @@ func handleBanScore(raw json.RawMessage) (any, error) {
 
 func handleBackoff(raw json.RawMessage) (any, error) {
 	var in struct {
-		Steps int `json:"steps"`
+		DurationsNS []int64 `json:"durations_ns"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, err
 	}
-	// Exact formula from dcrwallet spv/sync.go nextBackoff.
+	// Exact formula from dcrwallet spv/sync.go:615-619 nextBackoff(d time.Duration).
 	const (
-		minBackoff = 100 * time.Millisecond
-		maxBackoff = time.Minute
+		minBackoff = 5 * time.Second
+		maxBackoff = 90 * time.Second
 	)
-	dur := time.Duration(0)
-	out := make([]int64, 0, in.Steps)
-	for range in.Steps {
-		if dur == 0 {
-			dur = minBackoff
-		} else {
-			dur *= 2
-			if dur > maxBackoff {
-				dur = maxBackoff
-			}
-		}
-		out = append(out, dur.Nanoseconds())
+	out := make([]int64, 0, len(in.DurationsNS))
+	for _, ns := range in.DurationsNS {
+		d := time.Duration(ns)
+		next := min(minBackoff+d*95/100, maxBackoff)
+		out = append(out, next.Nanoseconds())
 	}
-	return map[string]any{"durations_ns": out}, nil
+	return map[string]any{"next_ns": out}, nil
 }
 
 func handleAddrMgrCheck(raw json.RawMessage) (any, error) {

@@ -252,7 +252,8 @@ fn createtemp_misuse_and_phase_deferred_flags_exit_1() {
     assert_eq!(out.status.code(), Some(1));
 
     // OQ7 (a): remaining phase-deferred flags fail explicitly with clear message.
-    for (flag, expected_phase) in [("--spv", "Phase 10"), ("--mixing", "Phase 11")] {
+    {
+        let (flag, expected_phase) = ("--mixing", "Phase 11");
         let out = Command::new(bin_path())
             .arg(format!("--appdata={}", tmp.path().display()))
             .arg("--simnet")
@@ -634,6 +635,377 @@ fn enablevoting_and_enableticketbuyer_start_and_stop_cleanly() {
     assert!(
         combined.contains("Starting auto transaction creator"),
         "expected ticketbuyer startup log, got: {combined}"
+    );
+}
+
+#[test]
+fn spv_daemon_syncs_fake_peer_and_serves_jsonrpc() {
+    use dcroxide_chaincfg::simnet_params;
+    use dcroxide_chainhash::Hash;
+    use dcroxide_gcs::{FilterV2, blockcf2};
+    use dcroxide_standalone::{calc_combined_tx_tree_merkle_root, compact_to_big, hash_to_big};
+    use dcroxide_wire::{
+        BlockHeader, MAX_BLOCK_HEADER_PAYLOAD, Message, MsgBlock, MsgCFilterV2, MsgCFiltersV2,
+        MsgHeaders, MsgInitState, MsgTx, MsgVersion, NetAddress, OutPoint, ServiceFlag,
+        TX_TREE_REGULAR, TxIn, TxOut, TxSerializeType, read_message, read_message_header,
+        write_message,
+    };
+    use std::collections::HashMap;
+    use std::io;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    let params = simnet_params();
+    let net = params.net;
+
+    // Mine 6 valid PoW simnet blocks with empty cfilters and valid commitments.
+    let mut blocks: Vec<(BlockHeader, Hash, MsgBlock, FilterV2)> = Vec::new();
+    let mut prev = params.genesis_block.header;
+    for h in 1..=6u32 {
+        let cb = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 1_000_000_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: h.to_le_bytes().to_vec(),
+            }],
+            tx_out: vec![TxOut {
+                value: 1_000_000_000,
+                version: 0,
+                pk_script: vec![0x6a, 0x04, 1, 2, 3, h as u8],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let txs = vec![cb];
+        let merkle_root = calc_combined_tx_tree_merkle_root(&txs, &[]);
+        let filter =
+            FilterV2::new(blockcf2::B, blockcf2::M, blockcf2::key(&merkle_root), &[]).unwrap();
+        let mut hdr = BlockHeader::from_bytes(&[0u8; MAX_BLOCK_HEADER_PAYLOAD])
+            .unwrap()
+            .0;
+        hdr.version = 10;
+        hdr.vote_bits = 1;
+        hdr.prev_block = prev.block_hash();
+        hdr.merkle_root = merkle_root;
+        hdr.stake_root = filter.hash();
+        hdr.height = h;
+        hdr.timestamp = prev.timestamp + 10;
+        hdr.bits = params.pow_limit_bits;
+        hdr.sbits = params.minimum_stake_diff;
+        hdr.stake_version = 10;
+        hdr.size = 256;
+        let target = compact_to_big(hdr.bits);
+        let mut nonce = 0u32;
+        loop {
+            hdr.nonce = nonce;
+            let hash = hdr.block_hash();
+            if hash_to_big(&hash) <= target {
+                let blk = MsgBlock {
+                    header: hdr,
+                    transactions: txs,
+                    stransactions: Vec::new(),
+                };
+                blocks.push((hdr, hash, blk, filter));
+                prev = hdr;
+                break;
+            }
+            nonce = nonce.wrapping_add(1);
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake spv peer");
+    let peer_addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let saw_disable_relay = Arc::new(AtomicBool::new(false));
+    let saw_relay_bg = Arc::clone(&saw_disable_relay);
+    let blocks_srv = blocks.clone();
+
+    let peer_thread = thread::spawn(move || {
+        let mut by_hash = HashMap::new();
+        for (_, h, _, f) in &blocks_srv {
+            by_hash.insert(*h, f.bytes().to_vec());
+        }
+        while !stop_bg.load(Ordering::Acquire) {
+            let Ok((mut s, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = s.set_nonblocking(false);
+            let _ = s.set_read_timeout(Some(Duration::from_millis(20)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+
+            let write_m = |s: &mut TcpStream, m: &Message| -> bool {
+                write_message(m, 11, net)
+                    .ok()
+                    .and_then(|b| s.write_all(&b).and_then(|()| s.flush()).ok())
+                    .is_some()
+            };
+
+            let read_m = |s: &mut TcpStream| -> Option<Result<Message, ()>> {
+                let mut hdr = [0u8; 24];
+                match s.read_exact(&mut hdr) {
+                    Ok(()) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return None;
+                    }
+                    Err(_) => return Some(Err(())),
+                }
+                let Ok(ph) = read_message_header(&hdr, 11, net) else {
+                    return Some(Err(()));
+                };
+                let mut full = vec![0u8; 24 + ph.payload_len as usize];
+                full[..24].copy_from_slice(&hdr);
+                if s.read_exact(&mut full[24..]).is_err() {
+                    return Some(Err(()));
+                }
+                match read_message(&full, 11, net) {
+                    Ok((m, _)) => Some(Ok(m)),
+                    Err(_) => Some(Err(())),
+                }
+            };
+
+            let mut handshaked = false;
+            while !stop_bg.load(Ordering::Acquire) {
+                let Some(res) = read_m(&mut s) else {
+                    continue;
+                };
+                let Ok(msg) = res else {
+                    break;
+                };
+                if !handshaked {
+                    if let Message::Version(v) = msg {
+                        if v.disable_relay_tx {
+                            saw_relay_bg.store(true, Ordering::SeqCst);
+                        }
+                        let reply = Message::Version(MsgVersion {
+                            protocol_version: 11,
+                            services: ServiceFlag::NODE_NETWORK,
+                            timestamp: 1_760_000_000,
+                            addr_you: NetAddress::default(),
+                            addr_me: NetAddress::default(),
+                            nonce: 77,
+                            user_agent: "/dcrd:2.1.7/".to_string(),
+                            last_block: 6,
+                            disable_relay_tx: false,
+                        });
+                        if !write_m(&mut s, &reply) || !write_m(&mut s, &Message::VerAck) {
+                            break;
+                        }
+                        handshaked = true;
+                    }
+                    continue;
+                }
+                match msg {
+                    Message::GetHeaders(gh) => {
+                        let mut start = 0usize;
+                        for loc in &gh.0.block_locator_hashes {
+                            if *loc == params.genesis_hash {
+                                start = 0;
+                                break;
+                            }
+                            if let Some(pos) = blocks_srv.iter().position(|(_, h, _, _)| h == loc) {
+                                start = pos + 1;
+                                break;
+                            }
+                        }
+                        let hdrs: Vec<BlockHeader> =
+                            blocks_srv[start..].iter().map(|(h, _, _, _)| *h).collect();
+                        if !write_m(&mut s, &Message::Headers(MsgHeaders { headers: hdrs })) {
+                            break;
+                        }
+                    }
+                    Message::GetCFsV2(req) => {
+                        if let (Some(si), Some(ei)) = (
+                            blocks_srv
+                                .iter()
+                                .position(|(_, h, _, _)| *h == req.start_hash),
+                            blocks_srv
+                                .iter()
+                                .position(|(_, h, _, _)| *h == req.end_hash),
+                        ) {
+                            let cfilters = blocks_srv[si..=ei]
+                                .iter()
+                                .map(|(_, h, _, f)| MsgCFilterV2 {
+                                    block_hash: *h,
+                                    data: f.bytes().to_vec(),
+                                    proof_index: 0,
+                                    proof_hashes: Vec::new(),
+                                })
+                                .collect();
+                            if !write_m(&mut s, &Message::CFiltersV2(MsgCFiltersV2 { cfilters })) {
+                                break;
+                            }
+                        }
+                    }
+                    Message::GetCFilterV2(req) => {
+                        if let Some(data) = by_hash.get(&req.block_hash) {
+                            let cf = MsgCFilterV2 {
+                                block_hash: req.block_hash,
+                                data: data.clone(),
+                                proof_index: 0,
+                                proof_hashes: Vec::new(),
+                            };
+                            if !write_m(&mut s, &Message::CFilterV2(cf)) {
+                                break;
+                            }
+                        }
+                    }
+                    Message::GetInitState(_) => {
+                        let st = MsgInitState {
+                            block_hashes: Vec::new(),
+                            vote_hashes: Vec::new(),
+                            tspend_hashes: Vec::new(),
+                        };
+                        if !write_m(&mut s, &Message::InitState(st)) {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let listen_addr = format!("127.0.0.1:{}", free_loopback_port());
+
+    let child = Command::new(bin_path())
+        .arg(format!("--appdata={}", tmp.path().display()))
+        .arg("--simnet")
+        .arg("--createtemp")
+        .arg("--spv")
+        .arg(format!("--spvconnect={peer_addr}"))
+        .arg("--spvdisablerelaytx")
+        .arg("--nogrpc")
+        .arg(format!("--rpclisten={listen_addr}"))
+        .arg("--username=testuser")
+        .arg("--password=testpass")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dcr-purse --spv");
+
+    let cert_path = tmp.path().join("rpc.cert");
+    let ca_pem = wait_for_file(&cert_path, Duration::from_secs(10));
+    wait_for_tcp(&listen_addr, Duration::from_secs(10));
+
+    // Poll syncstatus until synced at height 6.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut synced_ok = false;
+    while Instant::now() < deadline {
+        let (status, resp) = tls_jsonrpc_post(
+            &listen_addr,
+            &ca_pem,
+            None,
+            Some(("testuser", "testpass")),
+            r#"{"jsonrpc":"1.0","id":1,"method":"syncstatus","params":[]}"#,
+        );
+        if status == 200 && resp["result"]["synced"] == serde_json::json!(true) {
+            synced_ok = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(synced_ok, "dcr-purse --spv did not reach synced status");
+    assert!(
+        saw_disable_relay.load(Ordering::SeqCst),
+        "--spvdisablerelaytx was not sent in version message"
+    );
+
+    // walletinfo: spv == true, daemonconnected == true
+    let (status, resp) = tls_jsonrpc_post(
+        &listen_addr,
+        &ca_pem,
+        None,
+        Some(("testuser", "testpass")),
+        r#"{"jsonrpc":"1.0","id":2,"method":"walletinfo","params":[]}"#,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(resp["result"]["spv"], serde_json::json!(true), "{resp}");
+    assert_eq!(
+        resp["result"]["daemonconnected"],
+        serde_json::json!(true),
+        "{resp}"
+    );
+
+    // getpeerinfo: 1 peer with version == 11, services == "00000001", subver == "/dcrd:2.1.7/"
+    let (status, resp) = tls_jsonrpc_post(
+        &listen_addr,
+        &ca_pem,
+        None,
+        Some(("testuser", "testpass")),
+        r#"{"jsonrpc":"1.0","id":3,"method":"getpeerinfo","params":[]}"#,
+    );
+    assert_eq!(status, 200);
+    let peers = resp["result"].as_array().expect("getpeerinfo array");
+    assert_eq!(peers.len(), 1, "{resp}");
+    assert_eq!(peers[0]["version"], serde_json::json!(11), "{resp}");
+    assert_eq!(
+        peers[0]["services"],
+        serde_json::json!("00000001"),
+        "{resp}"
+    );
+    assert_eq!(
+        peers[0]["subver"],
+        serde_json::json!("/dcrd:2.1.7/"),
+        "{resp}"
+    );
+    assert_eq!(peers[0]["startingheight"], serde_json::json!(6), "{resp}");
+
+    // getinfo: protocolversion == 11, blocks == 6
+    let (status, resp) = tls_jsonrpc_post(
+        &listen_addr,
+        &ca_pem,
+        None,
+        Some(("testuser", "testpass")),
+        r#"{"jsonrpc":"1.0","id":4,"method":"getinfo","params":[]}"#,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        resp["result"]["protocolversion"],
+        serde_json::json!(11),
+        "{resp}"
+    );
+    assert_eq!(resp["result"]["blocks"], serde_json::json!(6), "{resp}");
+
+    // Clean stop via JSON-RPC.
+    let (status, resp) = tls_jsonrpc_post(
+        &listen_addr,
+        &ca_pem,
+        None,
+        Some(("testuser", "testpass")),
+        r#"{"jsonrpc":"1.0","id":5,"method":"stop","params":[]}"#,
+    );
+    assert_eq!(status, 200);
+    assert!(resp["error"].is_null(), "{resp}");
+
+    let output = child.wait_with_output().expect("wait child");
+    stop.store(true, Ordering::Release);
+    let _ = peer_thread.join();
+    assert!(
+        output.status.success(),
+        "expected exit 0, got {:?}; stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 

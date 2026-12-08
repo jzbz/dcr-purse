@@ -8,6 +8,7 @@
 //! `readCAFile`, `readClientCertKey`).
 
 use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
@@ -16,10 +17,12 @@ use purse_config::{AUTH_TYPE_CLIENT_CERT, Config};
 use purse_ctx::Ctx;
 use purse_jsonrpc::BackendKind;
 use purse_logging::SubsystemLogger;
+use purse_p2p::AddrBook;
 use purse_rpcsync::{
     DEFAULT_RECONNECT_DELAY, LogLevel as SyncLogLevel, RpcOptions, SyncLogger, VotingHook,
     WalletVotingHook, rpc_sync_loop,
 };
+use purse_spv::{DEFAULT_SPV_RESTART_DELAY, SpvLoopOptions, spv_sync_loop};
 use purse_wallet::Wallet;
 
 use crate::rpcsetup::DaemonWalletSource;
@@ -153,4 +156,58 @@ fn read_client_cert_key(cfg: &Config, log: &SubsystemLogger) -> (Vec<u8>, Vec<u8
         }
     };
     (cert, key)
+}
+
+/// Spawns the SPV P2P synchronization loop on a dedicated OS thread
+/// (`dcrwallet.go:spvLoop`, Spec 14 §4.12, Phase 10 Slice P4).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Explicitly passes subsystem loggers and runtime handles"
+)]
+pub(crate) fn spawn_spv_sync_loop(
+    ctx: Ctx,
+    cfg: Config,
+    net_dir: PathBuf,
+    wallet: Arc<Wallet>,
+    wallet_source: Arc<DaemonWalletSource>,
+    peer_log: SubsystemLogger,
+    sync_log: SubsystemLogger,
+    amgr_log: SubsystemLogger,
+) -> Result<JoinHandle<()>, String> {
+    wallet_source.set_backend_kind(BackendKind::Spv);
+
+    let dial = if cfg.proxy.is_empty() {
+        None
+    } else {
+        let circuit_limit = u32::try_from(cfg.circuit_limit.max(0)).unwrap_or(0);
+        let f = build_dial_fn(Some(SocksProxy {
+            addr: cfg.proxy.clone(),
+            username: cfg.proxy_user.clone(),
+            password: cfg.proxy_pass.clone(),
+            tor_isolation: cfg.tor_isolation,
+            circuit_limit,
+        }));
+        Some((f, true))
+    };
+
+    let addr_book = Arc::new(AddrBook::new(&net_dir, Some(amgr_log)));
+    let opts = SpvLoopOptions {
+        dial,
+        disable_relay_tx: cfg.spv_disable_relay_tx,
+        persistent_peers: cfg.spv_connect,
+        peer_log: Some(peer_log),
+        sync_log: Some(sync_log),
+        restart_delay: DEFAULT_SPV_RESTART_DELAY,
+    };
+
+    thread::Builder::new()
+        .name("spv-sync-loop".to_string())
+        .spawn(move || {
+            let source_for_cb = Arc::clone(&wallet_source);
+            spv_sync_loop(&ctx, wallet, addr_book, opts, move |syncer| {
+                source_for_cb.set_active_spv_syncer(syncer.as_ref().map(Arc::downgrade));
+            });
+            wallet_source.set_active_spv_syncer(None);
+        })
+        .map_err(|e| format!("failed to spawn spv sync thread: {e}"))
 }

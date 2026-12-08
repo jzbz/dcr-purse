@@ -35,7 +35,7 @@ use zeroize::Zeroizing;
 
 use crate::rpcsetup::{DaemonWalletSource, start_rpc_servers};
 use crate::signal::ShutdownController;
-use crate::sync::spawn_rpc_sync_loop;
+use crate::sync::{spawn_rpc_sync_loop, spawn_spv_sync_loop};
 
 /// Runs the `dcr-purse` CLI with the given argv slice (including `argv[0]`)
 /// and returns the process exit code (`0` on success/graceful shutdown, `1`
@@ -411,6 +411,24 @@ fn run_inner(
             w.set_network_backend(Some(Arc::new(OfflineNetworkBackend)));
             wallet_source.set_backend_kind(BackendKind::Other);
             drop(w);
+        } else if cfg.spv {
+            match spawn_spv_sync_loop(
+                ctx.clone(),
+                cfg.clone(),
+                net_dir.clone(),
+                w,
+                Arc::clone(&wallet_source),
+                log_backend.logger("PEER"),
+                log_backend.logger("SYNC"),
+                log_backend.logger("AMGR"),
+            ) {
+                Ok(h) => sync_handle = Some(h),
+                Err(err) => {
+                    dcrw_log.error(&err);
+                    w_for_tb.stop_vsp_clients();
+                    return 1;
+                }
+            }
         } else {
             match spawn_rpc_sync_loop(
                 ctx.clone(),
@@ -616,11 +634,8 @@ fn init_log_file(backend: &LogBackend, spec: &FileLoggingSpec) -> io::Result<()>
     backend.init_log_rotator(&spec.log_file, spec.size_kib)
 }
 
-/// Checks for features deferred past Phase 9 (Phase 8 OQ7 (a)).
+/// Checks for features deferred past Phase 10 (Phase 8 OQ7 (a)).
 fn check_phase_deferred_flags(cfg: &Config) -> Option<&'static str> {
-    if cfg.spv {
-        return Some("--spv mode is deferred to Phase 10 (not yet implemented in dcr-purse)");
-    }
     if cfg.mixing_enabled || cfg.mix_change {
         return Some(
             "CoinShuffle++ mixing (--mixing / --mixchange) is deferred to Phase 11 \

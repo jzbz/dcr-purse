@@ -32,9 +32,11 @@ purse-ipc.workspace = true
 purse-jsonrpc.workspace = true
 purse-loader.workspace = true
 purse-logging.workspace = true
+purse-p2p.workspace = true
 purse-prompt.workspace = true
 purse-rpcsync.workspace = true
 purse-snacl.workspace = true
+purse-spv.workspace = true
 purse-ticketbuyer.workspace = true
 purse-wallet.workspace = true
 purse-wsrpc.workspace = true
@@ -50,7 +52,9 @@ dcroxide-winsvc.workspace = true
 
 [dev-dependencies]
 dcroxide-chainhash.workspace = true
+dcroxide-gcs.workspace = true
 dcroxide-stake.workspace = true
+dcroxide-standalone.workspace = true
 dcroxide-tlscrypto.workspace = true
 purse-hdkeychain.workspace = true
 purse-vsp.workspace = true

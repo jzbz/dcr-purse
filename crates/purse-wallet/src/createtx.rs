@@ -872,6 +872,31 @@ impl Wallet {
         Ok(false)
     }
 
+    /// Go's `DetermineRelevantTxs` (`wallet/wallet.go:5083-5096`): returns a
+    /// boolean vector parallel to `txs` indicating which transactions are
+    /// relevant to the wallet (spending a wallet UTXO / multisig input or
+    /// paying a recorded wallet address).
+    ///
+    /// # Errors
+    ///
+    /// Wrapped in `wallet.DetermineRelevantTxs`.
+    pub fn determine_relevant_txs(&self, txs: &[MsgTx]) -> Result<Vec<bool>, AnyError> {
+        const OP: Op = Op::new("wallet.DetermineRelevantTxs");
+        if txs.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.store()
+            .view(|tx| -> Result<Vec<bool>, AnyError> {
+                let mut r = tx;
+                let mut out = Vec::with_capacity(txs.len());
+                for mtx in txs {
+                    out.push(self.is_relevant_tx(&mut r, mtx)?);
+                }
+                Ok(out)
+            })
+            .map_err(|err| e!(OP, err).into())
+    }
+
     /// Go's `PublishTransaction` (`wallet/wallet.go:5099-5167`): records
     /// `tx` when it is relevant to the wallet, at the system clock's time,
     /// and publishes it through `n`; see

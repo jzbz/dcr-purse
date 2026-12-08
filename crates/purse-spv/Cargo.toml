@@ -1,0 +1,37 @@
+[package]
+name = "purse-spv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust Decred SPV chain synchronizer and NetworkBackend (dcrwallet spv)"
+
+[lints]
+workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+dcroxide-addrmgr.workspace = true
+dcroxide-chaincfg.workspace = true
+dcroxide-chainhash.workspace = true
+dcroxide-crypto.workspace = true
+dcroxide-dcrec.workspace = true
+dcroxide-gcs.workspace = true
+dcroxide-stake.workspace = true
+dcroxide-txscript.workspace = true
+dcroxide-wire.workspace = true
+purse-chain = { path = "../purse-chain" }
+purse-ctx.workspace = true
+purse-dcrutil.workspace = true
+purse-errors.workspace = true
+purse-logging.workspace = true
+purse-p2p.workspace = true
+purse-store.workspace = true
+purse-wallet.workspace = true
+
+[dev-dependencies]
+dcroxide-standalone.workspace = true
+purse-snacl.workspace = true
+purse-testutil.workspace = true
+serde_json.workspace = true
+tempfile = "3"

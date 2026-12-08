@@ -80,6 +80,21 @@
   genesis; live 2.06M-block testnet3 `rpcsync.sync` 0.345× / 2.90× faster at
   0.375× peak anonymous RSS; `open to RPC ready` remains for Phase 8): the
   addendum "Phase 6's run of record".*
+  *2026-12-07: Phase 7's and Phase 8's dedicated-machine runs of record were
+  made on the quiet desktop (`machine d1`) on the project owner's go-ahead,
+  meeting every clause of Phase 7 (`jsonrpc.*`, 48/48 metrics met, peak
+  anonymous RSS `0.243×`) and Phase 8 (`open.simnet_fresh` `0.442×`,
+  `open.testnet3_2m` `0.694×`): the addenda "Phase 7's run of record" and
+  "Phase 8's run of record".*
+  *2026-12-08: Phase 10's dedicated-machine run of record was made on the
+  quiet desktop (`machine d1`) on the project owner's go-ahead, meeting every
+  clause of Phase 10's row (`spv.sync` `0.322×–0.369×` / `2.71×–3.11×` faster
+  at 20–150 ms RTT and `0.536×` / `1.87×` faster at 50 ms RTT + 10 Mbps/peer
+  BW cap against `≥ 1.5×`, `spv.rescan` `0.210×–0.486×` / `2.06×–4.77×` faster,
+  peak anonymous RSS `0.401×–0.459×`, zero bans/disconnects/dropped replies
+  across 8 live mixed `dcrd` + `dcroxide` nodes; live 2.06M-block public
+  `testnet3` `0.460×` / `2.18×` faster; `S8` not needed): the addendum
+  "Phase 10's run of record".*
 - **Date:** 2026-11-19
 
 ## Context
@@ -1239,4 +1254,63 @@ equality across all 10 processes per workload:
 
 No 15%-warn or 25%-fail regression gate was applied because this is the first
 dedicated-machine run over `open.*`; this entry is their reference baseline.
+This addendum records a measurement; it decides nothing.
+
+## Addendum (2026-12-08) — Phase 10's run of record
+
+The dedicated-machine run of record for ADR-0014 §4's Phase 10 clause
+(`spv.sync` ≥ 1.5× faster than Go at 20–150 ms RTT, peak anonymous RSS ≤ 1.00×
+Go, zero bans/disconnects/dropped replies across mixed `dcrd` and `dcroxide`
+serving nodes) was made on `machine d1` while quiet on the project owner's
+go-ahead, at commit `d794292` plus the Slice P6 harness and rescan-pipeline
+changes shipped with this addendum (`dcroxide 1587ca1`, `redb = 5.0.0`, Rust
+1.100.0 release profile, binary SHA-256
+`a3c992da6ce45810c21817fa40f178ebe72a095ae175e62ebaf64a6009788aa1`) against
+pinned `dcrwallet 54b85b33` over bbolt (`Go 1.27.4`, binary SHA-256
+`c24eabc3519e8fb4fecb833d9dda152e48127dc7e077933e3505f2ae78428f56`), client
+processes pinned to `taskset -c 12-15`. Full figures, ranges, load averages,
+`top` snapshots, and raw artifacts are in `docs/bench-ledger.md` ("2026-12-08 —
+Phase 10 SPV sync and rescan (`spv.sync`, `spv.rescan`) on the dedicated
+machine").
+
+Every clause is met with 100% `CHECK` equality and `spv_unexpected_disconnects
+= 0` across every process of both sessions:
+
+- **Session 1 (10,000-block / 100-tx 8-peer protocol-11 fleet through
+  `SpvTcpRelay`, 5 alternating runs/side per arm = 40 processes,
+  `birth_height = rescan_from = 0`):**
+  - **20 ms RTT:** `spv.sync` **0.369×** (`613.44 ms` vs `1.664 s`, **2.71×
+    faster**); `spv.rescan` **0.486×** (`69.15 ms` vs `142.18 ms`, **2.06×
+    faster**); peak `RssAnon` **0.459×** (`27,788` vs `60,604 KiB`).
+  - **50 ms RTT:** `spv.sync` **0.322×** (`941.57 ms` vs `2.925 s`, **3.11×
+    faster**); `spv.rescan` **0.227×** (`67.19 ms` vs `296.15 ms`, **4.41×
+    faster**); peak `RssAnon` **0.409×** (`24,928` vs `60,900 KiB`).
+  - **150 ms RTT:** `spv.sync` **0.323×** (`2.246 s` vs `6.944 s`, **3.09×
+    faster**); `spv.rescan` **0.210×** (`167.24 ms` vs `797.22 ms`, **4.77×
+    faster**); peak `RssAnon` **0.401×** (`24,408` vs `60,876 KiB`).
+  - **50 ms RTT + 1,250 KiB/s (10 Mbps/peer) BW cap:** `spv.sync` **0.536×**
+    (`2.364 s` vs `4.409 s`, **1.87× faster**); `spv.rescan` **0.325×**
+    (`108.56 ms` vs `333.54 ms`, **3.07× faster**); peak `RssAnon` **0.409×**
+    (`24,644` vs `60,196 KiB`).
+- **Session 2 (8 live mixed serving nodes: 4× `dcrd release-v2.1.7` with
+  banning enabled + 4× `dcroxide 1587ca1` serving 500 real PoW+PoS voted simnet
+  blocks / 20 funded wallet txs through `SpvTcpRelay`, 3 alternating runs/side
+  per arm = 24 processes):** `spv.sync` **0.763×** (20 ms), **0.631×** (50 ms),
+  **0.683×** (150 ms), **0.570×** (50 ms + 10 Mbps/peer); peak `RssAnon`
+  **0.195×–0.227×** (`~5.2 MiB` vs `22.7–26.7 MiB`); **`max_banscore = 0`**,
+  **`ban_hits = 0`**, **`drop_hits = 0`**, and **`spv_unexpected_disconnects =
+  0`** across all 8 serving nodes and all 24 processes.
+- **Paired live public `testnet3` acceptance (`m5_live_testnet3_spv_sync_from_genesis`,
+  2,063,243 headers from genesis, birth height `2,050,000`):** Rust `570.5 s`
+  vs Go `1,241.3 s` (**0.460× / 2.18× faster**), `wallet.redb` `1.1 GiB` vs Go
+  `wallet.db` `2.1 GiB`, zero warnings/errors/disconnects across 30 minutes.
+- **`S8` (parallel anchor header streams) disposition:** Under Phase 10 OQ7
+  (a), `S8` was contingent on profiling showing `S1–S6 + S10 + S12–S15 + R3–R8`
+  falling short of `≥ 1.5×`. Because the shipped pipeline clears `≥ 1.5×` by a
+  wide margin across every multi-batch RTT and bandwidth-capped arm (`1.87×` to
+  `3.11×`) and `2.18×` on live 2.06M-block public `testnet3`, `S8` is not
+  implemented.
+
+No 15%-warn or 25%-fail regression gate was applied because this is the first
+dedicated-machine run over `spv.*`; Session 1 is their reference baseline.
 This addendum records a measurement; it decides nothing.

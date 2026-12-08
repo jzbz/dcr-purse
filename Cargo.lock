@@ -1114,6 +1114,7 @@ dependencies = [
 name = "purse-bench"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "dcroxide-base58",
  "dcroxide-chaincfg",
  "dcroxide-chainhash",
@@ -1129,8 +1130,10 @@ dependencies = [
  "purse-hdkeychain",
  "purse-jsonrpc",
  "purse-mixsolver",
+ "purse-p2p",
  "purse-rpcsync",
  "purse-snacl",
+ "purse-spv",
  "purse-store",
  "purse-testutil",
  "purse-txauthor",

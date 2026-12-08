@@ -109,6 +109,15 @@ pub trait NetworkBackend: Send + Sync {
     fn rescan(&self, ctx: &Ctx, blocks: &[Hash], save: &mut RescanSave<'_>)
     -> Result<(), AnyError>;
 
+    /// Preferred maximum number of main-chain block hashes per [`Self::rescan`]
+    /// call when no per-2,000-block progress callback is attached. Defaults to
+    /// 2,000 (matching `dcrd`'s RPC `rescan` cap); SPV backends may raise this
+    /// so ADR-0014 `R6`/`R7` can overlap filter scanning with multi-peer block
+    /// fetching across wider ranges.
+    fn max_blocks_per_rescan(&self) -> usize {
+        2000
+    }
+
     /// Go's `StakeDifficulty`: the next ticket price as the network
     /// reports it. Over the wire protocol this always fails (spec 06
     /// §3.5).

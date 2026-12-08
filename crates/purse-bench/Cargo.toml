@@ -26,6 +26,7 @@ dcroxide-txscript.workspace = true
 # and `VerifyMessage` on a wallet the harness creates in a store on disk,
 # and the transactions they sign. Workspace crates and dcroxide crates
 # already in the graph through purse-wallet.
+crossbeam-channel.workspace = true
 dcroxide-chainhash.workspace = true
 dcroxide-gcs.workspace = true
 dcroxide-standalone.workspace = true
@@ -34,7 +35,9 @@ purse-ctx = { path = "../purse-ctx" }
 purse-dcrd-client = { path = "../purse-dcrd-client" }
 purse-errors.workspace = true
 purse-jsonrpc = { path = "../purse-jsonrpc" }
+purse-p2p = { path = "../purse-p2p" }
 purse-rpcsync = { path = "../purse-rpcsync" }
+purse-spv = { path = "../purse-spv" }
 purse-store = { path = "../purse-store" }
 purse-txauthor.workspace = true
 purse-txrules.workspace = true

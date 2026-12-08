@@ -49,5 +49,5 @@ Prior ADRs already govern the fixed invariants carried into Phase 10:
 | **P3** | `crates/purse-spv` ADR-0014 initial-sync pipeline (`S1–S6`, `S10`, `S12`, `S13`, `S15` + ADR-0019 `FB1`/`FB2`/`FB11–13`, `R6–R8`) + adversarial fake-peer integration test suite | done |
 | **P4** | Wire `--spv`, `--spvconnect`, `--spvdisablerelaytx`, `spv_loop`, `PEER`/`SYNC`/`AMGR` loggers, and `spv_peers` into `crates/dcr-purse` & `crates/purse-jsonrpc` + `daemon_e2e` SPV tests | done |
 | **P5** | Live Milestone M5 acceptance (`dcrd release-v2.1.7` + `dcroxide 1587ca1` mixed simnet + live `testnet3` paired SPV sync against Go `dcrwallet 54b85b33`) | done |
-| **P6** | ADR-0014 Phase 10 SPV benchmark harness (8 local nodes + 20/50/150 ms RTT + bandwidth-cap relay + Go counterpart) + quiet `machine d1` run of record | pending |
-| **P7** | `docs/PARITY.md`, `docs/QUIRKS.md`, `docs/SKEW.md`, `docs/PHASE10-EXIT.md`, `docs/bench-ledger.md`, `README.md`, and 4-platform CI verification | pending |
+| **P6** | ADR-0014 Phase 10 SPV benchmark harness (8 local nodes + 20/50/150 ms RTT + bandwidth-cap relay + Go counterpart) + quiet `machine d1` run of record | done |
+| **P7** | `docs/PARITY.md`, `docs/QUIRKS.md`, `docs/SKEW.md`, `docs/PHASE10-EXIT.md`, `docs/bench-ledger.md`, `README.md`, and 4-platform CI verification | done |

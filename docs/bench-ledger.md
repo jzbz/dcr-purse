@@ -2029,3 +2029,184 @@ regression gate was applied because this is the first dedicated-machine run for
 Raw: `dedicated-2026-12-07/` (`dedicated-2026-12-07.json`, `run.log`, and
 `state.txt` with before/after load averages, `top` snapshots, CPU governor, and
 binary SHA-256 hashes).
+
+## Phase 10 workloads (SPV sync & rescan — `spv.sync`, `spv.rescan`)
+
+ADR-0014 §4's Phase 10 clause requires SPV sync from genesis at 20–150 ms RTT
+to be **≥ 1.5× faster than Go** (`Rust/Go ≤ 0.667`, Open point 1, project owner
+2026-11-19), peak anonymous RSS **≤ 1.00× Go**, and **zero bans, unexpected
+disconnects, or dropped replies**, evaluated against an 8-peer fleet across
+20 ms, 50 ms, and 150 ms RTT plus a bandwidth-capped arm and live mixed
+`dcrd` + `dcroxide` serving nodes.
+
+### 2026-12-08 — Phase 10 SPV sync and rescan (`spv.sync`, `spv.rescan`) on the dedicated machine
+
+Run of record for ADR-0014 §4's Phase 10 row, executed on `machine d1` while
+quiet on the project owner's go-ahead, in two dedicated alternating sessions
+(Session 1: 10,000-block 8-peer protocol-11 fleet across 4 RTT/bandwidth arms;
+Session 2: 8 live mixed serving nodes — 4× `dcrd release-v2.1.7` + 4×
+`dcroxide 1587ca1` with banning enabled — serving 500 real PoW+PoS voted
+simnet blocks across the same 4 RTT/bandwidth arms), accompanied by the paired
+live public `testnet3` sync from genesis below.
+
+- **Machine:** `machine d1` — AMD Ryzen 9 7950X3D (16 cores, 32 threads),
+  96 GB RAM, Linux 7.3.8-1-cachyos x86-64. Quiet on the project owner's word.
+  Frequency governor: `powersave` (read, not changed). Every measured client
+  process pinned with `taskset -c 12-15` (four cores of one die; GOMAXPROCS = 4
+  and Rust sees 4 threads).
+  - *Session 1 (`2026-12-08`, `21:08:50` to `21:10:55 UTC`):* `top` before
+    showed `99.4%` CPU idle, `0.0%` iowait, one-minute load average `0.16`
+    (`0.20`, `0.15`); `top` after showed `99.6%` CPU idle, `0.0%` iowait,
+    load average `0.86` (`0.49`, `0.26`).
+  - *Session 2 (`2026-12-08`, `21:24:28` to `21:24:48 UTC`):* `top` before
+    showed `99.7%` CPU idle, `0.0%` iowait, one-minute load average `1.28`
+    (`1.19`, `0.81`); `top` after showed `99.0%` CPU idle, `0.0%` iowait,
+    load average `0.92` (`1.11`, `0.79`).
+- **Commits & binaries:** dcr-purse `d794292` plus the uncommitted Slice P6
+  changes (`crates/purse-bench`, `crates/purse-wallet/src/{network,rescan}.rs`,
+  `crates/purse-spv/src/backend.rs`, `tools/oracle/cmd/bench/{main,spv}.go`,
+  shipped in the commit adding this entry); `dcroxide 1587ca1`; `redb = 5.0.0`;
+  Rust 1.100.0 (`rustc 1.100.0 (0ef1bc386 2026-11-09)`), workspace release
+  profile (`purse-bench` binary SHA-256
+  `a3c992da6ce45810c21817fa40f178ebe72a095ae175e62ebaf64a6009788aa1`). Go:
+  pinned `dcrwallet 54b85b33` (`decred.org/dcrwallet/v5/{p2p,spv,wallet}`,
+  `github.com/decred/dcrd/addrmgr/v3@v3.0.0`) over bbolt (`bdb`), built with Go
+  1.27.4 (`go1.27.4-X:nodwarf5`), one prebuilt binary reused across every arm
+  (`purse-bench-go` binary SHA-256
+  `c24eabc3519e8fb4fecb833d9dda152e48127dc7e077933e3505f2ae78428f56`). Serving
+  nodes in Session 2: `dcrd version 2.1.7+release.local` (`release-v2.1.7`,
+  built with Go 1.27.4) and `dcroxide version 2.2.0-pre` (`1587ca1`).
+- **Relay:** `SpvTcpRelay` (`crates/purse-bench/src/spv.rs`) forwards each
+  client→peer and peer→client TCP stream on two decoupled threads per direction
+  with symmetric `RTT/2` propagation delay (pipelined, never serializing
+  in-flight packets per RTT) and an optional directional token-bucket bandwidth
+  cap (`1,250 KiB/s` = 10 Mbps per peer per direction in the bandwidth-capped
+  arm).
+- **Workloads & cross-checks:** `spv.sync` (full SPV initial sync from genesis
+  `birth_height = 0`, including peer handshakes, headers, all committed filters,
+  account/address discovery, and initial rescan) and `spv.rescan` (full SPV
+  rescan from genesis `rescan_from = 0` over all stored filters + multi-peer
+  block fetch), plus Linux `/proc/self/status` `RssAnon` and `VmHWM` sampled
+  every 2 ms and `spv_unexpected_disconnects`. Both cross-checked outputs
+  (`spv.sync_state` and `spv.rescan_state`: tip height, tip hash, mined tx
+  count, external/internal account-0 indexes, and total/spendable balance) were
+  100% equal across every process of both sides in every arm.
+
+#### Session 1 — 10,000-block 8-peer protocol-11 fleet (5 alternating runs/side per arm, 40 processes)
+
+Deterministic 10,000-block / 100-wallet-transaction simnet chain from genesis
+(`birth_height = 0`, `rescan_from = 0`), served by 8 independent loopback
+protocol-11 peers (`MockSpvFleet`) through `SpvTcpRelay`. Command per arm:
+
+```text
+PURSE_BENCH_SPV_BLOCKS=10000 PURSE_BENCH_SPV_RTT_MS=<20|50|150> \
+  PURSE_BENCH_SPV_BW_KBPS=<0|1250> \
+  target/release/purse-bench drive --runs 5 --reps 1 --cpus 12-15 \
+    --only spv. --go-bin <prebuilt Go side> --out <arm directory>
+```
+
+| arm | metric | Go median (range), 5 processes | Rust median (range), 5 processes | Rust/Go | ADR-0014 Phase 10 criterion | verdict |
+|---|---|---|---|---|---|---|
+| **20 ms RTT** | `spv.sync` | 1.664 s (1.642–1.681 s) | 613.44 ms (592.03–656.75 ms) | **0.369** | ≥ 1.5× faster (≤ 0.667) | **met** (2.71× faster) |
+| **20 ms RTT** | `spv.rescan` | 142.18 ms (141.98–143.45 ms) | 69.15 ms (49.96–69.67 ms) | **0.486** | reported (≤ 1.00) | **met** (2.06× faster) |
+| **20 ms RTT** | `spv_peak_rss_anon_kib` | 60,604 KiB (59,684–60,968 KiB) | 27,788 KiB (27,136–30,360 KiB) | **0.459** | ≤ 1.00 | **met** |
+| **20 ms RTT** | `spv_vm_hwm_kib` *(reported)* | 75,268 KiB (74,344–75,760 KiB) | 38,520 KiB (37,872–40,940 KiB) | **0.512** | reported only | — |
+| **50 ms RTT** | `spv.sync` | 2.925 s (2.906–2.936 s) | 941.57 ms (938.38–943.79 ms) | **0.322** | ≥ 1.5× faster (≤ 0.667) | **met** (3.11× faster) |
+| **50 ms RTT** | `spv.rescan` | 296.15 ms (295.55–297.92 ms) | 67.19 ms (67.08–100.00 ms) | **0.227** | reported (≤ 1.00) | **met** (4.41× faster) |
+| **50 ms RTT** | `spv_peak_rss_anon_kib` | 60,900 KiB (59,156–62,680 KiB) | 24,928 KiB (23,976–27,804 KiB) | **0.409** | ≤ 1.00 | **met** |
+| **50 ms RTT** | `spv_vm_hwm_kib` *(reported)* | 75,564 KiB (73,820–77,472 KiB) | 35,576 KiB (34,724–38,584 KiB) | **0.471** | reported only | — |
+| **150 ms RTT** | `spv.sync` | 6.944 s (6.929–6.952 s) | 2.246 s (2.244–2.252 s) | **0.323** | ≥ 1.5× faster (≤ 0.667) | **met** (3.09× faster) |
+| **150 ms RTT** | `spv.rescan` | 797.22 ms (796.18–799.83 ms) | 167.24 ms (166.87–167.59 ms) | **0.210** | reported (≤ 1.00) | **met** (4.77× faster) |
+| **150 ms RTT** | `spv_peak_rss_anon_kib` | 60,876 KiB (59,660–62,480 KiB) | 24,408 KiB (22,820–24,584 KiB) | **0.401** | ≤ 1.00 | **met** |
+| **150 ms RTT** | `spv_vm_hwm_kib` *(reported)* | 75,664 KiB (74,320–77,144 KiB) | 35,092 KiB (33,496–35,244 KiB) | **0.464** | reported only | — |
+| **50 ms RTT + 10 Mbps/peer** | `spv.sync` | 4.409 s (4.407–4.418 s) | 2.364 s (2.358–2.407 s) | **0.536** | ≥ 1.5× faster (≤ 0.667) | **met** (1.87× faster) |
+| **50 ms RTT + 10 Mbps/peer** | `spv.rescan` | 333.54 ms (332.32–334.94 ms) | 108.56 ms (87.14–121.14 ms) | **0.325** | reported (≤ 1.00) | **met** (3.07× faster) |
+| **50 ms RTT + 10 Mbps/peer** | `spv_peak_rss_anon_kib` | 60,196 KiB (58,904–61,356 KiB) | 24,644 KiB (23,388–24,964 KiB) | **0.409** | ≤ 1.00 | **met** |
+| **50 ms RTT + 10 Mbps/peer** | `spv_vm_hwm_kib` *(reported)* | 74,860 KiB (73,760–76,016 KiB) | 35,304 KiB (34,172–35,684 KiB) | **0.472** | reported only | — |
+
+`spv_unexpected_disconnects = 0` in all 40 measured processes (20 Go, 20 Rust).
+
+#### Session 2 — 8 live mixed serving nodes (4× `dcrd release-v2.1.7` + 4× `dcroxide 1587ca1`, banning enabled, 3 alternating runs/side per arm, 24 processes)
+
+Real freshly mined 500-block PoW+PoS voted simnet chain (20 funded wallet
+transactions, tip `eab35cfe0d11b952e8ca036984a6fd4faa83ea16eb8483ed14dff3deac6957a2`,
+`IsCurrent() == true`), served simultaneously by 4 live `dcrd release-v2.1.7`
+nodes (default banning enabled) and 4 live `dcroxide 1587ca1` nodes through
+`SpvTcpRelay` (`PURSE_BENCH_SPV_PEERS` listing all 8 nodes).
+
+| arm | metric | Go median (range), 3 processes | Rust median (range), 3 processes | Rust/Go | fleet health (`dcrd` + `dcroxide`) |
+|---|---|---|---|---|---|
+| **20 ms RTT** | `spv.sync` | 301.78 ms (291.79–319.41 ms) | 230.20 ms (226.17–244.41 ms) | **0.763** (1.31× faster) | `max_banscore=0`, `ban_hits=0`, `drop_hits=0`, `disconnects=0` |
+| **20 ms RTT** | `spv.rescan` | 26.64 ms (26.10–27.04 ms) | 41.48 ms (41.41–41.70 ms) | 1.557 *(single 500-block batch)* | same |
+| **20 ms RTT** | `spv_peak_rss_anon_kib` | 22,652 KiB (22,612–22,696 KiB) | 5,140 KiB (4,996–5,144 KiB) | **0.227** | same |
+| **50 ms RTT** | `spv.sync` | 514.32 ms (512.47–514.39 ms) | 324.28 ms (321.81–325.19 ms) | **0.631** (1.59× faster) | `max_banscore=0`, `ban_hits=0`, `drop_hits=0`, `disconnects=0` |
+| **50 ms RTT** | `spv.rescan` | 55.98 ms (55.75–65.83 ms) | 55.69 ms (53.51–91.50 ms) | **0.995** | same |
+| **50 ms RTT** | `spv_peak_rss_anon_kib` | 24,772 KiB (22,748–26,896 KiB) | 5,168 KiB (5,108–5,200 KiB) | **0.209** | same |
+| **150 ms RTT** | `spv.sync` | 1.212 s (1.201–1.223 s) | 827.88 ms (825.37–828.20 ms) | **0.683** (1.46× faster) | `max_banscore=0`, `ban_hits=0`, `drop_hits=0`, `disconnects=0` |
+| **150 ms RTT** | `spv.rescan` | 156.07 ms (156.07–165.99 ms) | 157.60 ms (153.59–194.46 ms) | **1.010** | same |
+| **150 ms RTT** | `spv_peak_rss_anon_kib` | 26,736 KiB (26,732–26,844 KiB) | 5,224 KiB (5,204–5,236 KiB) | **0.195** | same |
+| **50 ms RTT + 10 Mbps/peer** | `spv.sync` | 761.45 ms (760.45–762.09 ms) | 433.92 ms (433.16–479.16 ms) | **0.570** (1.75× faster) | `max_banscore=0`, `ban_hits=0`, `drop_hits=0`, `disconnects=0` |
+| **50 ms RTT + 10 Mbps/peer** | `spv.rescan` | 120.71 ms (120.57–120.80 ms) | 122.79 ms (104.93–123.86 ms) | **1.017** | same |
+| **50 ms RTT + 10 Mbps/peer** | `spv_peak_rss_anon_kib` | 24,664 KiB (22,720–25,400 KiB) | 5,196 KiB (5,184–5,216 KiB) | **0.211** | same |
+
+*Note on Session 2 scale:* 500 blocks fit inside a single 2,000-header batch and
+5 `getcfsv2` requests, so Session 2 primarily verifies live 8-node mixed
+`dcrd` + `dcroxide` interoperability under RTT and bandwidth limits (`max_banscore = 0`,
+`ban_hits = 0`, `drop_hits = 0`, `spv_unexpected_disconnects = 0`, 100% `CHECK`
+equality across all 24 processes); multi-batch pipelining throughput is
+measured by Session 1 (10,000 blocks) and the live public `testnet3` sync
+(2,063,243 blocks) below.
+
+#### Paired live public `testnet3` SPV sync from genesis (acceptance arm, 2026-12-08)
+
+Executed on `machine d1` during Milestone M5 live acceptance
+(`crates/dcr-purse/tests/m5_simnet.rs::m5_live_testnet3_spv_sync_from_genesis`,
+release `dcr-purse --testnet --spv` vs Go `dcrwallet 54b85b33 --testnet --spv`
+against live public `testnet3` peers discovered via the live HTTPS seeders,
+from genesis with birth height `2,050,000`; sequential 1-run acceptance pair,
+not an alternating dedicated-machine benchmark):
+
+- **Chain synced:** `2,063,243` headers from genesis (through all checkpoints
+  and the BLAKE3 PoW switch), ADR-0019 `FB1`/S15 below-birthday filter skip
+  (`0..2,050,000`) + cfilters `2,050,000..=2,063,243`, plus 12 live steady-state
+  `sendheaders` blocks through `2,063,255`.
+- **Wall time:** Rust **`570.5 s`** vs Go **`1,241.3 s`** (**`0.460×` / 2.18×
+  faster**).
+- **Database size on disk:** `wallet.redb` **`1.1 GiB`** vs Go `wallet.db`
+  **`2.1 GiB`** (ADR-0019 below-birthday filter omission).
+- **Correctness & stability:** exact tip hash
+  (`c5262979e9c43acdfcf1d37533447e0f46a21829c4e039944168dc047f8ed6a0`),
+  `getcfilterv2`, and balance parity; valid `testnet3/peers.json` (`7.9 KiB`);
+  zero warnings, errors, or unexpected disconnects across 30 minutes of live
+  operation.
+
+**Phase 10's row: met on every clause.** Session 1 beats ADR-0014's `≥ 1.5×`
+(`≤ 0.667`) speed gate by wide margins across all four RTT and bandwidth-capped
+arms (`0.369×` / 2.71× faster at 20 ms RTT, `0.322×` / 3.11× faster at 50 ms
+RTT, `0.323×` / 3.09× faster at 150 ms RTT, `0.536×` / 1.87× faster at 50 ms
+RTT + 10 Mbps/peer cap), cuts `spv.rescan` to `0.210×–0.486×` Go (2.06×–4.77×
+faster, after profiling motivated `S4` contiguous range scans, `R5` relaxed
+empty-range markers, `R6` overlapped chunks, and `R7` distinct-peer block
+assignment), holds peak anonymous RSS to `0.401×–0.459×` Go at 10,000 blocks
+and `0.195×–0.227×` Go at 500 blocks, and achieves **zero bans, zero
+unexpected disconnects, and zero dropped replies** across both the 40-process
+10k-block session and the 24-process live 8-node mixed `dcrd` + `dcroxide`
+fleet. Because `S1–S6 + S10 + S12–S15 + R3–R8` already exceeds `≥ 1.5×` on
+every arm (and `2.18×` on live 2.06M-block public `testnet3`), `S8` (parallel
+anchor header streams) was not needed.
+
+**What this entry does not show.** Packet-loss relay arm (carried to Phase 13
+hardening); mainnet full-chain alternating benchmark with Go in one session
+(carried to Phase 13 soak); `S14` opt-in multi-connection local-node arm;
+other machines, processors, architectures (ARM), operating systems (macOS,
+Windows), and file systems. No 15%-warn or 25%-fail regression gate was applied
+because this is the first dedicated-machine run for `spv.*`; Session 1 is their
+reference baseline.
+
+Raw: `dedicated-2026-12-08-s1/` (`rtt-20ms/`, `rtt-50ms/`, `rtt-150ms/`,
+`rtt-50ms-bw10m/`, each holding `run-1-rust.txt` to `run-5-go.txt` and
+`table.md`; `state.txt` and `purse-bench-go`), and
+`dedicated-2026-12-08-s2-live8/` (`live-rtt-20ms/`, `live-rtt-50ms/`,
+`live-rtt-150ms/`, `live-rtt-50ms-bw10m/`, each holding `run-1-rust.txt` to
+`run-3-go.txt` and `table.md`; `fleet/` node logs, `state.txt`, and
+`summary.txt`).

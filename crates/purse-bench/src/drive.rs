@@ -176,10 +176,70 @@ pub fn drive(opts: &DriveOptions) -> Result<Outcome, String> {
     } else {
         None
     };
-    let extra_env: Vec<(String, String)> = mock_rpc
+
+    let spv_selected = opts.cfg.only.is_empty()
+        || opts
+            .cfg
+            .only
+            .iter()
+            .any(|s| "spv.sync".contains(s.as_str()) || "spv.rescan".contains(s.as_str()));
+    let spv_rtt_ms = std::env::var("PURSE_BENCH_SPV_RTT_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let spv_bw_kbps = std::env::var("PURSE_BENCH_SPV_BW_KBPS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let spv_network =
+        std::env::var("PURSE_BENCH_SPV_NETWORK").unwrap_or_else(|_| "simnet".to_owned());
+    let (mock_spv, external_spv_relay) = if spv_selected {
+        if let Ok(peers_raw) = std::env::var("PURSE_BENCH_SPV_PEERS")
+            && !peers_raw.trim().is_empty()
+        {
+            if spv_rtt_ms > 0 || spv_bw_kbps > 0 {
+                let upstreams: Vec<String> = peers_raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+                (
+                    None,
+                    Some(crate::spv::SpvTcpRelay::start(
+                        &upstreams,
+                        spv_rtt_ms,
+                        spv_bw_kbps,
+                    )),
+                )
+            } else {
+                (None, None)
+            }
+        } else if spv_network == "testnet3" {
+            (None, None)
+        } else {
+            (
+                Some(crate::spv::MockSpvFleet::start(
+                    opts.cfg.smoke,
+                    spv_rtt_ms,
+                    spv_bw_kbps,
+                )),
+                None,
+            )
+        }
+    } else {
+        (None, None)
+    };
+
+    let mut extra_env: Vec<(String, String)> = mock_rpc
         .as_ref()
         .map(crate::rpcsync::MockRpcServer::env_vars)
         .unwrap_or_default();
+    if let Some(fleet) = &mock_spv {
+        extra_env.extend(fleet.env_vars());
+    } else if let Some(relay) = &external_spv_relay {
+        extra_env.push(("PURSE_BENCH_SPV_PEERS".to_owned(), relay.peer_list_csv()));
+    }
 
     let mut runs: Vec<(Side, RunOutput)> = Vec::new();
     for run in 1..=opts.runs {
@@ -193,6 +253,18 @@ pub fn drive(opts: &DriveOptions) -> Result<Outcome, String> {
             runs.push((side, output));
         }
     }
+    if let Some(relay) = &external_spv_relay {
+        let _ = writeln!(
+            notes,
+            "spv relay: {} connections, {} bytes forwarded (rtt={} ms, bw_kbps={})",
+            relay.connections(),
+            relay.total_bytes(),
+            spv_rtt_ms,
+            spv_bw_kbps
+        );
+    }
+    drop(external_spv_relay);
+    drop(mock_spv);
     drop(mock_rpc);
     let _ = writeln!(notes, "load average at end: {}", loadavg());
     let _ = writeln!(notes, "finished (UTC): {}", utc_now());

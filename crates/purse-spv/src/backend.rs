@@ -7,8 +7,8 @@
 //! §4.21–§4.24, ADR-0014 `S13` & `R3`/`R4`/`R6`/`R7`/`R8`, ADR-0019 `FB2`).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::Instant;
 
@@ -33,7 +33,7 @@ use crate::rescan::rescan_block;
 use crate::sync::{ERR_STAKE_DIFFICULTY_UNSUPPORTED, Syncer};
 
 /// Chunk size for overlapped rescan loading/matching (`R6`).
-const RESCAN_CHUNK_BLOCKS: usize = 2_000;
+const RESCAN_CHUNK_BLOCKS: usize = 10_000;
 
 /// Maximum filters per single `getcfilterv2` fallback batch (`S13`: never blast
 /// 2,000 individual `getcfilterv2` frames into a peer).
@@ -98,14 +98,17 @@ impl Syncer {
         let peer_count = self.connected_peer_count().max(1);
 
         // Single chunk fast path when small or only 1 peer connected.
-        if hashes.len() <= 1 || (peer_count <= 1 && hashes.len() <= max_chunk) {
-            return self.fetch_blocks_single_chunk(ctx, hashes);
+        if hashes.len() <= 4 || (peer_count <= 1 && hashes.len() <= max_chunk) {
+            return self.fetch_blocks_single_chunk(ctx, hashes, None);
         }
 
-        // Split across available peers while respecting `<= max_chunk` (500).
-        let target_chunk = hashes.len().div_ceil(peer_count).clamp(1, max_chunk);
+        // Snapshot peers so each chunk targets a distinct peer on its first
+        // attempt (`R7`) instead of piling onto the single lowest-EWMA peer.
+        let peers = self.snapshot_peers();
+        let effective_peers = peers.len().max(1);
+        let target_chunk = hashes.len().div_ceil(effective_peers).clamp(1, max_chunk);
         let chunks: Vec<&[Hash]> = hashes.chunks(target_chunk).collect();
-        let worker_count = chunks.len().min(peer_count).clamp(1, 8);
+        let worker_count = chunks.len().min(effective_peers).clamp(1, 8);
 
         let (job_tx, job_rx) = bounded::<(usize, &[Hash])>(chunks.len());
         for (idx, ch) in chunks.iter().enumerate() {
@@ -116,6 +119,7 @@ impl Syncer {
         let (res_tx, res_rx) = bounded::<(usize, Result<Vec<MsgBlock>, AnyError>)>(chunks.len());
         let (work_ctx, work_cancel) = ctx.with_cancel();
         let mut work_cancel = Some(work_cancel);
+        let peers_ref = &peers;
 
         thread::scope(|scope| {
             for _ in 0..worker_count {
@@ -127,7 +131,11 @@ impl Syncer {
                         if wctx.is_done() {
                             break;
                         }
-                        let res = self.fetch_blocks_single_chunk(&wctx, ch);
+                        let preferred = idx
+                            .checked_rem(peers_ref.len())
+                            .and_then(|pos| peers_ref.get(pos))
+                            .cloned();
+                        let res = self.fetch_blocks_single_chunk(&wctx, ch, preferred);
                         let failed = res.is_err();
                         let _ = rtx.send((idx, res));
                         if failed {
@@ -171,15 +179,22 @@ impl Syncer {
         &self,
         ctx: &Ctx,
         hashes: &[Hash],
+        mut preferred: Option<Arc<RemotePeer>>,
     ) -> Result<Vec<MsgBlock>, AnyError> {
         let mut last_failed_peer: Option<u64> = None;
         loop {
             if let Some(err) = ctx.err() {
                 return Err(err);
             }
-            let rp = self.wait_for_remote_excluding(ctx, |_| true, true, last_failed_peer)?;
-            let Some(rp) = rp else {
-                continue;
+            let rp = if let Some(p) = preferred.take() {
+                p
+            } else {
+                let Some(p) =
+                    self.wait_for_remote_excluding(ctx, |_| true, true, last_failed_peer)?
+                else {
+                    continue;
+                };
+                p
             };
             match self.blocks_from_peer(ctx, &rp, hashes) {
                 Ok(blocks) => return Ok(blocks),
@@ -313,6 +328,49 @@ impl Syncer {
         }
 
         let entries: Vec<Entry> = self.wallet.store().view(|tx| -> Result<_, AnyError> {
+            // ADR-0014 S4 / R4 fast path: when `chunk_hashes` spans a
+            // contiguous main-chain height range, stream `CFilters` in ONE
+            // sequential height-range scan instead of 2N point B-tree lookups.
+            if let (Some(first_h), Some(last_h)) = (chunk_hashes.first(), chunk_hashes.last())
+                && let (Some(h0), Some(h1)) = (
+                    tx.block_height(&Hash32(first_h.0))
+                        .map_err(|e| AnyError::new(e.to_string()))?,
+                    tx.block_height(&Hash32(last_h.0))
+                        .map_err(|e| AnyError::new(e.to_string()))?,
+                )
+                && h1 >= h0
+                && usize::try_from(h1.saturating_sub(h0)).ok() == chunk_hashes.len().checked_sub(1)
+            {
+                let mut out: Vec<Option<Entry>> = (0..chunk_hashes.len()).map(|_| None).collect();
+                let mut iter = tx
+                    .cfilters_in(h0..=h1)
+                    .map_err(|e| AnyError::new(e.to_string()))?;
+                for item in iter.by_ref() {
+                    let (height_key, cf_row) = item.map_err(|e| AnyError::new(e.to_string()))?;
+                    if let Some(off) = height_key.0.checked_sub(h0)
+                        && let Ok(idx) = usize::try_from(off)
+                        && let Some(slot) = out.get_mut(idx)
+                    {
+                        *slot = Some(Entry::Stored(cf_row.key, cf_row.filter));
+                    }
+                }
+                drop(iter);
+                let mut r = tx;
+                let mut dense = Vec::with_capacity(out.len());
+                for (idx, slot) in out.into_iter().enumerate() {
+                    if let Some(e) = slot {
+                        dense.push(e);
+                    } else {
+                        let h32 = Hash32(chunk_hashes[idx].0);
+                        let raw_hdr = self.wallet.tx_store().get_block_header(&mut r, &h32)?;
+                        let (hdr, _) = BlockHeader::from_bytes(&raw_hdr.0)
+                            .map_err(|e| AnyError::new(e.to_string()))?;
+                        dense.push(Entry::Missing(hdr));
+                    }
+                }
+                return Ok(dense);
+            }
+
             let mut r = tx;
             let mut out = Vec::with_capacity(chunk_hashes.len());
             for hash in chunk_hashes {
@@ -401,13 +459,14 @@ impl Syncer {
             return Vec::new();
         }
         let slices: Vec<&[u8]> = filter_data.iter().map(Vec::as_slice).collect();
+        let work_units = filters.len().saturating_mul(filter_data.len());
         let workers = thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1)
             .min(filters.len())
-            .clamp(1, 16);
+            .clamp(1, 8);
 
-        if workers <= 1 || filters.len() < 32 {
+        if workers <= 1 || filters.len() < 64 || work_units < 100_000 {
             let prepared = PreparedFilterScripts::new(&slices);
             let mut hits = Vec::new();
             for (i, (key, filter)) in filters.iter().enumerate() {
@@ -850,6 +909,10 @@ impl NetworkBackend for Syncer {
             let _ = producer.join();
             out_res
         })
+    }
+
+    fn max_blocks_per_rescan(&self) -> usize {
+        20_000
     }
 
     fn stake_difficulty(&self, _ctx: &Ctx) -> Result<Amount, AnyError> {

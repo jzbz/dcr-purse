@@ -416,29 +416,9 @@ impl Wallet {
         Ok(())
     }
 
-    /// Flushes a batch of `(block_hash, txs)` pairs into the store in one write
-    /// transaction while holding `locked_outpoints` (matching Go's lock order).
-    fn flush_rescanned_batch(
-        &self,
-        ctx: &Ctx,
-        pending: &mut Vec<(Hash, Vec<MsgTx>)>,
-        received: i64,
-    ) -> Result<(), AnyError> {
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let mut locked = self.outpoints();
-        let res = self.store().update(|dbtx| -> Result<(), AnyError> {
-            for (block_hash, txs) in pending.iter() {
-                self.save_rescanned_block(ctx, dbtx, &mut locked, block_hash, txs, received)?;
-            }
-            Ok(())
-        });
-        pending.clear();
-        res
-    }
-
-    /// Go's internal `rescan` (`wallet/rescan.go:212-356`).
+    /// Go's internal `rescan` (`wallet/rescan.go:212-356`), using ADR-0014 `R5`
+    /// relaxed rescan-marker durability (`Store::initial_sync`, single durable
+    /// flush on completion).
     fn rescan_inner(
         &self,
         ctx: &Ctx,
@@ -450,77 +430,123 @@ impl Wallet {
     ) -> Result<(), AnyError> {
         let mut rescan_from = *start_hash;
         let mut inclusive = true;
+        let mut sync_session = self.store().initial_sync();
 
-        loop {
-            if let Some(err) = ctx.err() {
-                return Err(err);
-            }
+        let batch_cap = if progress.is_some() {
+            MAX_BLOCKS_PER_RESCAN
+        } else {
+            n.max_blocks_per_rescan().max(1)
+        };
 
-            let rescan_blocks: Vec<Hash> = self.store().view(|tx| -> Result<_, AnyError> {
-                let mut r = tx;
-                let hashes = self.tx_store().get_main_chain_block_hashes(
-                    &mut r,
-                    &Hash32(rescan_from.0),
-                    inclusive,
-                    MAX_BLOCKS_PER_RESCAN,
-                )?;
-                Ok(hashes.into_iter().map(|h| Hash(h.0)).collect())
-            })?;
-            if rescan_blocks.is_empty() {
-                break;
-            }
+        let res: Result<(), AnyError> = (|| {
+            loop {
+                if let Some(err) = ctx.err() {
+                    return Err(err);
+                }
 
-            let total_len = i32::try_from(rescan_blocks.len())
-                .map_err(|_| e!(Kind::Invalid, "rescan batch exceeds i32::MAX"))?;
-            let through = height.saturating_add(total_len).saturating_sub(1);
-
-            // Genesis block is not rescanned (`wallet/rescan.go:246-253`).
-            let scan_slice: &[Hash] = if height == 0 {
-                height = 1;
-                if rescan_blocks.len() <= 1 {
+                let rescan_blocks: Vec<Hash> = self.store().view(|tx| -> Result<_, AnyError> {
+                    let mut r = tx;
+                    let hashes = self.tx_store().get_main_chain_block_hashes(
+                        &mut r,
+                        &Hash32(rescan_from.0),
+                        inclusive,
+                        batch_cap,
+                    )?;
+                    Ok(hashes.into_iter().map(|h| Hash(h.0)).collect())
+                })?;
+                if rescan_blocks.is_empty() {
                     break;
                 }
-                &rescan_blocks[1..]
-            } else {
-                &rescan_blocks[..]
-            };
 
-            let mut pending: Vec<(Hash, Vec<MsgTx>)> = Vec::new();
-            let mut pending_txs: usize = 0;
+                let total_len = i32::try_from(rescan_blocks.len())
+                    .map_err(|_| e!(Kind::Invalid, "rescan batch exceeds i32::MAX"))?;
+                let through = height.saturating_add(total_len).saturating_sub(1);
 
-            let mut save_cb = |block_hash: &Hash, txs: &[MsgTx]| -> Result<(), AnyError> {
-                pending_txs = pending_txs.saturating_add(txs.len());
-                pending.push((*block_hash, txs.to_vec()));
-                if pending_txs >= RESCAN_TX_FLUSH_THRESHOLD {
-                    pending_txs = 0;
-                    self.flush_rescanned_batch(ctx, &mut pending, received)?;
+                // Genesis block is not rescanned (`wallet/rescan.go:246-253`).
+                let scan_slice: &[Hash] = if height == 0 {
+                    height = 1;
+                    if rescan_blocks.len() <= 1 {
+                        break;
+                    }
+                    &rescan_blocks[1..]
+                } else {
+                    &rescan_blocks[..]
+                };
+
+                let mut pending: Vec<(Hash, Vec<MsgTx>)> = Vec::new();
+                let mut pending_txs: usize = 0;
+
+                let mut save_cb = |block_hash: &Hash, txs: &[MsgTx]| -> Result<(), AnyError> {
+                    pending_txs = pending_txs.saturating_add(txs.len());
+                    pending.push((*block_hash, txs.to_vec()));
+                    if pending_txs >= RESCAN_TX_FLUSH_THRESHOLD {
+                        pending_txs = 0;
+                        let mut locked = self.outpoints();
+                        self.store().update(|dbtx| -> Result<(), AnyError> {
+                            for (bh, btxs) in pending.iter() {
+                                self.save_rescanned_block(
+                                    ctx,
+                                    dbtx,
+                                    &mut locked,
+                                    bh,
+                                    btxs,
+                                    received,
+                                )?;
+                            }
+                            Ok(())
+                        })?;
+                        pending.clear();
+                    }
+                    Ok(())
+                };
+                n.rescan(ctx, scan_slice, &mut save_cb)?;
+
+                let last_hash = scan_slice[scan_slice.len().saturating_sub(1)];
+                // When no wallet transactions were found in this range, advance
+                // the rescan marker via `InitialSync` relaxed durability
+                // (ADR-0014 R5). When transactions were found, save them and
+                // advance the marker in ONE durable transaction (cutting 2
+                // fsyncs/range to 1 while preserving W1 durability on wallet
+                // rows).
+                if pending.is_empty() {
+                    sync_session
+                        .batch(|b| b.set_processed_marker(&Hash32(last_hash.0)))
+                        .map_err(|err| AnyError::new(err.to_string()))?;
+                } else {
+                    let mut locked = self.outpoints();
+                    self.store().update(|dbtx| -> Result<(), AnyError> {
+                        for (bh, btxs) in pending.iter() {
+                            self.save_rescanned_block(ctx, dbtx, &mut locked, bh, btxs, received)?;
+                        }
+                        self.tx_store()
+                            .update_processed_txs_block_marker(dbtx, &Hash32(last_hash.0))
+                    })?;
+                    pending.clear();
                 }
-                Ok(())
-            };
-            n.rescan(ctx, scan_slice, &mut save_cb)?;
-            self.flush_rescanned_batch(ctx, &mut pending, received)?;
 
-            let last_hash = scan_slice[scan_slice.len().saturating_sub(1)];
-            self.store().update(|dbtx| -> Result<(), AnyError> {
-                self.tx_store()
-                    .update_processed_txs_block_marker(dbtx, &Hash32(last_hash.0))
-            })?;
+                if let Some(ch) = progress {
+                    let _ = ch.send(RescanProgress {
+                        err: None,
+                        scanned_through: through,
+                    });
+                }
 
-            if let Some(ch) = progress {
-                let _ = ch.send(RescanProgress {
-                    err: None,
-                    scanned_through: through,
-                });
+                let scanned_len = i32::try_from(scan_slice.len())
+                    .map_err(|_| e!(Kind::Invalid, "rescan batch exceeds i32::MAX"))?;
+                rescan_from = last_hash;
+                height = height.saturating_add(scanned_len);
+                inclusive = false;
             }
 
-            let scanned_len = i32::try_from(scan_slice.len())
-                .map_err(|_| e!(Kind::Invalid, "rescan batch exceeds i32::MAX"))?;
-            rescan_from = last_hash;
-            height = height.saturating_add(scanned_len);
-            inclusive = false;
-        }
+            Ok(())
+        })();
 
-        Ok(())
+        // Single durable flush on rescan exit (W1 crash safety).
+        let finish_res = sync_session
+            .finish()
+            .map_err(|err| AnyError::new(format!("rescan durable flush: {err}")));
+        res?;
+        finish_res
     }
 
     /// Go's `Rescan` (`wallet/rescan.go:360-382`): synchronously rescans all

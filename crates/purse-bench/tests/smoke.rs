@@ -44,7 +44,7 @@ fn smoke_session_agrees_with_go() {
     let rust_out = report::parse(&rust_run, Side::Rust).expect("parse rust");
     assert!(rust_out.skips.is_empty(), "{:?}", rust_out.skips);
     let rust_names: Vec<&str> = rust_out.results.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(rust_names.len(), 90, "{rust_names:?}");
+    assert_eq!(rust_names.len(), 92, "{rust_names:?}");
     for (name, _) in &go_out.results {
         assert!(rust_names.contains(&name.as_str()), "{name}");
     }
@@ -174,6 +174,25 @@ fn smoke_session_agrees_with_go() {
         assert!(rust.is_some(), "no CHECK {name} on the Rust side");
         assert_eq!(rust, go_out.checks.get(name), "{name}");
     }
+
+    for name in ["spv.sync", "spv.rescan"] {
+        assert!(rust_names.contains(&name), "missing {name}");
+    }
+    for name in ["spv.sync_state", "spv.rescan_state"] {
+        let rust = rust_out.checks.get(name);
+        assert!(rust.is_some(), "no CHECK {name} on the Rust side");
+        assert_eq!(rust, go_out.checks.get(name), "{name}");
+    }
+    let rust_spv_disc = rust_out
+        .meta
+        .iter()
+        .find(|(k, _)| k == "spv_unexpected_disconnects")
+        .map(|(_, v)| v.as_str());
+    assert_eq!(
+        rust_spv_disc,
+        Some("0"),
+        "unexpected SPV disconnects in smoke"
+    );
 
     if std::env::var_os("PURSE_REQUIRE_ORACLE").is_some() {
         let version = go_out

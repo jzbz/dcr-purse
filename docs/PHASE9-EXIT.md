@@ -13,11 +13,13 @@ The brief's Phase 9 exit (section 6, Phase 9, and Milestone M4) requires:
    Linux arm64, macOS, and Windows), with `vspd`'s acceptance release recorded
    in [PARITY.md](PARITY.md).
 
-*Status: **pending owner closure (4-platform CI verification pending push)** —
-all slices P0–P7 are implemented and all local quality gates and live Milestone
-M4 simnet acceptance tests passed on 2026-12-08. Promotion of `purse-vsp` and
-`purse-ticketbuyer` from `ported` to `pinned` and formal Phase 9 / Milestone M4
-closure await the 4-platform CI run ID and owner approval.*
+*Status: **closed (project owner, 2026-12-08)** — all exit gates met
+(15/15 4-platform CI run `48007511180` at `5f08977` green across Linux x86-64,
+Linux arm64, macOS, and Windows; live Milestone M4 simnet acceptance passed
+against `dcrd release-v2.1.7`, `vspd release-v1.5.0`, and Go
+`dcrwallet 54b85b33`; `purse-vsp` and `purse-ticketbuyer` promoted to `pinned`;
+Milestone M4 reached). Carried items stay assigned to Phases 10–13 in §6
+below.*
 
 Parity pin: `dcrwallet 54b85b33` (`54b85b336077587eaf20112dc695355ce06fc76e`).
 `dcroxide` revision: `1587ca1` (`1587ca1917c120f18e9be40917b1ebc6f3b197fa`).
@@ -167,8 +169,13 @@ Executed live on 2026-12-08 on an x86_64 Linux desktop (`dcrd release-v2.1.7`,
 
 - **ADR-0014:** Section 4 has no Phase 9 benchmark row, so no new dedicated
   benchmark session is required (OQ10 (a)).
-- **4-platform CI verification:** Pending push of Slices P6–P7 (CI run ID to be
-  recorded upon completion before owner closure).
+- **4-platform CI verification:** GitHub Actions CI run `48007511180` at
+  `5f08977` passed **15/15 jobs**, including `test (ubuntu-latest)`,
+  `test (ubuntu-24.04-arm)`, `test (macos-latest)`, `test (windows-latest)`,
+  `test (overflow checks off, as release ships)`, `rustfmt + clippy`,
+  `cargo doc (-D warnings)`, `cargo-deny`, `tools/oracle`, `tools/pinmove`,
+  `FLINT differential`, `mixsolver speed gate`, `benchmark ratios against Go`,
+  `constant time`, and `fuzz smoke`.
 
 ## 6. Carried to later phases
 

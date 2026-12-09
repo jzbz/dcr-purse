@@ -21,10 +21,10 @@ use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
 use dcroxide_dcrec::secp256k1::PrivateKey;
 use dcroxide_mixing::{MixBlockChain, PoolError, PoolMessage, max_expiry};
-use dcroxide_txscript::SIG_HASH_ALL;
 use dcroxide_txscript::sign::{SignatureType, signature_script};
 use dcroxide_txscript::stdaddr::Address;
 use dcroxide_txscript::stdscript;
+use dcroxide_txscript::{OP_SSTXCHANGE, SIG_HASH_ALL};
 use dcroxide_wire::{Message, MsgTx, OutPoint, TxOut};
 use purse_dcrutil::Amount;
 use purse_errors::{AnyError, Kind, Op, e, errorf, opf};
@@ -824,6 +824,15 @@ impl Wallet {
                 })
                 .map_err(|err| AnyError::from(e!(OP, err)))?
         };
+
+        // OQ5 (a) / Spec 13 Q16: exclude OP_SSTXCHANGE outputs from automatic
+        // MixAccount selection. Upstream dcrd/mixing mixpool.validatePairRequest
+        // only accepts utxo.Opcode in {0, OP_SSGEN, OP_SSRTX, OP_TGEN}; an
+        // OP_SSTXCHANGE UTXO is rejected with bannable ErrInvalidUTXOProof.
+        let credits: Vec<_> = credits
+            .into_iter()
+            .filter(|c| c.prev_out.pk_script.first().copied() != Some(OP_SSTXCHANGE))
+            .collect();
 
         if credits.is_empty() {
             if let Some(l) = self.wallet_logger() {

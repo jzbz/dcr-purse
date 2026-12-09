@@ -56,6 +56,7 @@ dcroxide-gcs.workspace = true
 dcroxide-stake.workspace = true
 dcroxide-standalone.workspace = true
 dcroxide-tlscrypto.workspace = true
+dcroxide-txscript.workspace = true
 purse-hdkeychain.workspace = true
 purse-vsp.workspace = true
 rustls.workspace = true

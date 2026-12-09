@@ -1171,3 +1171,87 @@ fn wallet_mixed_ticket_purchase_e2e() {
         .collect();
     assert_eq!(unique_published.len(), 5, "1 coinjoin split + 4 tickets");
 }
+
+#[test]
+fn mix_account_skips_op_sstxchange_outputs() {
+    let cfg = Config {
+        mixing_enabled: true,
+        ..Config::default()
+    };
+    let mut fx = MixFx::new(b"wallet-q16-op-sstxchange-skip-seed", cfg, false);
+
+    // Mine an SStx paying a 1.0 DCR OP_SSTXCHANGE credit to account 0.
+    let xaddr = fx.w.address_at_idx(0, 0, 0).expect("addr");
+    let addr = xaddr.address();
+    let (vote_ver, vote_script) = addr.voting_rights_script().expect("vote script");
+    let (commit_ver, commit_script) = addr
+        .reward_commitment_script(20_000_000, 0, 1 << 14)
+        .expect("commit script");
+    let (chg_ver, chg_script) = addr.stake_change_script().expect("stake change script");
+    assert_eq!(chg_script[0], dcroxide_txscript::OP_SSTXCHANGE);
+
+    let sstx = MsgTx {
+        version: 1,
+        tx_in: vec![fx.foreign_in()],
+        tx_out: vec![
+            TxOut {
+                value: 20_000_000,
+                version: vote_ver,
+                pk_script: vote_script,
+            },
+            TxOut {
+                value: 0,
+                version: commit_ver,
+                pk_script: commit_script,
+            },
+            TxOut {
+                value: 100_000_000,
+                version: chg_ver,
+                pk_script: chg_script,
+            },
+        ],
+        ..MsgTx::default()
+    };
+    let rec = TxRecord::from_msg_tx(sstx, RECEIVED).expect("record");
+    let empty = FilterV2::from_bytes(blockcf2::B, blockcf2::M, &[]).expect("filter");
+    let height = fx.tip + 1;
+    let h = fx.make_header(height);
+    let bh = h.block_hash();
+    let bytes = HeaderBytes(h.serialize());
+    let bh32 = Hash32(bh.0);
+    let meta = BlockMeta::from_header(&bh32, &bytes);
+    fx.w.store()
+        .update(|tx| -> Result<(), AnyError> {
+            let ts = fx.w.tx_store();
+            ts.extend_main_chain(tx, &bytes, &bh32, Some(empty.bytes()))?;
+            ts.insert_mined_tx(tx, &rec, &bh32)?;
+            ts.add_credit(tx, &rec, Some(&meta), 2, false, 0)?;
+            Ok(())
+        })
+        .expect("insert sstxchange credit");
+    fx.tip = height;
+    fx.prev = bh;
+
+    // Advance 2 blocks so the OP_SSTXCHANGE credit has >= 2 confirmations.
+    for _ in 0..2 {
+        let next_h = fx.tip + 1;
+        let hdr = fx.make_header(next_h);
+        let next_bh = hdr.block_hash();
+        let hbytes = HeaderBytes(hdr.serialize());
+        let next_bh32 = Hash32(next_bh.0);
+        fx.w.store()
+            .update(|tx| {
+                fx.w.tx_store()
+                    .extend_main_chain(tx, &hbytes, &next_bh32, Some(empty.bytes()))
+            })
+            .expect("extend chain");
+        fx.tip = next_h;
+        fx.prev = next_bh;
+    }
+
+    // Without Wallet::run started, any attempted mix_output would fail with
+    // "mixing client is not running". Returning Ok(()) proves mix_account
+    // skipped the OP_SSTXCHANGE credit cleanly per OQ5 (a) / Spec 13 Q16.
+    fx.w.mix_account(&Ctx::background(), 0, fx.mixed_acct, 0)
+        .expect("mix_account must cleanly skip OP_SSTXCHANGE outputs");
+}

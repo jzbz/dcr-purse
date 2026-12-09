@@ -361,6 +361,7 @@ dependencies = [
  "dcroxide-stake",
  "dcroxide-standalone",
  "dcroxide-tlscrypto",
+ "dcroxide-txscript",
  "dcroxide-winsvc",
  "dcroxide-wire",
  "purse-config",

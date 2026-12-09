@@ -76,6 +76,7 @@
 //! | `rpcsync.rescan` (once) | RPC-mode `Wallet::rescan_from_height` on an already-synced wallet over the live WebSocket `rescan` RPC (emits `rpcsync_peak_rss_anon_kib` and `rpcsync_vm_hwm_kib` on Linux) | — (Phase 6's RPC-mode rescan clause: no slower than Go) |
 //! | `spv.sync` (once) | end-to-end SPV initial sync (`LocalPeer` + `Syncer::run` through `Synced`) against 8 serving nodes (`PURSE_BENCH_SPV_PEERS`, optionally fronted by the in-process RTT + bandwidth-cap TCP relay via `PURSE_BENCH_SPV_RTT_MS` and `PURSE_BENCH_SPV_BW_KBPS`) or the built-in 8-peer protocol-11 mock fleet (10,000 blocks / 100 txs; 128 blocks / 16 txs in smoke mode) | — (Phase 10's SPV clause: ≥ 1.5× faster than Go at 20–150 ms RTT, peak anonymous RSS ≤ 1.00× Go, zero bans/disconnects/dropped replies) |
 //! | `spv.rescan` (once) | SPV `Wallet::rescan_from_height` on an already-synced wallet across the 8 peers (emits `spv_peak_rss_anon_kib`, `spv_vm_hwm_kib`, and `spv_unexpected_disconnects` on Linux) | — (Phase 10's SPV rescan clause) |
+//! | `grpc.c{1,8}.{balance,accounts,validateaddress,gettransactions,signmessage,nextaddress}.{p50,p99,per_req}` | Phase 12 gRPC 10.0.0 server concurrency over loopback P-256 mTLS HTTP/2 (1 and 8 concurrent clients, 200-UTXO simnet wallet; 32 UTXOs in smoke mode; emits `grpc_peak_rss_anon_kib` and `grpc_vm_hwm_kib` on Linux) | — (Phase 12's gRPC clause: non-secret methods ≤ 1.00× Go, `signmessage` ≤ 1.15× Go at 1 and 8 clients) |
 //!
 //! The base58 workloads (`crypto.base58check_*` and the two `hd.*xpub*`)
 //! take a different string, or the input of a different string, on every
@@ -160,6 +161,7 @@
 )]
 
 pub mod drive;
+pub mod grpc;
 pub mod harness;
 pub mod jsonrpc;
 pub mod report;

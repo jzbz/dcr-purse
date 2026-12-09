@@ -169,6 +169,10 @@ struct AccountInfo {
     account_type: u8,
     key_encrypted: Vec<u8>,
     key_pub: ExtendedKey,
+    /// Precomputed compressed public keys for external (`0`) and internal (`1`)
+    /// branches, derived once from `key_pub` so private leaf derivation avoids
+    /// redundant scalar-by-generator multiplications.
+    branch_pubs: [Option<[u8; 33]>; 2],
     /// The account's extended private key, wiped when dropped. In the
     /// cache, present only for an account the wallet passphrase protects,
     /// while the wallet is unlocked; an account with its own passphrase is
@@ -398,6 +402,18 @@ impl Inner {
         })
     }
 
+    /// Read-only fast path for [`Inner::load_account_info`] when `account` is
+    /// already present in the cache, allowing callers to hold a shared read
+    /// lock, clone the cached [`AccountInfo`], and run key derivation lock-free.
+    fn cached_account_info(&self, account: u32) -> Option<AccountInfo> {
+        let info = self.accounts.get(&account)?;
+        let mut copy = info.clone();
+        if let Some(u) = self.unlocked_entry(account, info) {
+            copy.key_priv = Some(u.key_priv.clone());
+        }
+        Some(copy)
+    }
+
     /// Draws the 32 bytes of a per-account passphrase hasher's key and
     /// discards them: Go keys a new BLAKE2b-256 hasher with them when
     /// `loadAccountInfo` first caches an account with its own passphrase
@@ -433,10 +449,21 @@ impl Inner {
             ))
         })?;
         let key_pub = parse_key(plain.as_bytes(), chain).map_err(io_hd)?;
+        let branch_pubs = [
+            key_pub
+                .child(0)
+                .ok()
+                .and_then(|k| <[u8; 33]>::try_from(k.serialized_pub_key()).ok()),
+            key_pub
+                .child(1)
+                .ok()
+                .and_then(|k| <[u8; 33]>::try_from(k.serialized_pub_key()).ok()),
+        ];
         let mut info = AccountInfo {
             account_type: row.account_type,
             key_encrypted: keys.enc_priv,
             key_pub,
+            branch_pubs,
             key_priv: None,
             unique_key: keys.kdf,
         };
@@ -865,6 +892,10 @@ impl Manager {
     pub fn with_num_cpu(mut self, n: usize) -> Self {
         self.num_cpu = n;
         self
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Inner> {
+        self.inner.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn write(&self) -> RwLockWriteGuard<'_, Inner> {

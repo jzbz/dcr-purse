@@ -2,9 +2,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use purse_walletrpc as pb;
-use purse_walletrpc::Message as _;
 
-fn roundtrip<M: prost::Message + Default + PartialEq>(data: &[u8]) {
+fn roundtrip<M: pb::Message + Default + PartialEq + std::fmt::Debug>(data: &[u8]) {
     if let Ok(msg) = M::decode(data) {
         let encoded = msg.encode_to_vec();
         let decoded = M::decode(encoded.as_slice()).expect("re-decode valid encoded message");

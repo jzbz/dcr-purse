@@ -275,13 +275,13 @@ fn lookup_output_chain<R: StoreRead + ?Sized>(
     let Some(first) = addrs.first() else {
         return (0, false, None, 0, Vec::new());
     };
-    let Ok(ma) = manager.address(r, first) else {
+    let Ok((account, internal, norm_addr)) = manager.addr_meta(r, first) else {
         return (0, false, None, 0, Vec::new());
     };
     (
-        ma.account(),
-        ma.internal(),
-        Some(ma.address().clone()),
+        account,
+        internal,
+        Some(norm_addr),
         output.value,
         output.pk_script.clone(),
     )

@@ -54,14 +54,28 @@ const STAGE_TIMEOUT_MS: u64 = 1500;
 // so 6 concurrent 5-peer Go/Rust sessions do not contend for 2-4 CI vCPUs.
 static INTEROP_LOCK: Mutex<()> = Mutex::new(());
 
-/// Choose an epoch duration `d` in `600..=1800` seconds such that `now % d < 120`.
-/// Then `epoch = (now / d) * d` lies in the recent past (`0..119 s` ago, accepted
-/// by mixpool) while `epoch + d` lies at least 8 minutes in the future so Go's
-/// session context deadline can never expire mid-test at a wall-clock boundary.
+/// Seconds between Go's zero time (`0001-01-01 00:00:00 UTC`) and the Unix
+/// epoch (`1970-01-01 00:00:00 UTC`). Go's `time.Time.Truncate(d)` and Rust's
+/// `go_truncate_unix_secs` both truncate relative to Go's zero time.
+const GO_ZERO_TO_UNIX_SECS: u64 = 62_135_596_800;
+
+/// Choose a minute-aligned epoch duration `d` such that Go's
+/// `time.Unix(now, 0).UTC().Truncate(d)` (and Rust's matching truncation)
+/// satisfies all Go `mixpool` rules:
+/// 1. `epoch % 60 == 0` (`mixpool` rejects non-minute-aligned KE epochs),
+/// 2. `now - epoch <= 600 s` (well inside `lateKEDuration = 20 m`), and
+/// 3. `(epoch + d) - now >= 300 s` (at least 5 minutes before Go's session
+///    context deadline `nextEpoch`).
 fn safe_epoch_dur_secs(now: u64) -> u64 {
-    (600..=1800)
-        .find(|&d| now % d < 120)
-        .expect("safe epoch duration exists")
+    for d in (600u64..=7200).step_by(60) {
+        let age = (now + GO_ZERO_TO_UNIX_SECS) % d;
+        if age <= 600 && d - age >= 300 {
+            return d;
+        }
+    }
+    // Fallback for any timestamp avoiding every divisor in 10..=120 min:
+    // `d = ((now + GO_ZERO_TO_UNIX_SECS) / 60) * 60` gives `age = now % 60 < 60s`.
+    ((now + GO_ZERO_TO_UNIX_SECS) / 60).max(10) * 60
 }
 
 fn now_unix_secs() -> u64 {
@@ -661,6 +675,34 @@ fn base_hooks(wait_tx: Sender<()>, tick_rx: Receiver<u64>) -> TestHooks {
         stage_timeout_override: Some(st),
         zero_jitter: true,
         ..TestHooks::default()
+    }
+}
+
+#[test]
+fn safe_epoch_dur_secs_minute_aligned_all_day() {
+    let base = 1_796_800_000u64;
+    for offset in 0..86_400u64 {
+        let now = base + offset;
+        let d = safe_epoch_dur_secs(now);
+        assert_eq!(d % 60, 0, "duration {d} must be minute-aligned");
+        let age = (now + GO_ZERO_TO_UNIX_SECS) % d;
+        let epoch = now - age;
+        assert_eq!(epoch % 60, 0, "epoch {epoch} must be minute-aligned");
+        assert!(now - epoch <= 600, "epoch age {} > 600s", now - epoch);
+        assert!(
+            (epoch + d) - now >= 300,
+            "remaining {} < 300s",
+            (epoch + d) - now
+        );
+    }
+    for m in 0..200_000u64 {
+        let now = m * 60 + 59;
+        let d = safe_epoch_dur_secs(now);
+        let age = (now + GO_ZERO_TO_UNIX_SECS) % d;
+        let epoch = now - age;
+        assert_eq!(epoch % 60, 0);
+        assert!(now - epoch <= 600);
+        assert!((epoch + d) - now >= 300);
     }
 }
 

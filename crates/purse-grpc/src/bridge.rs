@@ -146,6 +146,27 @@ where
     Ok(GuardedStream { rx, _guard: guard })
 }
 
+/// Spawns a blocking task on the runtime's warm blocking thread pool producing
+/// a [`GuardedStream`] with bounded back-pressure and drop-triggered [`Ctx`]
+/// cancellation, avoiding per-RPC OS thread creation overhead on short-lived
+/// query streams (`GetTransactions`, `GetTickets`, `UnspentOutputs`, etc.).
+#[must_use]
+pub fn spawn_stream_blocking<T, F>(
+    parent_ctx: &Ctx,
+    capacity: usize,
+    producer: F,
+) -> GuardedStream<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Ctx, StreamSender<T>) + Send + 'static,
+{
+    let (rpc_ctx, guard) = CancelOnDrop::child_of(parent_ctx);
+    let (tx, rx) = mpsc::channel(capacity.max(1));
+    let sender = StreamSender { tx };
+    tokio::task::spawn_blocking(move || producer(rpc_ctx, sender));
+    GuardedStream { rx, _guard: guard }
+}
+
 /// Creates a [`GuardedStream`] from an already-constructed `mpsc::Receiver` and
 /// [`CancelOnDrop`] guard (useful for bidirectional streams).
 #[must_use]

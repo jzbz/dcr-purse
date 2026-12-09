@@ -1073,11 +1073,17 @@ pub(crate) async fn sign_message(
     req: pb::SignMessageRequest,
 ) -> Result<pb::SignMessageResponse, Status> {
     let wallet = ctx.require_wallet(WALLET_SVC)?;
-    let signature = run_blocking(&ctx.parent_ctx, move |_rpc_ctx| {
-        let _guard = TempUnlockGuard::acquire(&wallet, req.passphrase)?;
-        sign_one_message(&wallet, &req.address, &req.message)
-    })
-    .await?;
+    let signature = if req.passphrase.is_empty() {
+        // Pure local read-only lookup + constant-time signing (no KDF or
+        // network I/O): run inline to avoid a cross-thread spawn_blocking hop.
+        sign_one_message(&wallet, &req.address, &req.message)?
+    } else {
+        run_blocking(&ctx.parent_ctx, move |_rpc_ctx| {
+            let _guard = TempUnlockGuard::acquire(&wallet, req.passphrase)?;
+            sign_one_message(&wallet, &req.address, &req.message)
+        })
+        .await?
+    };
     Ok(pb::SignMessageResponse { signature })
 }
 

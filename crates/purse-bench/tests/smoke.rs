@@ -44,7 +44,7 @@ fn smoke_session_agrees_with_go() {
     let rust_out = report::parse(&rust_run, Side::Rust).expect("parse rust");
     assert!(rust_out.skips.is_empty(), "{:?}", rust_out.skips);
     let rust_names: Vec<&str> = rust_out.results.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(rust_names.len(), 92, "{rust_names:?}");
+    assert_eq!(rust_names.len(), 128, "{rust_names:?}");
     for (name, _) in &go_out.results {
         assert!(rust_names.contains(&name.as_str()), "{name}");
     }
@@ -193,6 +193,30 @@ fn smoke_session_agrees_with_go() {
         Some("0"),
         "unexpected SPV disconnects in smoke"
     );
+
+    for name in [
+        "grpc.c1.balance.p50",
+        "grpc.c8.balance.p99",
+        "grpc.c1.accounts.p50",
+        "grpc.c8.validateaddress.per_req",
+        "grpc.c1.gettransactions.p50",
+        "grpc.c8.signmessage.p50",
+        "grpc.c8.nextaddress.p50",
+    ] {
+        assert!(rust_names.contains(&name), "missing {name}");
+    }
+    for name in [
+        "grpc.balance_sha256",
+        "grpc.accounts_sha256",
+        "grpc.validateaddress_sha256",
+        "grpc.signmessage_sha256",
+        "grpc.gettransactions_count",
+        "grpc.gettransactions_sha256",
+    ] {
+        let rust = rust_out.checks.get(name);
+        assert!(rust.is_some(), "no CHECK {name} on the Rust side");
+        assert_eq!(rust, go_out.checks.get(name), "{name}");
+    }
 
     if std::env::var_os("PURSE_REQUIRE_ORACLE").is_some() {
         let version = go_out

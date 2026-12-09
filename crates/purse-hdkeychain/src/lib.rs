@@ -799,6 +799,93 @@ impl ExtendedKey {
         self.derive(i, false)
     }
 
+    /// Derives child `i` from a private extended key and returns its stored
+    /// private key bytes directly, identical to
+    /// `self.child(i)?.serialized_priv_key()`, without computing the child's
+    /// public key point.
+    ///
+    /// # Errors
+    ///
+    /// Same errors as [`child`](Self::child) plus [`Error::NotPrivExtKey`] when
+    /// `self` is not a private key.
+    pub fn child_priv_key_bytes(&self, i: u32) -> Result<Zeroizing<Vec<u8>>, Error> {
+        if !self.is_private() {
+            return Err(Error::NotPrivExtKey);
+        }
+        let is_child_hardened = i >= HARDENED_KEY_START;
+        let mut data = Zeroizing::new([0u8; 37]);
+        if is_child_hardened {
+            let stored = self.stored_priv_key();
+            data[1..stored.len().saturating_add(1)].copy_from_slice(stored);
+        } else {
+            let pub_key = self.pub_key_bytes();
+            data[..pub_key.len()].copy_from_slice(pub_key);
+        }
+        data[33..].copy_from_slice(&i.to_be_bytes());
+
+        let ilr = hmac_sha512(&self.secret.chain_code, &data[..]);
+        let il: &[u8; 32] = ilr[..32].try_into().map_err(|_| Error::InvalidChild)?;
+        secp256k1::check_scalar(il).map_err(|_| Error::InvalidChild)?;
+        let child = secp256k1::add_private_tweak(il, self.stored_priv_key())
+            .map_err(|_| Error::InvalidChild)?;
+        let sum = child.serialize();
+        let strip: usize = sum.iter().take_while(|&&b| b == 0).count();
+        Ok(Zeroizing::new(sum[strip..].to_vec()))
+    }
+
+    /// Derives a two-level non-hardened child (`branch < HARDENED_KEY_START`,
+    /// `index < HARDENED_KEY_START`) from a private extended key using the
+    /// caller's precomputed compressed public key `branch_pub` for
+    /// `self.child(branch)`, returning the leaf stored private key bytes
+    /// without performing any elliptic-curve scalar multiplication.
+    ///
+    /// Identical in result and constant-time secret handling to
+    /// `self.child(branch)?.child(index)?.serialized_priv_key()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotPrivExtKey`] if `self` is not private, or
+    /// [`Error::InvalidChild`] if either derivation tweak overflows or is zero.
+    pub fn grandchild_priv_key_bytes(
+        &self,
+        branch: u32,
+        branch_pub: &[u8; 33],
+        index: u32,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        if !self.is_private() {
+            return Err(Error::NotPrivExtKey);
+        }
+        if branch >= HARDENED_KEY_START || index >= HARDENED_KEY_START {
+            let b = self.child(branch)?;
+            return b.child_priv_key_bytes(index);
+        }
+        // Level 1: account -> branch (non-hardened, using self's pub_key).
+        let mut data = Zeroizing::new([0u8; 37]);
+        let pub_key = self.pub_key_bytes();
+        data[..pub_key.len()].copy_from_slice(pub_key);
+        data[33..].copy_from_slice(&branch.to_be_bytes());
+        let ilr_b = hmac_sha512(&self.secret.chain_code, &data[..]);
+        let il_b: &[u8; 32] = ilr_b[..32].try_into().map_err(|_| Error::InvalidChild)?;
+        secp256k1::check_scalar(il_b).map_err(|_| Error::InvalidChild)?;
+        let branch_key = secp256k1::add_private_tweak(il_b, self.stored_priv_key())
+            .map_err(|_| Error::InvalidChild)?;
+        let branch_sum = branch_key.serialize();
+        let branch_strip: usize = branch_sum.iter().take_while(|&&b| b == 0).count();
+        let branch_stored = &branch_sum[branch_strip..];
+
+        // Level 2: branch -> index (non-hardened, using precomputed branch_pub).
+        data[..33].copy_from_slice(branch_pub);
+        data[33..].copy_from_slice(&index.to_be_bytes());
+        let ilr_i = hmac_sha512(&ilr_b[32..], &data[..]);
+        let il_i: &[u8; 32] = ilr_i[..32].try_into().map_err(|_| Error::InvalidChild)?;
+        secp256k1::check_scalar(il_i).map_err(|_| Error::InvalidChild)?;
+        let child_key =
+            secp256k1::add_private_tweak(il_i, branch_stored).map_err(|_| Error::InvalidChild)?;
+        let sum = child_key.serialize();
+        let strip: usize = sum.iter().take_while(|&&b| b == 0).count();
+        Ok(Zeroizing::new(sum[strip..].to_vec()))
+    }
+
     /// As [`child`](Self::child), except that a derived private key keeps
     /// its leading zeros and is always stored as 32 bytes (Go's
     /// `ChildBIP32Std`). The preimage of this step is still laid out from
@@ -1452,6 +1539,40 @@ mod tests {
             *a.priv_key_bytes().expect("a"),
             *b.priv_key_bytes().expect("b")
         );
+    }
+
+    #[test]
+    fn child_and_grandchild_priv_key_bytes_match_child() {
+        let m = master();
+        let acct = m
+            .child(HARDENED_KEY_START | 44)
+            .unwrap()
+            .child(HARDENED_KEY_START | 42)
+            .unwrap()
+            .child(HARDENED_KEY_START)
+            .unwrap();
+        let acct_pub = acct.neuter();
+        for branch in [0u32, 1u32] {
+            let b_priv = acct.child(branch).unwrap();
+            let b_pub_key = acct_pub.child(branch).unwrap();
+            let b_pub: [u8; 33] = b_pub_key.serialized_pub_key().try_into().unwrap();
+            assert_eq!(b_pub.as_slice(), b_priv.serialized_pub_key());
+            for idx in [0u32, 1, 7, 19, 42, 999] {
+                let expected = b_priv.child(idx).unwrap();
+                let expected_bytes = expected.serialized_priv_key().unwrap();
+                assert_eq!(
+                    b_priv.child_priv_key_bytes(idx).unwrap().as_slice(),
+                    expected_bytes
+                );
+                assert_eq!(
+                    acct.grandchild_priv_key_bytes(branch, &b_pub, idx)
+                        .unwrap()
+                        .as_slice(),
+                    expected_bytes
+                );
+            }
+        }
+        assert_eq!(acct_pub.child_priv_key_bytes(0), Err(Error::NotPrivExtKey));
     }
 
     #[test]

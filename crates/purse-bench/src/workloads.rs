@@ -113,6 +113,7 @@ pub fn run_all<W: Write>(h: &mut Harness<W>) {
     crate::rpcsync::run_rpcsync(h);
     crate::jsonrpc::run(h);
     crate::spv::run_spv(h);
+    crate::grpc::run(h);
 }
 
 /// SHA-256 over the lines, each followed by a newline, in hex.

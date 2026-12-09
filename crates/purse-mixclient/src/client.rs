@@ -174,6 +174,19 @@ fn add_instant(base: Instant, dur: Duration) -> Instant {
     base.checked_add(dur).unwrap_or(base)
 }
 
+/// Seconds between Go's zero time (`0001-01-01 00:00:00 UTC`) and the Unix
+/// epoch (`1970-01-01 00:00:00 UTC`). Go's `time.Time.Truncate(d)` rounds down
+/// relative to Go's zero time; matching it keeps epoch boundaries byte-exact
+/// with Go for both real network epochs (`3m`, `10m`) and arbitrary test
+/// `epoch_override` durations.
+const GO_ZERO_TO_UNIX_SECS: u64 = 62_135_596_800;
+
+fn go_truncate_unix_secs(unix_secs: u64, epoch_secs: u64) -> u64 {
+    let abs = unix_secs.saturating_add(GO_ZERO_TO_UNIX_SECS);
+    let rem = abs.checked_rem(epoch_secs).unwrap_or(0);
+    unix_secs.saturating_sub(rem)
+}
+
 fn add_sys(base: SystemTime, dur: Duration) -> SystemTime {
     base.checked_add(dur).unwrap_or(base)
 }
@@ -946,11 +959,8 @@ impl<W: MixWallet> Client<W> {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let next_epoch_unix = now_unix
-            .checked_div(epoch_secs)
-            .unwrap_or(0)
-            .saturating_add(1)
-            .saturating_mul(epoch_secs);
+        let next_epoch_unix =
+            go_truncate_unix_secs(now_unix, epoch_secs).saturating_add(epoch_secs);
         let epoch_sys = add_sys(UNIX_EPOCH, Duration::from_secs(next_epoch_unix));
         let send_before_offset = self.stage_timeout.saturating_add(self.max_jitter);
         let mut send_before = epoch_sys
@@ -981,11 +991,8 @@ impl<W: MixWallet> Client<W> {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let next_epoch_unix = now_unix
-            .checked_div(epoch_secs)
-            .unwrap_or(0)
-            .saturating_add(1)
-            .saturating_mul(epoch_secs);
+        let next_epoch_unix =
+            go_truncate_unix_secs(now_unix, epoch_secs).saturating_add(epoch_secs);
         let next_epoch_sys = add_sys(UNIX_EPOCH, Duration::from_secs(next_epoch_unix));
         let duration = next_epoch_sys
             .duration_since(now_sys)
@@ -1011,10 +1018,7 @@ impl<W: MixWallet> Client<W> {
                 }
                 recv(tick_rx) -> msg => {
                     let raw = msg.map_err(|_| ClientError::Stopping)?;
-                    let truncated = raw
-                        .checked_div(epoch_secs)
-                        .unwrap_or(0)
-                        .saturating_mul(epoch_secs);
+                    let truncated = go_truncate_unix_secs(raw, epoch_secs);
                     return Ok(truncated);
                 }
             }

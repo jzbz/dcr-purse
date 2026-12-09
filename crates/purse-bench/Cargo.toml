@@ -34,7 +34,9 @@ dcroxide-wire.workspace = true
 purse-ctx = { path = "../purse-ctx" }
 purse-dcrd-client = { path = "../purse-dcrd-client" }
 purse-errors.workspace = true
+purse-grpc = { path = "../purse-grpc" }
 purse-jsonrpc = { path = "../purse-jsonrpc" }
+purse-loader = { path = "../purse-loader" }
 purse-p2p = { path = "../purse-p2p" }
 purse-rpcsync = { path = "../purse-rpcsync" }
 purse-spv = { path = "../purse-spv" }
@@ -43,6 +45,19 @@ purse-txauthor.workspace = true
 purse-txrules.workspace = true
 purse-udb = { path = "../purse-udb" }
 purse-wallet = { path = "../purse-wallet" }
+purse-walletrpc = { path = "../purse-walletrpc" }
+# gRPC 10.0.0 mTLS HTTP/2 client stack for the `grpc.*` workloads (Phase 12 P7).
+dcroxide-certgen.workspace = true
+dcroxide-tlscrypto.workspace = true
+http.workspace = true
+hyper = { workspace = true, features = ["client"] }
+hyper-util.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tower-service.workspace = true
 # HMAC-SHA512 on its own, the same releases purse-hdkeychain derives with;
 # SHA-256 for the digests the two sides cross-check; SHA-1 + serde_json for
 # the shared loopback mock dcrd server used when PURSE_BENCH_RPC_ADDR is unset.

@@ -19,7 +19,8 @@ use serde::Deserialize;
 use tonic::Status;
 
 use crate::bridge::{
-    GuardedStream, STREAM_BRIDGE_CAPACITY, StreamSender, run_blocking, spawn_stream_thread,
+    GuardedStream, STREAM_BRIDGE_CAPACITY, StreamSender, run_blocking, spawn_stream_blocking,
+    spawn_stream_thread,
 };
 use crate::errors::{
     decode_block_range, decode_grpc_address, decode_hash, decode_hashes, raw_error_to_status,
@@ -146,21 +147,18 @@ pub(crate) async fn balance(
     req: pb::BalanceRequest,
 ) -> Result<pb::BalanceResponse, Status> {
     let wallet = ctx.require_wallet(WALLET_SVC)?;
-    run_blocking(&ctx.parent_ctx, move |_rpc_ctx| {
-        let b = wallet
-            .account_balance(req.account_number, req.required_confirmations)
-            .map_err(|err| translate_error(&err))?;
-        Ok(pb::BalanceResponse {
-            total: b.total.0,
-            spendable: b.spendable.0,
-            immature_reward: b.immature_coinbase_rewards.0,
-            immature_stake_generation: b.immature_stake_generation.0,
-            locked_by_tickets: b.locked_by_tickets.0,
-            voting_authority: b.voting_authority.0,
-            unconfirmed: b.unconfirmed.0,
-        })
+    let b = wallet
+        .account_balance(req.account_number, req.required_confirmations)
+        .map_err(|err| translate_error(&err))?;
+    Ok(pb::BalanceResponse {
+        total: b.total.0,
+        spendable: b.spendable.0,
+        immature_reward: b.immature_coinbase_rewards.0,
+        immature_stake_generation: b.immature_stake_generation.0,
+        locked_by_tickets: b.locked_by_tickets.0,
+        voting_authority: b.voting_authority.0,
+        unconfirmed: b.unconfirmed.0,
     })
-    .await
 }
 
 /// `WalletService.GetAccountExtendedPubKey` (spec 19 §5.6.8, RAW error).
@@ -264,8 +262,7 @@ pub(crate) async fn get_transactions(
     }
     let target_count = req.target_transaction_count;
 
-    spawn_stream_thread(
-        "grpc-get-txs",
+    Ok(spawn_stream_blocking(
         &ctx.parent_ctx,
         STREAM_BRIDGE_CAPACITY,
         move |stream_ctx, sender: StreamSender<pb::GetTransactionsResponse>| {
@@ -300,7 +297,7 @@ pub(crate) async fn get_transactions(
                 let _ = sender.send(Err(translate_error(&err)));
             }
         },
-    )
+    ))
 }
 
 /// `WalletService.GetTicket` (spec 19 §5.6.12).
@@ -729,74 +726,68 @@ pub(crate) async fn validate_address(
         return Ok(pb::ValidateAddressResponse::default());
     };
 
-    run_blocking(&ctx.parent_ctx, move |_rpc_ctx| {
-        let (script_ver, pay_script) = addr.payment_script();
-        let st = dcroxide_txscript::stdscript::determine_script_type(script_ver, &pay_script);
-        let mut resp = pb::ValidateAddressResponse {
-            is_valid: true,
-            is_mine: false,
-            account_number: 0,
-            pub_key_addr: String::new(),
-            pub_key: Vec::new(),
-            is_script: st == ScriptType::ScriptHash,
-            script_type: sc_proto_validate(st),
-            pk_script_addrs: Vec::new(),
-            sigs_required: 0,
-            is_internal: false,
-            index: 0,
-            pay_to_addr_script: pay_script,
-        };
+    let (script_ver, pay_script) = addr.payment_script();
+    let st = dcroxide_txscript::stdscript::determine_script_type(script_ver, &pay_script);
+    let mut resp = pb::ValidateAddressResponse {
+        is_valid: true,
+        is_mine: false,
+        account_number: 0,
+        pub_key_addr: String::new(),
+        pub_key: Vec::new(),
+        is_script: st == ScriptType::ScriptHash,
+        script_type: sc_proto_validate(st),
+        pk_script_addrs: Vec::new(),
+        sigs_required: 0,
+        is_internal: false,
+        index: 0,
+        pay_to_addr_script: pay_script,
+    };
 
-        // Public-key addresses populate pub_key and pub_key_addr even when unowned (Q24).
-        match &addr {
-            Address::PubKeyEcdsaSecp256k1V0 {
-                serialized_pub_key, ..
-            }
-            | Address::PubKeyEd25519V0 {
-                serialized_pub_key, ..
-            }
-            | Address::PubKeySchnorrSecp256k1V0 {
-                serialized_pub_key, ..
-            } => {
-                resp.pub_key = serialized_pub_key.clone();
-                resp.pub_key_addr = addr.to_string();
-            }
-            _ => {}
+    // Public-key addresses populate pub_key and pub_key_addr even when unowned (Q24).
+    match &addr {
+        Address::PubKeyEcdsaSecp256k1V0 {
+            serialized_pub_key, ..
         }
+        | Address::PubKeyEd25519V0 {
+            serialized_pub_key, ..
+        }
+        | Address::PubKeySchnorrSecp256k1V0 {
+            serialized_pub_key, ..
+        } => {
+            resp.pub_key = serialized_pub_key.clone();
+            resp.pub_key_addr = addr.to_string();
+        }
+        _ => {}
+    }
 
-        let ka = match wallet.known_address(&addr) {
-            Ok(ka) => ka,
-            Err(err) if err.is_kind(Kind::NotExist) => return Ok(resp),
-            Err(err) => return Err(raw_error_to_status(&err)),
-        };
+    let ka = match wallet.known_address(&addr) {
+        Ok(ka) => ka,
+        Err(err) if err.is_kind(Kind::NotExist) => return Ok(resp),
+        Err(err) => return Err(raw_error_to_status(&err)),
+    };
 
-        let acct_num = wallet
-            .account_number(ka.account_name())
-            .map_err(|err| raw_error_to_status(&err))?;
-        resp.is_mine = true;
-        resp.account_number = acct_num;
+    resp.is_mine = true;
+    resp.account_number = ka.managed().account();
 
-        if let Some(pk) = ka.pub_key() {
-            resp.pub_key = pk.to_vec();
-            let pk_addr = new_address_pub_key_ecdsa_secp256k1_v0_raw(pk, wallet.chain_params())
-                .map_err(|err| Status::unknown(err.to_string()))?;
-            resp.pub_key_addr = pk_addr.to_string();
+    if let Some(pk) = ka.pub_key() {
+        resp.pub_key = pk.to_vec();
+        let pk_addr = new_address_pub_key_ecdsa_secp256k1_v0_raw(pk, wallet.chain_params())
+            .map_err(|err| Status::unknown(err.to_string()))?;
+        resp.pub_key_addr = pk_addr.to_string();
+    }
+    if let Some((rs_ver, redeem_script)) = ka.redeem_script() {
+        let (rs_type, addrs) = extract_addrs(rs_ver, redeem_script, wallet.chain_params());
+        resp.pk_script_addrs = addrs.into_iter().map(|a| a.to_string()).collect();
+        resp.script_type = sc_proto_validate(rs_type);
+        if rs_type == ScriptType::MultiSig {
+            resp.sigs_required = u32::from(determine_required_sigs(rs_ver, redeem_script));
         }
-        if let Some((rs_ver, redeem_script)) = ka.redeem_script() {
-            let (rs_type, addrs) = extract_addrs(rs_ver, redeem_script, wallet.chain_params());
-            resp.pk_script_addrs = addrs.into_iter().map(|a| a.to_string()).collect();
-            resp.script_type = sc_proto_validate(rs_type);
-            if rs_type == ScriptType::MultiSig {
-                resp.sigs_required = u32::from(determine_required_sigs(rs_ver, redeem_script));
-            }
-        }
-        if let Some((_acct, branch, child)) = ka.path() {
-            resp.is_internal = branch == 1;
-            resp.index = child;
-        }
-        Ok(resp)
-    })
-    .await
+    }
+    if let Some((_acct, branch, child)) = ka.path() {
+        resp.is_internal = branch == 1;
+        resp.index = child;
+    }
+    Ok(resp)
 }
 
 /// `WalletService.CommittedTickets` (spec 19 §5.6.48).

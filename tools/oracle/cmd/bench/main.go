@@ -329,6 +329,7 @@ func main() {
 	rpcsyncWorkloads()
 	jsonrpcWorkloads()
 	spvWorkloads()
+	grpcWorkloads()
 	meta("sink", sink&1)
 }
 

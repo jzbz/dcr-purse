@@ -296,6 +296,42 @@ pub(super) fn exists<S: StoreRead + ?Sized>(tx: &mut S, h: &[u8; 20]) -> Result<
         .is_some())
 }
 
+/// Go's `deriveKey` (`wallet/udb/addressmanager.go:438-468`), private leaf only
+/// (skipping the unused child public-key point multiplication).
+fn derive_private_key_bytes<S: StoreRead + ?Sized>(
+    tx: &mut S,
+    info: &AccountInfo,
+    account: u32,
+    branch: u32,
+    index: u32,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let key = match &info.key_priv {
+        Some(k) => k,
+        None => {
+            if info.unique_key.is_some() {
+                return Err(e!(Kind::Locked, "account with unique passphrase is locked").into());
+            }
+            let name = fetch_account_row(tx, account)?.name;
+            let name = String::from_utf8_lossy(&name);
+            if !info.key_encrypted.is_empty() {
+                return Err(e!(Kind::Locked, name.into_owned()).into());
+            }
+            return Err(AnyError::new(format!(
+                "no private key for {name}/{branch}/{index}"
+            )));
+        }
+    };
+    if let Some(Some(b_pub)) = info.branch_pubs.get(branch as usize)
+        && key.serialized_pub_key() == info.key_pub.serialized_pub_key()
+    {
+        return key
+            .grandchild_priv_key_bytes(branch, b_pub, index)
+            .map_err(hd_err);
+    }
+    let b = key.child(branch).map_err(hd_err)?;
+    b.child_priv_key_bytes(index).map_err(hd_err)
+}
+
 /// Go's `deriveKey` (`wallet/udb/addressmanager.go:438-468`).
 fn derive_key<S: StoreRead + ?Sized>(
     tx: &mut S,
@@ -479,7 +515,6 @@ impl Manager {
         addr: &Address,
     ) -> Result<ManagedAddress> {
         let addr = normalize_address(addr);
-        let mut inner = self.write();
         let id = address_id(&addr)?;
         let row = match fetch_address(tx, &id) {
             Ok(r) => r,
@@ -488,7 +523,110 @@ impl Manager {
             }
             Err(err) => return Err(err),
         };
-        inner.row_to_managed(tx, &self.chain, &row)
+        match &row {
+            AddrRow::Derived {
+                account,
+                branch,
+                index,
+            } => {
+                let account = *account;
+                let branch = u32::from(*branch);
+                let index = *index;
+                // Read-lock fast path when the account is already cached: clone
+                // the cached AccountInfo, release the lock, and derive lock-free.
+                let cached = {
+                    let guard = self.read();
+                    guard.cached_account_info(account).map(|info| {
+                        let mut private = !guard.locked;
+                        if account > IMPORTED_ADDR_ACCOUNT {
+                            private = false;
+                        } else if info.unique_key.is_some() {
+                            private = info.key_priv.is_some();
+                        }
+                        (info, private)
+                    })
+                };
+                if let Some((info, private)) = cached {
+                    if private && account == IMPORTED_ADDR_ACCOUNT {
+                        return Err(
+                            e!(Kind::Invalid, "account does not record private keys").into()
+                        );
+                    }
+                    let key = derive_key(tx, &info, account, branch, index, private)?;
+                    return Ok(ManagedAddress::PubKey {
+                        account,
+                        address: p2pkh(&self.chain, hash160(key.serialized_pub_key())),
+                        pub_key: key.serialized_pub_key().to_vec(),
+                        index,
+                        imported: false,
+                        internal: branch == INTERNAL_BRANCH,
+                    });
+                }
+                let mut inner = self.write();
+                inner.chain_row_to_managed(tx, &self.chain, account, branch, index)
+            }
+            AddrRow::Imported { account, data } => {
+                let guard = self.read();
+                match ImportedData::decode(data).map_err(bad_imported)? {
+                    ImportedData::Key { enc_pub, .. } => {
+                        let plain = guard.crypto_key_pub.decrypt(&enc_pub).map_err(|err| {
+                            crypto_msg(format!("decrypt imported pubkey: {}", render_snacl(&err)))
+                        })?;
+                        let mut m =
+                            managed_pub_key(&self.chain, *account, plain.as_bytes().to_vec());
+                        if let ManagedAddress::PubKey { imported, .. } = &mut m {
+                            *imported = true;
+                        }
+                        Ok(m)
+                    }
+                    ImportedData::Script { enc_hash, script } => {
+                        let hash = guard.crypto_key_pub.decrypt(&enc_hash).map_err(|err| {
+                            crypto_msg(format!(
+                                "decrypt imported P2SH address: {}",
+                                render_snacl(&err)
+                            ))
+                        })?;
+                        managed_script(&self.chain, *account, hash.as_bytes(), script)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lightweight metadata lookup for a recorded address returning
+    /// `(account, internal, normalized_address)` without deriving the child
+    /// public key for derived rows (imported rows fall back to [`Manager::address`]).
+    ///
+    /// # Errors
+    ///
+    /// Same errors as [`Manager::address`] when the address is not recorded.
+    pub fn addr_meta<S: StoreRead + ?Sized>(
+        &self,
+        tx: &mut S,
+        addr: &Address,
+    ) -> Result<(u32, bool, Address)> {
+        let norm = normalize_address(addr);
+        let id = address_id(&norm)?;
+        let row = match fetch_address(tx, &id) {
+            Ok(r) => r,
+            Err(err) if err.is_kind(Kind::NotExist) => {
+                return Err(e!(Kind::NotExist, format!("no address {}", norm.encode())).into());
+            }
+            Err(err) => return Err(err),
+        };
+        match row {
+            AddrRow::Derived {
+                account, branch, ..
+            } => Ok((
+                account,
+                u32::from(branch) == INTERNAL_BRANCH,
+                norm.into_owned(),
+            )),
+            AddrRow::Imported { .. } => {
+                let ma = self.address(tx, addr)?;
+                Ok((ma.account(), ma.internal(), ma.address().clone()))
+            }
+        }
     }
 
     /// Go's `AddrAccount` (`wallet/udb/addressmanager.go:1016-1030`): the
@@ -684,8 +822,6 @@ impl Manager {
         tx: &mut S,
         addr: &Address,
     ) -> Result<ReducedPrivateKey> {
-        let mut guard = self.write();
-        let inner = &mut *guard;
         let id = address_id(&normalize_address(addr))?;
         match fetch_address(tx, &id)? {
             AddrRow::Derived {
@@ -693,16 +829,24 @@ impl Manager {
                 branch,
                 index,
             } => {
-                let xpriv = inner.derive_key_from_path(
-                    tx,
-                    &self.chain,
-                    account,
-                    u32::from(branch),
-                    index,
-                    true,
-                )?;
-                let bytes = xpriv.serialized_priv_key().map_err(hd_err)?;
-                Ok(ReducedPrivateKey::from_bytes(bytes))
+                if account == IMPORTED_ADDR_ACCOUNT {
+                    return Err(e!(Kind::Invalid, "account does not record private keys").into());
+                }
+                let info = {
+                    let guard = self.read();
+                    guard.cached_account_info(account)
+                };
+                let info = match info {
+                    Some(info) => info,
+                    None => {
+                        let mut guard = self.write();
+                        guard
+                            .load_account_info(tx, &self.chain, account)?
+                            .into_owned()
+                    }
+                };
+                let bytes = derive_private_key_bytes(tx, &info, account, u32::from(branch), index)?;
+                Ok(ReducedPrivateKey::from_bytes(&bytes))
             }
             AddrRow::Imported { data, .. } => {
                 match ImportedData::decode(&data).map_err(bad_imported)? {
@@ -710,7 +854,8 @@ impl Manager {
                         // Go decrypts with whatever key it holds: the zeroed
                         // key while locked.
                         let zero = CryptoKey::from_bytes(&[0; 32]);
-                        let key = inner.crypto_key_priv.as_ref().unwrap_or(&zero);
+                        let guard = self.read();
+                        let key = guard.crypto_key_priv.as_ref().unwrap_or(&zero);
                         let plain = key.decrypt(&enc_priv).map_err(|err| {
                             crypto_msg(format!("decrypt imported privkey: {}", render_snacl(&err)))
                         })?;

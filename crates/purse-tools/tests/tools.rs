@@ -208,7 +208,12 @@ fn repaircfilters_help_and_startup_validation() {
         help.contains("Usage:\n  repaircfilters [OPTIONS]"),
         "{help}"
     );
-    assert!(help.contains("--cfiltersfile="), "{help}");
+    let expected_cfilters_opt = if cfg!(windows) {
+        "/cfiltersfile:"
+    } else {
+        "--cfiltersfile="
+    };
+    assert!(help.contains(expected_cfilters_opt), "{help}");
     assert!(
         !help.contains("(default: localhost)"),
         "when default cafile does not exist, connect default is cleared: {help}"

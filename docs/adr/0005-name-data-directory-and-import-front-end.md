@@ -17,6 +17,11 @@
   replacement of the brief's M3 sentence on `rpc.cert`, with the same
   bullet of ADR-0013 Open point 6. See "Addendum, 2026-11-22 —
   Decisions of the project owner", before Appendix A.
+- **Addendum, 2026-12-09 (Phase 12 OQ7 (a)):** Decision item 10 — installing
+  `dcr-purse` as `dcrwallet` for Decrediton `release-v2.1.7` — is settled
+  (project owner, 2026-12-09). See "Addendum, 2026-12-09 — Decision item 10:
+  Decrediton `release-v2.1.7` and `dcrwallet` compatibility alias" before
+  Appendix A.
 - **Status:** Accepted (decision D1; project owner, 2026-11-18) as
   proposed, with one change: the dcrd certificate fallback also tries
   dcroxide's directory (Decision item 2; Open point 5). The name
@@ -473,6 +478,48 @@ and Consequences "Risks accepted", each by a dated pointer; ADR-0013 (the Open
 points preamble and Open point 6); the brief's Phase 8 exit, §9 D1 and
 the paragraph on ADR-0013's open points; the ADR index;
 `docs/PHASE0-EXIT.md`.
+
+## Addendum, 2026-12-09 — Decision item 10: Decrediton `release-v2.1.7` and `dcrwallet` compatibility alias
+
+**What was read (`decred/decrediton@release-v2.1.7`, 2026-12-09).**
+
+1. `app/main_dev/launch.js` (`launchDCRWallet`) and `app/main_dev/paths.js`
+   (`getExecutablePath`) locate the binary by name `dcrwallet` (`dcrwallet.exe`
+   on Windows), optionally inside `--custombinpath=<dir>`.
+2. `app/config.js` (`newWalletConfigCreation`) writes
+   `<walletDir>/dcrwallet.conf` with `tlscurve=P-256`, `noinitialload=1`,
+   `onetimetlskey=1`, `grpclisten=127.0.0.1:0`, `appdata=<walletDir>`,
+   `testnet=0|1`, and `nolegacyrpc=1`, and `launchDCRWallet` passes
+   `--configfile=<walletDir>/dcrwallet.conf` explicitly on the command line
+   along with `--gaplimit`, `--issueclientcert`, `--rpclistenerevents`,
+   `--pipetx=4` (Unix) or `--piperx`/`--pipetx` (Windows), and optional
+   `--proxy` and `--mixing --mixchange`.
+3. `app/main_dev/launch.js` collects wallet logs from `stdout`/`stderr` pipes
+   rather than reading `dcrwallet.log` from disk.
+4. `app/main_dev/ipc.js` (`getAvailableWallets`) sets `wallet.finished` from
+   `fs.existsSync("<walletDir>/<net>/wallet.db")`. When a user clicks a wallet
+   in `app/components/views/GetStartedPage/hooks.js`, Decrediton invokes
+   `WalletLoaderService.OpenWallet` over gRPC and opens `wallet.redb` normally,
+   falling back to the creation wizard only when `OpenWallet` returns an error
+   containing `"missing database file"`. However,
+   `WalletSelection/Form/Form.jsx` renders a cosmetic `"Setup incomplete"`
+   label on the wallet card when `wallet.db` is absent.
+
+**Decision (project owner, 2026-12-09; [PHASE12-QUESTIONS.md](../PHASE12-QUESTIONS.md) OQ7 (a)).**
+
+1. **`dcrwallet` compatibility alias:** `dcr-purse` may be installed, copied,
+   or symlinked as `dcrwallet` (or placed in Decrediton's `--custombinpath`)
+   with **no `argv[0]`-dependent behavior**. Because Decrediton passes
+   `--configfile` and `--appdata` explicitly, `dcr-purse` serves unmodified
+   Decrediton `release-v2.1.7` without changing default config/directory names.
+2. **Strict `wallet.db` boundary upheld:** `dcr-purse` never creates a dummy or
+   sentinel `wallet.db` file (preserving ADR-0005 / ADR-0013's guarantee that
+   an accidentally launched Go `dcrwallet` never encounters a foreign or
+   corrupt `wallet.db`). The cosmetic `"Setup incomplete"` badge on unmodified
+   Decrediton `release-v2.1.7` wallet cards is documented as a known divergence
+   in `PARITY.md` and user documentation; `OpenWallet` on a missing store
+   returns `"missing database file"` so Decrediton's create-wallet flow works
+   identically to Go.
 
 ## Appendix A — Void text, as accepted on 2026-11-18
 

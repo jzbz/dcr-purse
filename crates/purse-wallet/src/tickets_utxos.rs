@@ -14,7 +14,11 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use dcroxide_chainhash::Hash;
-use dcroxide_stake::{TxType, is_ssgen, is_ssrtx};
+use dcroxide_stake::{
+    TxType, addr_from_sstx_pk_scr_commitment, amount_from_sstx_pk_scr_commitment, is_ssgen,
+    is_ssrtx, is_sstx,
+};
+use dcroxide_txscript::stdaddr::Address;
 use dcroxide_txscript::stdscript::{self, ScriptType};
 use dcroxide_wire::{BlockHeader, MsgTx, OutPoint};
 use purse_chain::{DCP0001, HeaderSource};
@@ -987,6 +991,69 @@ impl Wallet {
                 })
             })
             .map_err(wrap(OP))
+    }
+
+    /// Go's `CommittedTickets` (`wallet/wallet.go`): filters `tickets` to
+    /// stored SStx ticket purchases whose highest-value P2PKH commitment
+    /// address belongs to this wallet, returning matching `(hashes, addresses)`.
+    ///
+    /// # Errors
+    ///
+    /// Wrapped in `wallet.CommittedTickets` on database read failure.
+    pub fn committed_tickets(
+        &self,
+        tickets: &[Hash],
+    ) -> Result<(Vec<Hash>, Vec<Address>), AnyError> {
+        const OP: Op = Op::new("wallet.CommittedTickets");
+        let mut hashes = Vec::with_capacity(tickets.len());
+        let mut addresses = Vec::with_capacity(tickets.len());
+        let params = self.chain_params();
+
+        self.store()
+            .view(|tx| -> Result<(), AnyError> {
+                let mut r = tx;
+                for &v in tickets {
+                    let Ok(msg_tx) = self.tx_store().tx(&mut r, &Hash32(v.0)) else {
+                        continue;
+                    };
+                    if !is_sstx(&msg_tx) {
+                        continue;
+                    }
+                    let mut best_addr: Option<(Address, [u8; 20])> = None;
+                    let mut best_amount = Amount(0);
+                    let mut idx = 1usize;
+                    while idx < msg_tx.tx_out.len() {
+                        let scr = &msg_tx.tx_out[idx].pk_script;
+                        let Ok(addr) = addr_from_sstx_pk_scr_commitment(scr, params) else {
+                            break;
+                        };
+                        let Address::PubKeyHashEcdsaSecp256k1V0 { hash, .. } = addr else {
+                            idx = idx.saturating_add(2);
+                            continue;
+                        };
+                        let Ok(amt) = amount_from_sstx_pk_scr_commitment(scr) else {
+                            break;
+                        };
+                        if amt > best_amount.0 {
+                            best_addr = Some((addr, hash));
+                            best_amount = Amount(amt);
+                        }
+                        idx = idx.saturating_add(2);
+                    }
+                    let Some((addr, hash160)) = best_addr else {
+                        continue;
+                    };
+                    if !self.manager().exists_hash160(&mut r, &hash160)? {
+                        continue;
+                    }
+                    hashes.push(v);
+                    addresses.push(addr);
+                }
+                Ok(())
+            })
+            .map_err(wrap(OP))?;
+
+        Ok((hashes, addresses))
     }
 
     /// Go's `UnstableAPI(w).UnspentMultisigCreditsForAddress`: returns all

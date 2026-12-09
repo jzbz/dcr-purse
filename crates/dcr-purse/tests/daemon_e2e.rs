@@ -1101,3 +1101,240 @@ fn split_first_pem(s: &str) -> (&str, &str) {
     let split_at = end_pos.saturating_add(nl);
     (&s[..split_at], &s[split_at..])
 }
+
+#[cfg(unix)]
+#[test]
+fn pipe_ipc_grpc_only_decrediton_flow_and_shutdown() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use http::{Request, Response, Uri};
+    use hyper::body::Incoming;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use purse_walletrpc as pb;
+    use rustls::pki_types::ServerName;
+    use tokio::net::TcpStream;
+    use tokio_rustls::TlsConnector;
+    use tonic::Code;
+    use tonic::body::Body as TonicBody;
+    use tower_service::Service;
+
+    #[derive(Clone)]
+    struct TestGrpcChan {
+        sender: hyper::client::conn::http2::SendRequest<TonicBody>,
+        authority: String,
+    }
+
+    impl Service<Request<TonicBody>> for TestGrpcChan {
+        type Response = Response<Incoming>;
+        type Error = hyper::Error;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.sender.poll_ready(cx)
+        }
+
+        fn call(&mut self, mut req: Request<TonicBody>) -> Self::Future {
+            let pq = req
+                .uri()
+                .path_and_query()
+                .map_or("/", |p| p.as_str())
+                .to_string();
+            *req.uri_mut() = format!("https://{}{pq}", self.authority)
+                .parse::<Uri>()
+                .expect("uri");
+            Box::pin(self.sender.send_request(req))
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+
+    // Launch `dcr-purse` with Decrediton's exact gRPC-only flags.
+    let mut child = Command::new(bin_path())
+        .arg(format!("--appdata={}", tmp.path().display()))
+        .arg("--simnet")
+        .arg("--nofilelogging")
+        .arg("--debuglevel=off")
+        .arg("--noinitialload")
+        .arg("--nolegacyrpc")
+        .arg("--tlscurve=P-256")
+        .arg("--onetimetlskey")
+        .arg("--grpclisten=127.0.0.1:0")
+        .arg("--issueclientcert")
+        .arg("--rpclistenerevents")
+        .arg("--piperx=0")
+        .arg("--pipetx=1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dcr-purse");
+
+    let mut child_stdout = child.stdout.take().unwrap();
+    let child_stdin = child.stdin.take().unwrap();
+
+    // 1. Frame 1: issuedclientcertificate (key || cert || ca).
+    let msg1 = PipeMessage::decode(&mut child_stdout)
+        .expect("decode msg1")
+        .expect("expected issuedclientcertificate");
+    let cert_payload = match msg1 {
+        PipeMessage::IssuedClientCertificate(bytes) => bytes,
+        other => panic!("expected IssuedClientCertificate, got {other:?}"),
+    };
+    let payload_str = String::from_utf8(cert_payload).expect("utf8 bundle");
+    let (client_key_pem, rest) = split_first_pem(&payload_str);
+    let (client_cert_pem, _ca_cert_pem) = split_first_pem(rest);
+
+    // 2. Frame 2: grpclistener with ephemeral 127.0.0.1:<port>.
+    let msg2 = PipeMessage::decode(&mut child_stdout)
+        .expect("decode msg2")
+        .expect("expected grpclistener");
+    let grpc_addr = match msg2 {
+        PipeMessage::GrpcListener(addr) => addr,
+        other => panic!("expected GrpcListener, got {other:?}"),
+    };
+
+    let server_cert_pem = fs::read(tmp.path().join("rpc.cert")).expect("rpc.cert");
+    assert!(!tmp.path().join("rpc.key").exists());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+
+    rt.block_on(async {
+        let srv_certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(&server_cert_pem)
+                .collect::<Result<Vec<_>, _>>()
+                .expect("parse server cert");
+        let cli_certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(client_cert_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .expect("parse client cert");
+        let cli_key =
+            PrivateKeyDer::from_pem_slice(client_key_pem.as_bytes()).expect("parse client key");
+
+        let provider = Arc::new(dcroxide_tlscrypto::default_provider());
+        let verifier = Arc::new(PinnedSelfSignedVerifier {
+            expected_der: srv_certs[0].as_ref().to_vec(),
+            algs: provider.signature_verification_algorithms,
+        });
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(cli_certs, cli_key)
+            .expect("client auth");
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+
+        let tcp = TcpStream::connect(&grpc_addr).await.expect("tcp connect");
+        let _ = tcp.set_nodelay(true);
+        let tls = TlsConnector::from(Arc::new(cfg))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .expect("tls connect");
+
+        let (sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+                .await
+                .expect("h2 handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let ch = TestGrpcChan {
+            sender,
+            authority: grpc_addr.clone(),
+        };
+
+        let mut ver = pb::version_service_client::VersionServiceClient::new(ch.clone());
+        let mut ldr = pb::wallet_loader_service_client::WalletLoaderServiceClient::new(ch.clone());
+        let mut seed_svc = pb::seed_service_client::SeedServiceClient::new(ch.clone());
+        let mut wsvc = pb::wallet_service_client::WalletServiceClient::new(ch.clone());
+
+        // Version 10.0.0.
+        let v = ver
+            .version(pb::VersionRequest {})
+            .await
+            .expect("version")
+            .into_inner();
+        assert_eq!(v.version_string, "10.0.0");
+        assert_eq!((v.major, v.minor, v.patch), (10, 0, 0));
+
+        // Wallet does not exist; OpenWallet emits "missing database file"; WalletService not ready.
+        assert!(
+            !ldr.wallet_exists(pb::WalletExistsRequest {})
+                .await
+                .unwrap()
+                .into_inner()
+                .exists
+        );
+        let open_err = ldr
+            .open_wallet(pb::OpenWalletRequest {
+                public_passphrase: Vec::new(),
+            })
+            .await
+            .expect_err("open missing");
+        assert_eq!(open_err.code(), Code::NotFound);
+        assert!(open_err.message().contains("missing database file"));
+
+        let pre = wsvc.ping(pb::PingRequest {}).await.expect_err("not ready");
+        assert_eq!(pre.code(), Code::FailedPrecondition);
+
+        // Generate seed & CreateWallet.
+        let generated = seed_svc
+            .generate_random_seed(pb::GenerateRandomSeedRequest { seed_length: 0 })
+            .await
+            .unwrap()
+            .into_inner();
+        ldr.create_wallet(pb::CreateWalletRequest {
+            public_passphrase: Vec::new(),
+            private_passphrase: b"decrediton-pass".to_vec(),
+            seed: generated.seed_bytes,
+            set_birth_time: false,
+            birth_time: 0,
+            set_birth_height: false,
+            birth_height: 0,
+        })
+        .await
+        .expect("create wallet");
+
+        // ADR-0005 / ADR-0013 boundary: wallet.redb exists, wallet.db MUST NOT exist.
+        assert!(tmp.path().join("simnet").join("wallet.redb").is_file());
+        assert!(!tmp.path().join("simnet").join("wallet.db").exists());
+
+        // WalletService is ready and functional.
+        wsvc.ping(pb::PingRequest {}).await.expect("ping ready");
+        let accts = wsvc
+            .accounts(pb::AccountsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(accts.accounts.iter().any(|a| a.account_name == "default"));
+
+        // CloseWallet revokes readiness; OpenWallet rebinds it cleanly (OQ3 (a)).
+        ldr.close_wallet(pb::CloseWalletRequest {})
+            .await
+            .expect("close");
+        let after_close = wsvc.ping(pb::PingRequest {}).await.expect_err("revoked");
+        assert_eq!(after_close.code(), Code::FailedPrecondition);
+
+        let reopened = ldr
+            .open_wallet(pb::OpenWalletRequest {
+                public_passphrase: Vec::new(),
+            })
+            .await
+            .expect("reopen")
+            .into_inner();
+        assert!(!reopened.watching_only);
+        wsvc.ping(pb::PingRequest {})
+            .await
+            .expect("ping after reopen");
+    });
+
+    // Closing --piperx triggers graceful shutdown with exit 0.
+    drop(child_stdin);
+    let status = child.wait().expect("wait child");
+    assert!(status.success(), "expected clean exit 0, got {status:?}");
+}

@@ -41,6 +41,7 @@ purse-config = { path = "crates/purse-config" }
 purse-ctx = { path = "crates/purse-ctx" }
 purse-dcrutil = { path = "crates/purse-dcrutil" }
 purse-errors = { path = "crates/purse-errors" }
+purse-grpc = { path = "crates/purse-grpc" }
 purse-hdkeychain = { path = "crates/purse-hdkeychain" }
 purse-ipc = { path = "crates/purse-ipc" }
 purse-jsonrpc = { path = "crates/purse-jsonrpc" }
@@ -62,6 +63,7 @@ purse-txrules = { path = "crates/purse-txrules" }
 purse-udb = { path = "crates/purse-udb" }
 purse-vsp = { path = "crates/purse-vsp" }
 purse-wallet = { path = "crates/purse-wallet" }
+purse-walletrpc = { path = "crates/purse-walletrpc" }
 purse-wsrpc = { path = "crates/purse-wsrpc" }
 sntrup4591761 = { path = "crates/sntrup4591761" }
 
@@ -84,6 +86,22 @@ rustls-webpki = { version = "0.103.16", default-features = false, features = ["s
 # the pinned revision.  `std` is redb's only default feature and is needed
 # for file-backed databases.
 redb = "=5.0.0"
+
+# ADR-0004 (D5): gRPC/protobuf stack confined to purse-walletrpc and purse-grpc.
+bytes = "1"
+futures-core = "0.3"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+prost = "0.14.6"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+tokio-stream = "0.1"
+tonic = { version = "0.14.9", default-features = false, features = ["codegen"] }
+tonic-prost = "0.14.9"
+tower-service = "0.3"
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -21,6 +21,7 @@ use purse_config::{
 use purse_ctx::Ctx;
 use purse_dcrutil::Amount;
 use purse_errors::Kind;
+use purse_grpc::GrpcServer;
 use purse_ipc::PipeTx;
 use purse_jsonrpc::{BackendKind, Server};
 use purse_loader::{
@@ -81,6 +82,22 @@ impl Drop for UnloadWalletGuard {
             Ok(()) => self.log.info("Closed wallet"),
             Err(err) if err.is_kind(Kind::Invalid) => {}
             Err(err) => self.log.error(&format!("Failed to close wallet: {err}")),
+        }
+    }
+}
+
+/// RAII guard for gRPC server shutdown (`dcrwallet.go:395-399`, spec 19 §7.6).
+struct StopGrpcGuard {
+    server: Option<GrpcServer>,
+    log: SubsystemLogger,
+}
+
+impl Drop for StopGrpcGuard {
+    fn drop(&mut self) {
+        if let Some(mut srv) = self.server.take() {
+            self.log.warn("Stopping gRPC server...");
+            srv.shutdown();
+            self.log.info("gRPC server shutdown");
         }
     }
 }
@@ -371,10 +388,37 @@ fn run_inner(
         return 0;
     }
 
-    // Start RPC servers + RAII StopJsonRpcGuard (teardown step D5).
+    // Register post-load hook for --noinitialload wallets (e.g. opened via gRPC).
+    if cfg.no_initial_load {
+        let wllt_log = log_backend.logger("WLLT");
+        let vspc_log = log_backend.logger("VSPC");
+        let mixc_log = log_backend.logger("MIXC");
+        let proxy_cfg = if !cfg.proxy.is_empty() {
+            let circuit_limit = u32::try_from(cfg.circuit_limit.max(0)).unwrap_or(0);
+            Some(SocksProxy {
+                addr: cfg.proxy.clone(),
+                username: cfg.proxy_user.clone(),
+                password: cfg.proxy_pass.clone(),
+                tor_isolation: cfg.tor_isolation,
+                circuit_limit,
+            })
+        } else {
+            None
+        };
+        loader.run_after_load(move |w| {
+            w.set_wallet_logger(Some(wllt_log));
+            w.set_vsp_logger(Some(vspc_log));
+            w.set_mixc_logger(mixc_log);
+            if let Some(p) = proxy_cfg {
+                w.set_dialer(Some(build_dial_fn(Some(p))));
+            }
+        });
+    }
+
+    // Start RPC servers + RAII shutdown guards (LIFO: JSON-RPC stops before gRPC, spec 19 §7.6).
     let backup_dir = net_dir.join("backups");
     let wallet_source = Arc::new(DaemonWalletSource::new(Arc::clone(&loader), backup_dir));
-    let jsonrpc_server = match start_rpc_servers(
+    let started_rpc = match start_rpc_servers(
         &ctx,
         &cfg,
         Arc::clone(&wallet_source),
@@ -389,8 +433,12 @@ fn run_inner(
             return 1;
         }
     };
+    let _grpc_guard = StopGrpcGuard {
+        server: started_rpc.grpc,
+        log: dcrw_log.clone(),
+    };
     let _rpc_guard = StopJsonRpcGuard {
-        server: Some(jsonrpc_server),
+        server: started_rpc.jsonrpc,
         log: dcrw_log.clone(),
     };
 

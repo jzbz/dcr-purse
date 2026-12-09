@@ -17,6 +17,7 @@ use std::thread;
 
 use dcroxide_dcrjson::RPCErrorCode;
 use purse_config::gostd::split_host_port;
+use purse_config::socks::{SocksProxy, build_dial_fn};
 use purse_config::tlscert::{issue_ephemeral_client_cert, open_or_generate_rpc_keypair};
 use purse_config::{
     AUTH_TYPE_BASIC, AUTH_TYPE_CLIENT_CERT, Config, SUPPORTED_SUBSYSTEMS,
@@ -24,6 +25,10 @@ use purse_config::{
 };
 use purse_ctx::Ctx;
 use purse_errors::AnyError;
+use purse_grpc::{
+    ActiveSyncHook, GrpcRouter, GrpcServer, GrpcServerConfig, GrpcServiceContext, GrpcTlsConfig,
+    LoaderReadiness,
+};
 use purse_ipc::PipeTx;
 use purse_jsonrpc::{
     AuthConfig, BackendKind, Loggers, PassthroughCaller, PassthroughError, Server, ServerConfig,
@@ -31,12 +36,13 @@ use purse_jsonrpc::{
 };
 use purse_loader::Loader;
 use purse_logging::{LogBackend, SubsystemLogger};
-use purse_rpcsync::Syncer;
+use purse_rpcsync::{SyncLogger, Syncer};
 use purse_spv::Syncer as SpvSyncer;
 use purse_wallet::Wallet;
 use serde_json::value::RawValue;
 
 use crate::signal::ShutdownController;
+use crate::sync::DaemonSyncLogger;
 
 /// Live [`WalletSource`] backed by the daemon's [`Loader`] and active
 /// [`Syncer`].
@@ -45,6 +51,7 @@ pub(crate) struct DaemonWalletSource {
     backend_kind: Mutex<BackendKind>,
     active_syncer: Mutex<Option<Weak<Syncer>>>,
     active_spv_syncer: Mutex<Option<Weak<SpvSyncer>>>,
+    grpc_ctx: Mutex<Option<Arc<GrpcServiceContext>>>,
     backup_dir: PathBuf,
 }
 
@@ -56,8 +63,32 @@ impl DaemonWalletSource {
             backend_kind: Mutex::new(BackendKind::None),
             active_syncer: Mutex::new(None),
             active_spv_syncer: Mutex::new(None),
+            grpc_ctx: Mutex::new(None),
             backup_dir,
         }
+    }
+
+    /// Returns a cloned handle to the underlying [`Loader`].
+    pub(crate) fn loader(&self) -> Arc<Loader> {
+        Arc::clone(&self.loader)
+    }
+
+    /// Attaches the live gRPC service context so CLI-started sync loops are
+    /// visible to gRPC `GetPeerInfo`, `StakeInfo`, `GetTicket`, and `GetTickets`.
+    pub(crate) fn attach_grpc_ctx(&self, ctx: Arc<GrpcServiceContext>) {
+        let rpc = self
+            .active_syncer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let spv = self
+            .active_spv_syncer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        ctx.set_rpc_syncer(rpc);
+        ctx.set_spv_syncer(spv);
+        *self.grpc_ctx.lock().unwrap_or_else(PoisonError::into_inner) = Some(ctx);
     }
 
     /// Updates the reported backend kind (e.g. `DcrdRpc`, `Spv`, `Other`, `None`).
@@ -71,6 +102,9 @@ impl DaemonWalletSource {
     /// Updates the currently active `dcrd` [`Syncer`] used for raw JSON-RPC
     /// passthrough calls.
     pub(crate) fn set_active_syncer(&self, syncer: Option<Weak<Syncer>>) {
+        if let Some(ref gctx) = *self.grpc_ctx.lock().unwrap_or_else(PoisonError::into_inner) {
+            gctx.set_rpc_syncer(syncer.clone());
+        }
         *self
             .active_syncer
             .lock()
@@ -80,10 +114,41 @@ impl DaemonWalletSource {
     /// Updates the currently active SPV [`SpvSyncer`] used for `getpeerinfo`
     /// and `walletinfo`.
     pub(crate) fn set_active_spv_syncer(&self, syncer: Option<Weak<SpvSyncer>>) {
+        if let Some(ref gctx) = *self.grpc_ctx.lock().unwrap_or_else(PoisonError::into_inner) {
+            gctx.set_spv_syncer(syncer.clone());
+        }
         *self
             .active_spv_syncer
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = syncer;
+    }
+}
+
+impl ActiveSyncHook for DaemonWalletSource {
+    fn set_rpc_syncer(&self, syncer: Option<Weak<Syncer>>) {
+        let is_some = syncer.is_some();
+        *self
+            .active_syncer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = syncer;
+        self.set_backend_kind(if is_some {
+            BackendKind::DcrdRpc
+        } else {
+            BackendKind::None
+        });
+    }
+
+    fn set_spv_syncer(&self, syncer: Option<Weak<SpvSyncer>>) {
+        let is_some = syncer.is_some();
+        *self
+            .active_spv_syncer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = syncer;
+        self.set_backend_kind(if is_some {
+            BackendKind::Spv
+        } else {
+            BackendKind::None
+        });
     }
 }
 
@@ -222,13 +287,14 @@ impl Loggers for DaemonRpcLoggers {
     }
 }
 
-/// Starts the daemon's RPC servers according to `cfg` (spec 21 §5.4–§5.5,
-/// Phase 8 OQ7 (a), OQ8 (a)).
-///
-/// In Phase 8, JSON-RPC is served over `purse-jsonrpc` (TLS or `--noservertls`,
-/// `basic` or `clientcert`, with `--issueclientcert` and `--rpclistenerevents`
-/// pipe notifications). If gRPC listeners are configured, a Phase 12 deferral
-/// warning is logged while JSON-RPC serves normally.
+/// Running RPC servers started by [`start_rpc_servers`].
+pub(crate) struct StartedRpcServers {
+    pub(crate) jsonrpc: Option<Server>,
+    pub(crate) grpc: Option<GrpcServer>,
+}
+
+/// Starts the daemon's gRPC and JSON-RPC servers according to `cfg`
+/// (spec 19 §5.1, spec 21 §5.4–§5.5, Phase 12 OQ1–OQ4).
 pub(crate) fn start_rpc_servers(
     ctx: &Ctx,
     cfg: &Config,
@@ -237,8 +303,10 @@ pub(crate) fn start_rpc_servers(
     pipe_tx: &PipeTx,
     shutdown: &ShutdownController,
     log: &SubsystemLogger,
-) -> Result<Server, String> {
+) -> Result<StartedRpcServers, String> {
+    let loader = wallet_source.loader();
     let mut tls_cfg: Option<TlsConfig> = None;
+    let mut grpc_server: Option<GrpcServer> = None;
     let mut client_cas_exist = false;
 
     if cfg.disable_server_tls {
@@ -291,7 +359,7 @@ pub(crate) fn start_rpc_servers(
             require_client_cert,
         )?);
 
-        // Phase 8 OQ7 (a): warn on gRPC listeners until Phase 12.
+        // Start gRPC server when listeners and client CAs are configured (`rpcserver.go:248-347`).
         if !cfg.grpc_listeners.is_empty() {
             if !client_cas_exist {
                 log.warn(&format!(
@@ -300,7 +368,67 @@ pub(crate) fn start_rpc_servers(
                     cfg.client_ca_file.value
                 ));
             } else {
-                log.warn("gRPC server is deferred to Phase 12; serving JSON-RPC only");
+                let (grpc_tls, any_ca_added) =
+                    GrpcTlsConfig::from_pem(&keypair.cert_pem, &keypair.key_pem, ca_opt)?;
+                if !any_ca_added && !cfg.issue_client_cert && !client_ca_pem.is_empty() {
+                    log.warn(&format!(
+                        "No certificates added from CA file {}",
+                        cfg.client_ca_file.value
+                    ));
+                }
+
+                let listeners = make_tcp_listeners(&cfg.grpc_listeners, log);
+                if listeners.is_empty() {
+                    return Err("failed to create listeners for RPC server".to_string());
+                }
+
+                let net = cfg.active_net();
+                let params = net.chain_params();
+                let mut svc_ctx = GrpcServiceContext::new(
+                    params.clone(),
+                    net.json_rpc_client_port().to_string(),
+                    Arc::clone(&loader),
+                    ctx.clone(),
+                );
+                if !cfg.proxy.is_empty() {
+                    let circuit_limit = u32::try_from(cfg.circuit_limit.max(0)).unwrap_or(0);
+                    svc_ctx.dial_fn = Some(build_dial_fn(Some(SocksProxy {
+                        addr: cfg.proxy.clone(),
+                        username: cfg.proxy_user.clone(),
+                        password: cfg.proxy_pass.clone(),
+                        tor_isolation: cfg.tor_isolation,
+                        circuit_limit,
+                    })));
+                    svc_ctx.proxy_enabled = true;
+                }
+                svc_ctx.spv_disable_relay_tx = cfg.spv_disable_relay_tx;
+                svc_ctx.active_sync_hook =
+                    Some(Arc::clone(&wallet_source) as Arc<dyn ActiveSyncHook>);
+                let sync_logger: Arc<dyn SyncLogger> =
+                    Arc::new(DaemonSyncLogger::new(log_backend.logger("SYNC")));
+                svc_ctx.rpc_sync_logger = Some(sync_logger);
+                svc_ctx.peer_log = Some(log_backend.logger("PEER"));
+                svc_ctx.spv_sync_log = Some(log_backend.logger("SYNC"));
+                svc_ctx.amgr_log = Some(log_backend.logger("AMGR"));
+                svc_ctx.tkby_log = Some(log_backend.logger("TKBY"));
+
+                let svc_ctx = Arc::new(svc_ctx);
+                wallet_source.attach_grpc_ctx(Arc::clone(&svc_ctx));
+
+                let mut gcfg = GrpcServerConfig::new(params, grpc_tls);
+                gcfg.grpc_logger = Some(log_backend.logger("GRPC"));
+                gcfg.daemon_logger = Some(log.clone());
+
+                let readiness = Arc::new(LoaderReadiness::new(Arc::clone(&loader)));
+                let router = GrpcRouter::new(svc_ctx);
+                let srv = GrpcServer::start(ctx.clone(), gcfg, readiness, router, listeners)
+                    .map_err(|err| format!("failed to start gRPC server: {err}"))?;
+                for addr in srv.listen_addrs() {
+                    let addr_str = addr.to_string();
+                    log.info(&format!("gRPC server listening on {addr_str}"));
+                    pipe_tx.notify_grpc_listener(&addr_str);
+                }
+                grpc_server = Some(srv);
             }
         }
     }
@@ -381,7 +509,14 @@ pub(crate) fn start_rpc_servers(
         jsonrpc_server = Some(server);
     }
 
-    jsonrpc_server.ok_or_else(|| "no suitable RPC services can be started".to_string())
+    if jsonrpc_server.is_none() && grpc_server.is_none() {
+        return Err("no suitable RPC services can be started".to_string());
+    }
+
+    Ok(StartedRpcServers {
+        jsonrpc: jsonrpc_server,
+        grpc: grpc_server,
+    })
 }
 
 /// Splits normalized `host:port` addresses into IPv4 and IPv6 lists, binding

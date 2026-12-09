@@ -1,0 +1,67 @@
+[package]
+name = "purse-grpc"
+description = "gRPC 10.0.0 server (11 services, 88 RPCs) over HTTP/2 and Go-compatible mTLS for dcr-purse"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+crossbeam-channel = { workspace = true }
+dcroxide-chaincfg = { workspace = true }
+dcroxide-chainhash = { workspace = true }
+dcroxide-dcrec = { workspace = true }
+dcroxide-gotls = { workspace = true }
+dcroxide-stake = { workspace = true }
+dcroxide-standalone = { workspace = true }
+dcroxide-tlscrypto = { workspace = true }
+dcroxide-txscript = { workspace = true }
+dcroxide-wire = { workspace = true }
+futures-core = { workspace = true }
+http = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+prost = { workspace = true }
+purse-config = { workspace = true }
+purse-ctx = { workspace = true }
+purse-dcrutil = { workspace = true }
+purse-errors = { workspace = true }
+purse-hdkeychain = { workspace = true }
+purse-loader = { workspace = true }
+purse-logging = { workspace = true }
+purse-p2p = { workspace = true }
+purse-rpcsync = { workspace = true }
+purse-seed = { workspace = true }
+purse-spv = { workspace = true }
+purse-store = { workspace = true }
+purse-ticketbuyer = { workspace = true }
+purse-txauthor = { workspace = true }
+purse-txrules = { workspace = true }
+purse-udb = { workspace = true }
+purse-vsp = { workspace = true }
+purse-wallet = { workspace = true }
+purse-walletrpc = { workspace = true }
+purse-wsrpc = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio-stream = { workspace = true }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
+tower-service = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+dcroxide-certgen = { workspace = true }
+hyper = { workspace = true, features = ["client"] }
+purse-testutil = { workspace = true }
+
+[lints]
+workspace = true

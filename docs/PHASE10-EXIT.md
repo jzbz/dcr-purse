@@ -32,9 +32,14 @@ The brief's Phase 10 exit (section 6, Phase 10, Milestone M5, amended by
 6. Full 4-platform CI green across Linux x86-64, Linux arm64, macOS, and
    Windows (`PURSE_REQUIRE_ORACLE=1`).
 
-*Status: **ready for owner review — awaiting 4-platform CI verification after
-push and formal owner Phase 10 / Milestone M5 closure** (promoting `purse-p2p`
-and `purse-spv` to `pinned` upon owner sign-off).*
+*Status: **closed (project owner, 2026-12-08)** — all exit gates met
+(15/15 4-platform CI run `48168290320` at `5cc4b08` green across Linux x86-64,
+Linux arm64, macOS, and Windows; ADR-0009 Open point 3 settled as Option (a);
+live Milestone M5 mixed-fleet simnet and 2.06M-block public `testnet3`
+acceptance passed against `dcrd release-v2.1.7`, `dcroxide 1587ca1`, and Go
+`dcrwallet 54b85b33`; ADR-0014 Phase 10 quiet `machine d1` run of record met on
+every clause; `purse-p2p` and `purse-spv` promoted to `pinned`; Milestone M5
+reached). Carried items stay assigned to Phases 11–13 in §7 below.*
 
 Parity pin: `dcrwallet 54b85b33` (`54b85b336077587eaf20112dc695355ce06fc76e`).
 `dcroxide` revision: `1587ca1` (`1587ca1917c120f18e9be40917b1ebc6f3b197fa`).
@@ -206,8 +211,13 @@ Addendum 2026-12-08):
 
 ## 6. 4-platform CI verification
 
-*Pending push of the Slice P6+P7 commit and GitHub Actions completion across
-Linux x86-64, Linux arm64, macOS, and Windows.*
+GitHub Actions CI run `48168290320` at `5cc4b08` passed **15/15 jobs**,
+including `test (ubuntu-latest)`, `test (ubuntu-24.04-arm)`,
+`test (macos-latest)`, `test (windows-latest)`,
+`test (overflow checks off, as release ships)`, `rustfmt + clippy`,
+`cargo doc (-D warnings)`, `cargo-deny`, `tools/oracle`, `tools/pinmove`,
+`FLINT differential`, `mixsolver speed gate`, `benchmark ratios against Go`,
+`constant time`, and `fuzz smoke` (including `p2p_peer`).
 
 ## 7. Carried to later phases
 

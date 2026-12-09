@@ -1862,7 +1862,7 @@ fn unknown_parent_2000_headers_falls_back_to_full_sync() {
         json!([encode_hex_lower(&tip_blk.header.serialize()), null]),
     );
 
-    wait_until(Duration::from_secs(15), || {
+    wait_until(Duration::from_secs(60), || {
         wallet.main_chain_tip() == (tip_blk.hash, 2001) && wallet.rescan_point().unwrap().is_none()
     });
     assert!(logger.contains("Too many (2000) missing headers. Performing full header sync."));

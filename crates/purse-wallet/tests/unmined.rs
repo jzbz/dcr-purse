@@ -1499,8 +1499,12 @@ fn selection_in_a_write_transaction_and_records_take_the_locks_in_one_order() {
                             .update(|t| -> Result<(), AnyError> {
                                 started.wait();
                                 std::thread::sleep(std::time::Duration::from_millis(20));
-                                let all = f.w.find_eligible_outputs(t, &held, 0, 0, 0)?;
-                                assert!(!all.is_empty(), "the credits are eligible");
+                                // `others` concurrently calls `reserve_outputs(0, 0)`
+                                // then `reset_locked_outpoints()`, so `all` may be
+                                // temporarily empty if we acquire `held` in between;
+                                // exercise both queries here and assert eligibility
+                                // once `others` completes.
+                                let _ = f.w.find_eligible_outputs(t, &held, 0, 0, 0)?;
                                 f.w.find_eligible_outputs_amount(
                                     t,
                                     &held,
@@ -1554,6 +1558,14 @@ fn selection_in_a_write_transaction_and_records_take_the_locks_in_one_order() {
             for h in [selector, recorder, others] {
                 h.join().unwrap();
             }
+            let held = f.w.hold_outpoints();
+            f.store
+                .update(|t| -> Result<(), AnyError> {
+                    let all = f.w.find_eligible_outputs(t, &held, 0, 0, 0)?;
+                    assert!(!all.is_empty(), "the credits are eligible after unlock");
+                    Ok(())
+                })
+                .expect("post-check");
         }
     });
     assert_eq!(f.notified().len(), before + usize::from(ROUNDS));

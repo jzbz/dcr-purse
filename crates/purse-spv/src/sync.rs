@@ -1523,80 +1523,95 @@ impl Syncer {
     fn initial_sync_headers(self: &Arc<Self>, ctx: &Ctx) -> Result<(), AnyError> {
         let sync_start = Instant::now();
         let pipe_depth = self.cfg.header_pipeline_depth.max(1);
-        let (stage1_tx, stage1_rx) = bounded::<HeaderBatchMsg>(pipe_depth);
-        let (stage2_tx, stage2_rx) = bounded::<HeaderBatchMsg>(pipe_depth);
+        loop {
+            if let Some(err) = ctx.err() {
+                return Err(err);
+            }
+            let (stage1_tx, stage1_rx) = bounded::<HeaderBatchMsg>(pipe_depth);
+            let (stage2_tx, stage2_rx) = bounded::<HeaderBatchMsg>(pipe_depth);
 
-        let inv_gen = Arc::new(AtomicU64::new(0));
-        let (pipe_ctx, pipe_cancel) = ctx.with_cancel();
-        let pipe_cancel_cell = Arc::new(Mutex::new(Some(pipe_cancel)));
-        let pipe_err: Arc<Mutex<Option<AnyError>>> = Arc::new(Mutex::new(None));
+            let inv_gen = Arc::new(AtomicU64::new(0));
+            let (pipe_ctx, pipe_cancel) = ctx.with_cancel();
+            let pipe_cancel_cell = Arc::new(Mutex::new(Some(pipe_cancel)));
+            let pipe_err: Arc<Mutex<Option<AnyError>>> = Arc::new(Mutex::new(None));
 
-        // Stage 1: Header fetcher (S1, S2, S5, S10).
-        let h1 = {
-            let s = Arc::clone(self);
-            let c = pipe_ctx.clone();
-            let gen_ref = Arc::clone(&inv_gen);
-            let pc = Arc::clone(&pipe_cancel_cell);
-            let pe = Arc::clone(&pipe_err);
-            thread::Builder::new()
-                .name("spv-stage1-hdrs".to_string())
-                .spawn(move || {
-                    if let Err(err) = s.stage1_fetch_headers(&c, &gen_ref, stage1_tx) {
-                        record_pipe_err(&pe, &pc, err);
-                    }
-                })
-                .map_err(|e| AnyError::new(format!("spawn stage1: {e}")))?
-        };
+            // Stage 1: Header fetcher (S1, S2, S5, S10).
+            let h1 = {
+                let s = Arc::clone(self);
+                let c = pipe_ctx.clone();
+                let gen_ref = Arc::clone(&inv_gen);
+                let pc = Arc::clone(&pipe_cancel_cell);
+                let pe = Arc::clone(&pipe_err);
+                thread::Builder::new()
+                    .name("spv-stage1-hdrs".to_string())
+                    .spawn(move || {
+                        if let Err(err) = s.stage1_fetch_headers(&c, &gen_ref, stage1_tx) {
+                            record_pipe_err(&pe, &pc, err);
+                        }
+                    })
+                    .map_err(|e| AnyError::new(format!("spawn stage1: {e}")))?
+            };
 
-        // Stage 2: Sliding-window cfilter fetcher (S6, S10, S13, S15 + ADR-0019).
-        let h2 = {
-            let s = Arc::clone(self);
-            let c = pipe_ctx.clone();
-            let gen_ref = Arc::clone(&inv_gen);
-            let pc = Arc::clone(&pipe_cancel_cell);
-            let pe = Arc::clone(&pipe_err);
-            thread::Builder::new()
-                .name("spv-stage2-cfs".to_string())
-                .spawn(move || {
-                    if let Err(err) = s.stage2_fetch_cfilters(&c, &gen_ref, stage1_rx, stage2_tx) {
-                        record_pipe_err(&pe, &pc, err);
-                    }
-                })
-                .map_err(|e| AnyError::new(format!("spawn stage2: {e}")))?
-        };
+            // Stage 2: Sliding-window cfilter fetcher (S6, S10, S13, S15 + ADR-0019).
+            let h2 = {
+                let s = Arc::clone(self);
+                let c = pipe_ctx.clone();
+                let gen_ref = Arc::clone(&inv_gen);
+                let pc = Arc::clone(&pipe_cancel_cell);
+                let pe = Arc::clone(&pipe_err);
+                thread::Builder::new()
+                    .name("spv-stage2-cfs".to_string())
+                    .spawn(move || {
+                        if let Err(err) =
+                            s.stage2_fetch_cfilters(&c, &gen_ref, stage1_rx, stage2_tx)
+                        {
+                            record_pipe_err(&pe, &pc, err);
+                        }
+                    })
+                    .map_err(|e| AnyError::new(format!("spawn stage2: {e}")))?
+            };
 
-        // Stage 3: Chain switch with ADR-0014 S3 relaxed durability.
-        let h3 = {
-            let s = Arc::clone(self);
-            let c = pipe_ctx.clone();
-            let gen_ref = Arc::clone(&inv_gen);
-            let pc = Arc::clone(&pipe_cancel_cell);
-            let pe = Arc::clone(&pipe_err);
-            thread::Builder::new()
-                .name("spv-stage3-switch".to_string())
-                .spawn(move || {
-                    if let Err(err) = s.stage3_chain_switch(&c, &gen_ref, stage2_rx, sync_start) {
-                        record_pipe_err(&pe, &pc, err);
-                    }
-                })
-                .map_err(|e| AnyError::new(format!("spawn stage3: {e}")))?
-        };
+            // Stage 3: Chain switch with ADR-0014 S3 relaxed durability.
+            let h3 = {
+                let s = Arc::clone(self);
+                let c = pipe_ctx.clone();
+                let gen_ref = Arc::clone(&inv_gen);
+                let pc = Arc::clone(&pipe_cancel_cell);
+                let pe = Arc::clone(&pipe_err);
+                thread::Builder::new()
+                    .name("spv-stage3-switch".to_string())
+                    .spawn(move || {
+                        if let Err(err) = s.stage3_chain_switch(&c, &gen_ref, stage2_rx, sync_start)
+                        {
+                            record_pipe_err(&pe, &pc, err);
+                        }
+                    })
+                    .map_err(|e| AnyError::new(format!("spawn stage3: {e}")))?
+            };
 
-        let _ = h1.join();
-        let _ = h2.join();
-        let _ = h3.join();
+            let _ = h1.join();
+            let _ = h2.join();
+            let _ = h3.join();
 
-        if let Some(err) = pipe_err
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            return Err(err);
+            if let Some(err) = pipe_err
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                if err.to_string().contains(ERR_CFILTER_WATCHDOG_TRIGGERED) && !ctx.is_done() {
+                    // Stage 1 had already sent a `done` sentinel for an earlier
+                    // generation before Stage 2's watchdog (or Stage 3's
+                    // rejection) invalidated the final batch; restart the
+                    // pipeline cleanly from the current wallet tip.
+                    continue;
+                }
+                return Err(err);
+            }
+            if let Some(err) = ctx.err() {
+                return Err(err);
+            }
+            return Ok(());
         }
-        if let Some(err) = ctx.err() {
-            return Err(err);
-        }
-        Ok(())
     }
 
     fn stage1_fetch_headers(
@@ -2009,6 +2024,9 @@ impl Syncer {
                         return Err(assembler_c.err().unwrap_or_else(|| CANCELED.clone()));
                     }
                     if pending.batch.done {
+                        if assembler_gen.load(Ordering::Acquire) != pending.batch.generation {
+                            return Err(AnyError::new(ERR_CFILTER_WATCHDOG_TRIGGERED));
+                        }
                         let _ = out_tx.send(pending.batch);
                         return Ok(());
                     }
@@ -2392,6 +2410,9 @@ impl Syncer {
                 sync_session
                     .finish()
                     .map_err(|e| AnyError::new(format!("initial sync durable flush: {e}")))?;
+                if inv_gen.load(Ordering::Acquire) != batch.generation {
+                    return Err(AnyError::new(ERR_CFILTER_WATCHDOG_TRIGGERED));
+                }
                 if let Some(l) = &self.log {
                     let secs = sync_start.elapsed().as_secs();
                     l.debug(&format!("Initial sync completed in {secs}s"));

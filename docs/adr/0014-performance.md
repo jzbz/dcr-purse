@@ -1359,3 +1359,40 @@ Every clause is met with **36/36 timed metrics strictly faster than Go** and
 No 15%-warn or 25%-fail regression gate was applied because this is the first
 dedicated-machine run over `grpc.*`; this entry is their reference baseline.
 This addendum records a measurement; it decides nothing.
+
+## Addendum (2026-12-09) — Phase 13 consolidated re-measurement, SPV packet-loss arm, and M3 follow-up
+
+On 2026-12-09, while `machine d1` was quiet on the project owner's go-ahead,
+the consolidated Phase 13 ADR-0014 §5 item 4 re-measurement and `OQ3 (a)`
+additions were executed at commit `d055a41` (`dcroxide 1587ca1`, `redb = 5.0.0`,
+Rust `1.100.0` release profile, Go `1.27.4-X:nodwarf5`, pinned to `taskset -c
+8-15`; full tables and raw binary SHA-256s in `docs/bench-ledger.md`):
+
+- **Suite A (all 128 `purse-bench` workloads across Phases 1, 4, 5, 6, 7, 10,
+  and 12; 3 alternating runs/side, 63/63 `CHECK`s equal):** Zero regressions
+  against any phase exit criterion. Every gated clause remains met with wide
+  margins (`hd.addr20k` `0.551×` / `1.82×` faster; `sign.*` `0.249×–0.788×`;
+  `createtx.*` `0.317×–0.709×`; `restore.discovery_rescan` `0.220×` / `4.55×`
+  faster vs `≥ 3×`; `rpcsync.sync` `0.651×` / `1.54×` faster; `jsonrpc.*`
+  **48/48** strictly faster `0.012×–0.683×` with `ws1.signmessage.p50` now
+  `0.500×`; `grpc.*` **36/36** strictly faster `0.006×–0.928×`; `mix.roots_512`
+  `214.67 ms` vs `≤ 500 ms`).
+- **Suite B (SPV `PURSE_BENCH_SPV_LOSS_PPM=10000` 1% per-MSS packet-loss arms):**
+  - `50 ms` RTT + 1% loss (5 runs/side): `spv.sync` **`0.489×`** (`1.992 s` vs
+    `4.074 s`, **2.04× faster**), `spv.rescan` **`0.396×`** (`140.17 ms` vs
+    `353.82 ms`, **2.52× faster**), peak `RssAnon` **`0.960×`**, `VmHWM`
+    **`0.891×`**.
+  - `50 ms` RTT + `10 Mbps/peer` cap + 1% loss (3 runs/side): `spv.sync`
+    **`0.659×`** (`3.558 s` vs `5.398 s`, **1.52× faster**), `spv.rescan`
+    **`0.366×`** (`148.13 ms` vs `404.86 ms`, **2.73× faster**), peak `RssAnon`
+    **`0.948×`**, `VmHWM` **`0.880×`**.
+- **Suite C (M3 follow-up `m3_followup_measure`, 40,000 blocks,
+  `PHASE3-EXIT.md` Verdict #5):** `Counted` Rust I/O recorded `11.75 MiB`
+  setup (`14` syncs), `656.33 MiB` 40k-block history sync (`24` syncs),
+  `102.35 MiB` 300-block tip/reorg/unmined ingest (`599` syncs), active
+  `PruneUnmined` removing 32 expired sends in `7.79 ms` (`272.3 KiB`, `1`
+  sync), and 8 concurrent reader threads (`>4 threads`) achieving **`31,166.2
+  ops/s`** (`51.34 ms` for 1,600 balance/range/ticket queries) with 100%
+  snapshot consistency.
+
+This addendum records a measurement; it decides nothing.

@@ -16,16 +16,21 @@ reproduced or deliberately not, [bench-ledger.md](docs/bench-ledger.md)
 records the performance measurements, and [UPSTREAM.md](docs/UPSTREAM.md)
 holds dated notes on what dcrwallet has done past the pin.
 
-**Status: pre-release (Milestones M1–M5 closed; Phase 11 / Milestone M6 StakeShuffle mixing and Phase 12 / Milestone M7 gRPC 10.0.0 & Decrediton implemented and verified locally, awaiting formal owner closure; do not hold mainnet funds).**
+**Status: pre-release — all implementation & hardening slices (Phases 0–13, Milestones M1–M8 engineering) complete; awaiting multi-month paired mainnet soak, formal Phase 11/12 CI closure, optional external audit, and upstream `dcrwallet v2.2.0` release (do not hold mainnet funds).**
 The `dcr-purse` wallet daemon binary, JSON-RPC 11.0.0 server, gRPC 10.0.0
 server (all 11 services & 88 RPCs, Decrediton `release-v2.1.7` pipe IPC &
 `dcrwallet` compatibility alias), RPC-mode chain sync, SPV P2P sync (`--spv`),
 StakeShuffle mixing (`--mixing`, `--mixchange`, in-process `purse-mixsolver`),
 staking/voting/VSP/ticketbuyer stack, configuration/CLI/logging/IPC/prompt/loader
-stack, and standalone `purse-backup` tool are implemented and interoperating
-live with `dcrd`, `dcroxide`, `dcrctl --wallet`, `vspd`, unmodified Go
-`dcrwallet`, `@grpc/grpc-js@1.13.6` (Decrediton `release-v2.1.7` client stack),
-and public `testnet3` SPV peers; hardening/1.0 (Phase 13) remains.
+stack, standalone `purse-backup`/`treasurykey`/`repaircfilters` tools,
+20 Layer 5 ASan fuzz targets, pure-Rust reproducible release builds
+(`tools/repro-build.sh`, [SECURITY.md](SECURITY.md)), internal W1/W2 security
+audit & 12/12 mutation sweep ([SECURITY-AUDIT-PREP.md](docs/SECURITY-AUDIT-PREP.md)),
+paired mainnet soak comparator (`tools/soak-mainnet/`), and consolidated
+Phase 13 ADR-0014 measurements ([PHASE13-EXIT.md](docs/PHASE13-EXIT.md)) are
+complete and interoperating live with `dcrd`, `dcroxide`, `dcrctl --wallet`,
+`vspd`, unmodified Go `dcrwallet`, `@grpc/grpc-js@1.13.6` (Decrediton
+`release-v2.1.7` client stack), and public `testnet3` SPV peers.
 Phase 0 (the oracle rig and decisions D1 to D10) was closed on
 2026-11-22 ([PHASE0-EXIT.md](docs/PHASE0-EXIT.md)), and Phases 1 and 2
 on 2026-11-21 ([PHASE1-EXIT.md](docs/PHASE1-EXIT.md),

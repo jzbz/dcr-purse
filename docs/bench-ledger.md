@@ -2363,3 +2363,113 @@ entry is their reference baseline.
 Raw: `s1/` (`run-1-rust.txt` to `run-5-go.txt`, `table.md`), `purse-bench-go`,
 and `state.txt` (before/after load averages, `top` snapshots, CPU governor,
 and both binary SHA-256s).
+
+### 2026-12-09 — Phase 13 consolidated cross-phase re-measurement, SPV packet-loss arm, and M3 follow-up on the dedicated machine
+
+ADR-0014 §5 item 4 (Phase 13 re-measurement of every exit criterion on the
+dedicated machine) and Phase 13 `OQ3 (a)` (`PURSE_BENCH_SPV_LOSS_PPM` 1%
+packet-loss arm and `PHASE3-EXIT.md` Verdict #5 M3 follow-ups: Rust bytes
+written via `Counted`, active `PruneUnmined` removing expired sends, and 8
+concurrent reader threads `>4`).
+
+- **Machine:** `d1` (16-core x86-64 desktop, 32 logical CPUs, `powersave`
+  governor), quiet on project owner go-ahead. Pinned to `taskset -c 8-15`.
+  2026-12-09, `08:07:39` to `08:21:17 UTC`. Load average `2.22 2.34 2.06`
+  at start (trailing the release build), `1.18 1.92 2.06` after Suite B1,
+  `0.34 1.38 1.84` after Suite B2, `1.16 1.42 1.83` at end.
+- **Commits & binaries:** `dcr-purse` `d055a41` (`dcroxide 1587ca1`, `redb =
+  5.0.0`, Rust `1.100.0` release profile, `purse-bench` SHA-256
+  `9052ef53ae4c232befd6be7263d567b52d83f05767a2ddc630780996bc156761`) against
+  Go `dcrwallet 54b85b33` (`go1.27.4-X:nodwarf5`, `purse-bench-go` SHA-256
+  `f3fefe9466ec4b8582fe850eea993aaaad0b6117268cb5df41ee323da0c48639`).
+- **Commands:**
+
+  ```text
+  # Suite A — Consolidated all-workloads re-measurement (128 workloads; 63/63 CHECKs equal)
+  target/release/purse-bench drive --runs 3 --reps 5 --cpus 8-15 --go-bin <go-bin> --out <out>/all-workloads
+
+  # Suite B1 — SPV 50 ms RTT + 1% packet loss (10,000 ppm; 5 alternating runs/side)
+  PURSE_BENCH_SPV_RTT_MS=50 PURSE_BENCH_SPV_LOSS_PPM=10000 \
+    target/release/purse-bench drive --runs 5 --reps 3 --cpus 8-15 --only spv. --go-bin <go-bin> --out <out>/spv-50ms-loss1pct
+
+  # Suite B2 — SPV 50 ms RTT + 10 Mbps/peer cap + 1% packet loss (10,000 ppm; 3 alternating runs/side)
+  PURSE_BENCH_SPV_RTT_MS=50 PURSE_BENCH_SPV_BW_KBPS=1250 PURSE_BENCH_SPV_LOSS_PPM=10000 \
+    target/release/purse-bench drive --runs 3 --reps 3 --cpus 8-15 --only spv. --go-bin <go-bin> --out <out>/spv-50ms-10mbps-loss1pct
+
+  # Suite C — M3 follow-up (40,000 blocks, Counted Rust I/O, active PruneUnmined x32, 8 readers)
+  PURSE_STORE_BENCH_DIR=<out>/m3-followup taskset -c 8-15 \
+    cargo test --release -p purse-udb --locked --test measure m3_followup_measure -- --ignored --nocapture --test-threads 1
+  ```
+
+#### Suite A — Consolidated cross-phase re-measurement (128 workloads: 125 paired + 3 Rust-only `mix.roots_*`)
+
+All **63/63** `CHECK` outputs matched identically across all 6 processes (3
+alternating runs/side, 5 measured repetitions/run). Of the 125 paired metrics,
+**117/125** are strictly faster than Go (`0.006×`–`0.961×`); the remaining 8
+are Phase 1's previously recorded un-gated/reported-only microbenchmarks
+(`snacl.seal_*`/`open_*` `2.878×–3.952×`, `dcrutil.amount_string` `2.213×`,
+`kdf.argon2id_t4` `1.167×`, `hd.xpub_string` `1.035×`) plus loopback `0 ms`
+`spv.rescan` (`49.75 ms` vs `37.53 ms`, `1.326×`, where realistic RTT/loss
+arms in Suite B below measure `0.366×–0.396×`). Representative headline
+figures across every phase (recomputed unrounded from `run-*.txt`):
+
+| workload | Go median (range) | Rust median (range) | Rust/Go | ADR-0014 criterion | verdict |
+|---|---|---|---|---|---|
+| `hd.master` | 22.40 µs (22.38–22.43 µs) | 19.11 µs (19.06–19.20 µs) | **0.853** | secret ≤ 1.15 | **met** |
+| `hd.hardened_child` | 23.02 µs (22.99–23.04 µs) | 19.41 µs (19.41–19.42 µs) | **0.843** | secret ≤ 1.15 | **met** |
+| `hd.priv_child` | 23.07 µs (23.00–23.16 µs) | 19.42 µs (19.39–19.49 µs) | **0.842** | secret ≤ 1.15 | **met** |
+| `hd.address` | 37.73 µs (37.66–37.73 µs) | 20.77 µs (20.76–21.02 µs) | **0.550** | ≤ 1.00 | **met** |
+| `hd.addr20k` | 757.22 ms (754.67–757.53 ms) | 417.00 ms (416.67–417.51 ms) | **0.551** | ≥ 1.5× faster | **met** (1.82×) |
+| `snacl.derive` | 21.82 ms (21.57–22.70 ms) | 14.32 ms (14.23–14.35 ms) | **0.656** | secret ≤ 1.15 | **met** |
+| `kdf.argon2id_t1` | 109.67 ms (108.99–111.43 ms) | 105.34 ms (105.33–105.85 ms) | **0.961** | secret ≤ 1.15 | **met** |
+| `mix.roots_20` / `_64` / `_512` | — | 663.33 µs / 4.72 ms / 214.67 ms | — | ADR-0010 ≤ 500 ms | **met** |
+| `sign.tx_2` / `sign.tx_16` | 351.12 µs / 2.87 ms | 143.44 µs / 1.17 ms | **0.409** / **0.407** | ≤ 1.15 | **met** |
+| `sign.verify_message` | 107.20 µs (106.94–107.48 µs) | 26.72 µs (26.68–26.87 µs) | **0.249** | ≤ 1.00 | **met** |
+| `createtx.unsigned_1` / `_all` | 40.66 µs / 19.26 µs | 28.81 µs / 6.11 µs | **0.709** / **0.317** | ≤ 1.00 | **met** |
+| `restore.discovery` | 2.357 s (2.356–2.363 s) | 560.56 ms (560.11–567.86 ms) | **0.238** | ≤ 1.00 | **met** (4.20×) |
+| `restore.rescan` | 597.42 ms (596.27–604.85 ms) | 84.12 ms (83.46–85.06 ms) | **0.141** | ≤ 1.00 | **met** (7.10×) |
+| `restore.discovery_rescan` | 2.968 s (2.946–2.975 s) | 652.00 ms (650.89–655.70 ms) | **0.220** | ≥ 3× faster | **met** (4.55×) |
+| `rpcsync.sync` | 432.51 ms (429.26–434.31 ms) | 281.51 ms (280.50–286.30 ms) | **0.651** | ≥ 1.5× faster | **met** (1.54×) |
+| `rpcsync.rescan` | 21.90 ms (21.12–21.92 ms) | 16.72 ms (16.20–17.23 ms) | **0.763** | ≤ 1.00 | **met** (1.31×) |
+| `jsonrpc.*` (48/48 metrics) | `ws8.getbalance.p50` 1.66 ms; `ws1.signmessage.p50` 73.90 µs | 19.50 µs; 36.94 µs | **0.012**–**0.683** | ≤ 1.00 / ≤ 1.15 | **met** (48/48 < 1.0) |
+| `grpc.*` (36/36 metrics) | `c8.gettransactions.p99` 231.00 ms; `c8.signmessage.p50` 98.52 µs | 1.28 ms; 91.42 µs | **0.006**–**0.928** | ≤ 1.00 / ≤ 1.15 | **met** (36/36 < 1.0) |
+
+Note on combined-process RSS in Suite A: because Suite A runs all 128
+workloads sequentially inside a single process (including 256 MiB scrypt and
+Argon2id derivations before the sync/RPC phases), `VmHWM` is governed by the
+256 MiB KDF on both sides (`289,940` vs `290,464 KiB`, `0.998×`), and
+single-phase memory ratios remain those measured in each phase's isolated
+process (`restore` `0.887×`, `rpcsync` `0.448×`, `jsonrpc` `0.243×`, `open`
+`0.114×–0.133×`, `spv` `0.401×–0.960×`, `grpc` `0.446×`). Phase 12's
+lock-free `Manager::read()` and `ExtendedKey::grandchild_priv_key_bytes`
+optimizations also improved `jsonrpc.ws1.signmessage.p50` from `1.021×`
+(Phase 7) down to **`0.500×`** (`36.94 µs` vs `73.90 µs`).
+
+#### Suite B — SPV packet-loss arms (`PURSE_BENCH_SPV_LOSS_PPM=10000`, 1% per-MSS loss)
+
+| arm & workload | Go median (range) | Rust median (range) | Rust/Go | speedup |
+|---|---|---|---|---|
+| **50 ms RTT + 1% loss** (5 runs/side): `spv.sync` | 4.074 s (3.925–4.198 s) | 1.992 s (1.805–2.282 s) | **0.489** | **2.04× faster** |
+| **50 ms RTT + 1% loss** (5 runs/side): `spv.rescan` | 353.82 ms (292.13–365.97 ms) | 140.17 ms (139.80–250.62 ms) | **0.396** | **2.52× faster** |
+| **50 ms RTT + 1% loss**: `spv_peak_rss_anon_kib` / `vm_hwm` | 72,264 / 92,084 KiB | 69,368 / 82,092 KiB | **0.960** / **0.891** | lower RSS & HWM |
+| **50 ms RTT + 10 Mbps + 1% loss** (3 runs/side): `spv.sync` | 5.398 s (5.301–5.493 s) | 3.558 s (3.374–3.611 s) | **0.659** | **1.52× faster** |
+| **50 ms RTT + 10 Mbps + 1% loss** (3 runs/side): `spv.rescan` | 404.86 ms (379.25–449.16 ms) | 148.13 ms (120.43–185.93 ms) | **0.366** | **2.73× faster** |
+| **50 ms RTT + 10 Mbps + 1% loss**: `spv_peak_rss_anon_kib` / `vm_hwm` | 73,384 / 93,332 KiB | 69,580 / 82,156 KiB | **0.948** / **0.880** | lower RSS & HWM |
+
+All `CHECK` outputs (`spv.sync_digest`, `spv.rescan_digest`) matched 100%
+across every run of both sides. Both packet-loss arms clear ADR-0014's `≥
+1.5×` SPV target (`2.04×` without bandwidth cap, `1.52×` with simultaneous
+10 Mbps/peer cap + 1% loss).
+
+#### Suite C — M3 store follow-up (`m3_followup_measure`, 40,000 blocks, `PHASE3-EXIT.md` Verdict #5)
+
+| phase / metric | Rust measurement (`Counted` `redb` 5.0.0 backend) |
+|---|---|
+| `setup_io` (initialize + 4 accounts + address ranges) | `12,318,592 B` (`11.75 MiB`), `3,013` writes, `14` syncs |
+| `sync_io` (40,000-block history sync, 2,000-block batches) | `688,216,320 B` (`656.33 MiB`), `168,040` writes, `24` syncs (`~16.8 KiB/block`) |
+| `tip_io` (300 tip blocks + reorgs + unmined + abandons) | `107,322,560 B` (`102.35 MiB`), `26,754` writes, `599` syncs (`~175.0 KiB/sync`) |
+| `prune_io` (active `PruneUnmined` removing **32** expired sends) | `278,848 B` (`272.3 KiB`), `69` writes, `1` sync, **`7.79 ms`** |
+| `readers` (**8** concurrent OS threads `>4`, 50 iters × 4 queries = 1,600 ops) | **`51.34 ms` wall (`31,166.2 ops/s`)**, 100% snapshot-consistent SHA-256 digest |
+
+Raw: `all-workloads/`, `spv-50ms-loss1pct/`, `spv-50ms-10mbps-loss1pct/`,
+`m3-followup/{m3-followup.txt,run.log}`, `purse-bench-go`, and `state.txt`.

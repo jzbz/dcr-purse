@@ -1314,3 +1314,48 @@ Every clause is met with 100% `CHECK` equality and `spv_unexpected_disconnects
 No 15%-warn or 25%-fail regression gate was applied because this is the first
 dedicated-machine run over `spv.*`; Session 1 is their reference baseline.
 This addendum records a measurement; it decides nothing.
+
+## Addendum (2026-12-09) — Phase 12's run of record
+
+The dedicated-machine run of record for ADR-0014 §4's Phase 12 clause (gRPC
+`10.0.0` server `p50/p99 per method, 1 and 8 clients`; non-secret paths ≤
+1.00× Go, secret paths ≤ 1.15× Go, peak anonymous RSS reported) was made on
+`machine d1` while quiet on the project owner's go-ahead, at commit `091fbf5`
+(`dcroxide 1587ca1`, `redb = 5.0.0`, Rust 1.100.0 release profile, binary
+SHA-256 `6b4bc2bd28ae3c28082b53beec6b922608266d6b8aba8af2950aa11add28e657`)
+against verbatim pinned `dcrwallet 54b85b33` `internal/rpc/rpcserver` over
+bbolt (`Go 1.27.4`, binary SHA-256
+`d06cff981ba0ef86ea60a953e0c6c231f3b70a7a9713f4bed57210382a9e1ed1`), five
+alternating processes per side pinned to `taskset -c 8-15`, over real HTTP/2 +
+P-256 mTLS loopback against a deterministic 200-transaction simnet wallet.
+Full 36-metric medians, ranges, load averages, `top` snapshots, and raw
+artifacts are in `docs/bench-ledger.md` ("2026-12-09 — Phase 12 gRPC 10.0.0
+server (`grpc.*`, 1 and 8 concurrent clients) on the dedicated machine").
+
+Every clause is met with **36/36 timed metrics strictly faster than Go** and
+100% equality on all 6 `CHECK` outputs across all 10 processes:
+
+- **`Balance` (1 / 8 clients):** `c1` **0.104×** p50 / **0.085×** p99 /
+  **0.098×** per-req; `c8` **0.076×** p50 / **0.094×** p99 / **0.084×** per-req
+  (**13.14× faster** at `c8` p50).
+- **`Accounts` (1 / 8 clients):** `c1` **0.336×** p50 / **0.237×** p99 /
+  **0.305×** per-req; `c8` **0.258×** p50 / **0.247×** p99 / **0.259×** per-req.
+- **`ValidateAddress` (1 / 8 clients):** `c1` **0.704×** p50 / **0.603×** p99 /
+  **0.696×** per-req; `c8` **0.235×** p50 / **0.365×** p99 / **0.270×** per-req.
+- **`GetTransactions` streaming 200 txs (1 / 8 clients):** `c1` **0.040×** p50
+  / **0.055×** p99 / **0.042×** per-req; `c8` **0.014×** p50 / **0.006×** p99
+  (`1.30 ms` vs `229.73 ms`, **176.12× faster**) / **0.009×** per-req
+  (**107.35×** higher throughput).
+- **`SignMessage` constant-time secret path (≤ 1.15× Go, 1 / 8 clients):** `c1`
+  **0.545×** p50 / **0.423×** p99 / **0.544×** per-req; `c8` **0.898×** p50 /
+  **0.164×** p99 / **0.272×** per-req.
+- **`NextAddress` write + derivation (1 / 8 clients):** `c1` **0.519×** p50 /
+  **0.397×** p99 / **0.498×** per-req; `c8` **0.650×** p50 / **0.457×** p99 /
+  **0.631×** per-req.
+- **Peak memory (reported):** `grpc_peak_rss_anon_kib` **0.446×** (`15,980` vs
+  `35,800 KiB`, 55.4% lower); `grpc_vm_hwm_kib` **0.529×** (`29,892` vs
+  `56,488 KiB`).
+
+No 15%-warn or 25%-fail regression gate was applied because this is the first
+dedicated-machine run over `grpc.*`; this entry is their reference baseline.
+This addendum records a measurement; it decides nothing.

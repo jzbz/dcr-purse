@@ -2210,3 +2210,156 @@ Raw: `dedicated-2026-12-08-s1/` (`rtt-20ms/`, `rtt-50ms/`, `rtt-150ms/`,
 `live-rtt-150ms/`, `live-rtt-50ms-bw10m/`, each holding `run-1-rust.txt` to
 `run-3-go.txt` and `table.md`; `fleet/` node logs, `state.txt`, and
 `summary.txt`).
+
+## Phase 12 workloads (`grpc.*` — gRPC 10.0.0 server)
+
+ADR-0014 §4's Phase 12 criterion mirrors Phase 7 for the gRPC `10.0.0` server
+(`p50/p99 per method, 1 and 8 clients`; non-secret paths ≤ 1.00× Go, secret
+paths ≤ 1.15× Go, peak anonymous RSS reported), exercising `purse-grpc`
+(`tonic`/`prost`/`hyper`/`h2` + `dcroxide-gotls` mTLS over confined `tokio`
+runtime + `ADR-0008` blocking bridge) against verbatim pinned Go `dcrwallet
+54b85b33` `internal/rpc/rpcserver` (`TestCopiesAreVerbatim` verified) over
+real HTTP/2 + P-256 mTLS loopback.
+
+### 2026-12-09 — Phase 12 gRPC 10.0.0 server (`grpc.*`, 1 and 8 concurrent clients) on the dedicated machine
+
+Run of record for ADR-0014 §4's Phase 12 clause (`p50/p99 per method, 1 and 8
+clients`; non-secret paths ≤ 1.00× Go, secret paths ≤ 1.15× Go, peak anonymous
+RSS reported), made on the project owner's go-ahead while the desktop was
+quiet.
+
+- **Machine:** `machine d1` — AMD Ryzen 9 7950X3D (16 cores, 32 threads),
+  96 GB RAM, Linux 7.3.8-1-cachyos x86-64. Quiet on the owner's word.
+  Frequency governor: `powersave` (read, not changed). Pinned with
+  `taskset -c 8-15` (eight cores of one die; their SMT siblings not
+  reserved), so GOMAXPROCS was 8 and Rust saw 8 cores for client + server
+  concurrency.
+  - `top` before showed `99.1%` idle, `0.1%` iowait (one-minute load average
+    `1.22`; five- and fifteen-minute `1.22` and `1.73`); `top` after showed
+    `96.7%` idle, `0.0%` iowait (load average `1.60`, `1.41`, `1.73`).
+    2026-12-09, `07:22:46` to `07:24:48 UTC`.
+- **Commits & binaries:** dcr-purse `091fbf5` (plus 6 pre-existing unstaged
+  formatting-only diffs in unrelated `fuzz/fuzz_targets/*.rs` files);
+  `dcroxide 1587ca1`; `redb = 5.0.0`; Rust 1.100.0
+  (`rustc 1.100.0 (0ef1bc386 2026-11-09)`), workspace release profile
+  (`purse-bench` built before the timed session, binary SHA-256
+  `6b4bc2bd28ae3c28082b53beec6b922608266d6b8aba8af2950aa11add28e657`). Go:
+  verbatim pinned `dcrwallet 54b85b33` gRPC server
+  (`tools/oracle/internal/rpcserver`, verified by `TestCopiesAreVerbatim`,
+  linking `google.golang.org/grpc v1.83.2` and `protobuf v1.36.11`) over bbolt
+  (`bdb` driver), built with Go 1.27.4 (`go1.27.4-X:nodwarf5`), no build tags,
+  one prebuilt binary reused across all 5 runs (`purse-bench-go` binary SHA-256
+  `d06cff981ba0ef86ea60a953e0c6c231f3b70a7a9713f4bed57210382a9e1ed1`).
+- **Workloads:** `grpc.*` in `crates/purse-bench/src/grpc.rs` and
+  `tools/oracle/cmd/bench/grpc.go`, running an in-process HTTP/2 + P-256 mTLS
+  loopback server against a deterministic unlocked 200-transaction simnet
+  wallet (20 derived external addresses). Covers 12 `(concurrency, method)`
+  scenarios: 1 and 8 concurrent clients over mTLS HTTP/2 calling `Balance`,
+  `Accounts`, `ValidateAddress`, server-streaming `GetTransactions` (streaming
+  all 200 transactions), `SignMessage` (secret path, unlocked wallet), and
+  `NextAddress` (write transaction + derivation), each emitting per-request
+  `p50`, `p99`, and wall-time `per_req` (**36** timed metrics total), plus
+  Linux `/proc/self/status` `RssAnon` and `VmHWM` sampled every 2 ms. Five
+  alternating runs per side (10 processes), 5 measured repetitions per run
+  (`800` requests/rep for `Balance`/`Accounts`/`ValidateAddress`, `160`
+  requests/rep for `GetTransactions`/`SignMessage`/`NextAddress`). All 6
+  cross-checked `CHECK` outputs (`grpc.balance_sha256`,
+  `grpc.accounts_sha256`, `grpc.validateaddress_sha256`,
+  `grpc.signmessage_sha256`, `grpc.gettransactions_count`,
+  `grpc.gettransactions_sha256`) were 100% equal in every run of both sides.
+- **Command:**
+
+  ```text
+  cargo build --release -p purse-bench --locked
+  (cd tools/oracle && go build -o <go-bin> ./cmd/bench)
+  target/release/purse-bench drive --runs 5 --reps 5 \
+      --cpus 8-15 --only grpc. --go-bin <go-bin> --out <session directory>
+  ```
+
+Medians, ranges, and unrounded 3-decimal ratios below were recomputed directly
+from the ten `run-*.txt` files.
+
+| workload | Go median (range), 5 processes | Rust median (range), 5 processes | Rust/Go | Phase 12 criterion | verdict |
+|---|---|---|---|---|---|
+| `grpc.c1.balance.p50` | 246.84 µs (245.74–259.34 µs) | 25.70 µs (25.32–27.77 µs) | **0.104** | ≤ 1.00 | **met** (9.60× faster) |
+| `grpc.c1.balance.p99` | 546.61 µs (520.60–609.00 µs) | 46.33 µs (45.80–46.64 µs) | **0.085** | ≤ 1.00 | **met** (11.80× faster) |
+| `grpc.c1.balance.per_req` | 278.64 µs (276.41–297.63 µs) | 27.23 µs (26.78–28.83 µs) | **0.098** | ≤ 1.00 | **met** (10.23× faster) |
+| `grpc.c8.balance.p50` | 797.81 µs (789.73–821.68 µs) | 60.73 µs (60.23–69.13 µs) | **0.076** | ≤ 1.00 | **met** (13.14× faster) |
+| `grpc.c8.balance.p99` | 1.49 ms (1.40–1.90 ms) | 139.86 µs (136.23–147.19 µs) | **0.094** | ≤ 1.00 | **met** (10.65× faster) |
+| `grpc.c8.balance.per_req` | 104.08 µs (102.85–108.92 µs) | 8.75 µs (8.61–9.89 µs) | **0.084** | ≤ 1.00 | **met** (11.90× faster) |
+| `grpc.c1.accounts.p50` | 312.51 µs (310.06–314.17 µs) | 104.85 µs (101.24–111.54 µs) | **0.336** | ≤ 1.00 | **met** (2.98× faster) |
+| `grpc.c1.accounts.p99` | 641.66 µs (626.97–658.02 µs) | 152.17 µs (142.26–166.29 µs) | **0.237** | ≤ 1.00 | **met** (4.22× faster) |
+| `grpc.c1.accounts.per_req` | 354.50 µs (351.04–358.34 µs) | 108.00 µs (104.50–113.83 µs) | **0.305** | ≤ 1.00 | **met** (3.28× faster) |
+| `grpc.c8.accounts.p50` | 2.38 ms (2.36–2.41 ms) | 613.12 µs (600.64–634.77 µs) | **0.258** | ≤ 1.00 | **met** (3.88× faster) |
+| `grpc.c8.accounts.p99` | 2.92 ms (2.79–3.11 ms) | 721.74 µs (643.49–852.86 µs) | **0.247** | ≤ 1.00 | **met** (4.05× faster) |
+| `grpc.c8.accounts.per_req` | 299.45 µs (297.12–303.07 µs) | 77.43 µs (75.40–80.82 µs) | **0.259** | ≤ 1.00 | **met** (3.87× faster) |
+| `grpc.c1.validateaddress.p50` | 100.84 µs (100.19–101.67 µs) | 71.01 µs (70.77–71.34 µs) | **0.704** | ≤ 1.00 | **met** (1.42× faster) |
+| `grpc.c1.validateaddress.p99` | 190.03 µs (182.61–207.38 µs) | 114.60 µs (106.36–126.01 µs) | **0.603** | ≤ 1.00 | **met** (1.66× faster) |
+| `grpc.c1.validateaddress.per_req` | 105.88 µs (105.05–106.90 µs) | 73.70 µs (73.44–74.85 µs) | **0.696** | ≤ 1.00 | **met** (1.44× faster) |
+| `grpc.c8.validateaddress.p50` | 474.62 µs (468.08–478.96 µs) | 111.73 µs (109.57–113.47 µs) | **0.235** | ≤ 1.00 | **met** (4.25× faster) |
+| `grpc.c8.validateaddress.p99` | 959.57 µs (897.71 µs–1.02 ms) | 349.78 µs (277.98–448.22 µs) | **0.365** | ≤ 1.00 | **met** (2.74× faster) |
+| `grpc.c8.validateaddress.per_req` | 60.22 µs (59.86–60.89 µs) | 16.24 µs (16.02–16.89 µs) | **0.270** | ≤ 1.00 | **met** (3.71× faster) |
+| `grpc.c1.gettransactions.p50` | 10.40 ms (10.37–10.47 ms) | 416.90 µs (412.65–423.06 µs) | **0.040** | ≤ 1.00 | **met** (24.95× faster) |
+| `grpc.c1.gettransactions.p99` | 11.65 ms (11.21–11.84 ms) | 638.52 µs (609.41–829.03 µs) | **0.055** | ≤ 1.00 | **met** (18.24× faster) |
+| `grpc.c1.gettransactions.per_req` | 10.44 ms (10.41–10.51 ms) | 436.48 µs (429.11–442.94 µs) | **0.042** | ≤ 1.00 | **met** (23.93× faster) |
+| `grpc.c8.gettransactions.p50` | 46.87 ms (43.51–47.81 ms) | 652.97 µs (632.55–665.82 µs) | **0.014** | ≤ 1.00 | **met** (71.78× faster) |
+| `grpc.c8.gettransactions.p99` | 229.73 ms (228.60–230.33 ms) | 1.30 ms (1.21–1.41 ms) | **0.006** | ≤ 1.00 | **met** (176.12× faster) |
+| `grpc.c8.gettransactions.per_req` | 9.84 ms (9.81–10.08 ms) | 91.67 µs (89.17–95.65 µs) | **0.009** | ≤ 1.00 | **met** (107.35× faster) |
+| `grpc.c1.signmessage.p50` | 96.08 µs (94.10–97.37 µs) | 52.36 µs (51.73–65.61 µs) | **0.545** | secret path ≤ 1.15 | **met** (1.83× faster) |
+| `grpc.c1.signmessage.p99` | 193.35 µs (147.38–205.43 µs) | 81.71 µs (67.32–117.77 µs) | **0.423** | secret path ≤ 1.15 | **met** (2.37× faster) |
+| `grpc.c1.signmessage.per_req` | 101.87 µs (98.36–103.07 µs) | 55.42 µs (52.79–71.63 µs) | **0.544** | secret path ≤ 1.15 | **met** (1.84× faster) |
+| `grpc.c8.signmessage.p50` | 99.78 µs (96.51–110.43 µs) | 89.57 µs (83.60–103.41 µs) | **0.898** | secret path ≤ 1.15 | **met** (1.11× faster) |
+| `grpc.c8.signmessage.p99` | 1.25 ms (1.22–1.46 ms) | 205.07 µs (158.30–244.72 µs) | **0.164** | secret path ≤ 1.15 | **met** (6.10× faster) |
+| `grpc.c8.signmessage.per_req` | 47.12 µs (45.98–48.86 µs) | 12.83 µs (12.25–15.60 µs) | **0.272** | secret path ≤ 1.15 | **met** (3.67× faster) |
+| `grpc.c1.nextaddress.p50` | 319.32 µs (312.84–322.67 µs) | 165.65 µs (164.58–170.19 µs) | **0.519** | ≤ 1.00 | **met** (1.93× faster) |
+| `grpc.c1.nextaddress.p99` | 571.11 µs (522.20–615.42 µs) | 226.99 µs (211.36–250.79 µs) | **0.397** | ≤ 1.00 | **met** (2.52× faster) |
+| `grpc.c1.nextaddress.per_req` | 338.70 µs (328.53–342.24 µs) | 168.72 µs (167.39–174.83 µs) | **0.498** | ≤ 1.00 | **met** (2.01× faster) |
+| `grpc.c8.nextaddress.p50` | 1.52 ms (1.50–1.56 ms) | 987.62 µs (966.47 µs–1.05 ms) | **0.650** | ≤ 1.00 | **met** (1.54× faster) |
+| `grpc.c8.nextaddress.p99` | 2.41 ms (2.33–2.57 ms) | 1.10 ms (1.02–1.36 ms) | **0.457** | ≤ 1.00 | **met** (2.19× faster) |
+| `grpc.c8.nextaddress.per_req` | 197.98 µs (194.79–201.22 µs) | 124.99 µs (122.34–135.84 µs) | **0.631** | ≤ 1.00 | **met** (1.58× faster) |
+| `grpc_peak_rss_anon_kib` *(reported)* | 35,800 KiB (34,456–38,732 KiB) | 15,980 KiB (15,492–16,104 KiB) | **0.446** | reported only | — |
+| `grpc_vm_hwm_kib` *(reported)* | 56,488 KiB (54,760–58,932 KiB) | 29,892 KiB (29,432–30,200 KiB) | **0.529** | reported only | — |
+
+**Phase 12's row: met on every clause.** All **36/36** timed metrics are
+strictly faster than Go (`0.006×`–`0.898×`), with 100% `CHECK` equality across
+all 10 processes and total per-run wall time ~`2.1 s` vs Go ~`22.4 s`.
+Highlights:
+
+- *Maintained-balance & account queries (`Balance`, `Accounts`):* `c8.balance`
+  is **13.14× faster at p50** (`0.076×`), **10.65× faster at p99** (`0.094×`),
+  and **11.90× higher throughput** (`0.084×`); `c8.accounts` is **3.88× faster
+  at p50** (`0.258×`) and **4.05× faster at p99** (`0.247×`).
+- *Server-streaming transaction history (`GetTransactions`, 200 transactions):*
+  `c1.gettransactions` is **24.95× faster at p50** (`0.040×`), and under 8
+  concurrent clients `c8.gettransactions` is **71.78× faster at p50**
+  (`0.014×`), **176.12× faster at p99** (`0.006×`: `1.30 ms` vs `229.73 ms`),
+  and **107.35× higher throughput** (`0.009×`), powered by `Manager::addr_meta`
+  skipping discarded public-key derivations in `lookup_output_chain` and
+  `bridge::spawn_stream_blocking` reusing the warm blocking pool.
+- *Address validation & lock-free secret signing (`ValidateAddress`,
+  `SignMessage`):* `c8.validateaddress` is **4.25× faster at p50** (`0.235×`)
+  and **2.74× faster at p99** (`0.365×`); constant-time `SignMessage` beats
+  Go's variable-time path on every metric (`0.545×` p50 / `0.423×` p99 at 1
+  client; `0.898×` p50 / `0.164×` p99 / `0.272×` per-req at 8 clients),
+  combining `Manager::read()` lock-free derivation, `AccountInfo.branch_pubs`,
+  and `ExtendedKey::grandchild_priv_key_bytes` (constant-time derivation
+  without unused intermediate `public_point()` EC multiplications).
+- *Serialized write + derivation (`NextAddress`):* **1.93× faster at p50**
+  (`0.519×`) / **2.52× faster at p99** (`0.397×`) at 1 client and **1.54×
+  faster at p50** (`0.650×`) / **2.19× faster at p99** (`0.457×`) at 8 clients.
+- *Peak memory:* `15,980 KiB` anonymous RSS vs Go's `35,800 KiB` (**0.446×**,
+  55.4% lower) and `29,892 KiB` `VmHWM` vs Go's `56,488 KiB` (**0.529×**).
+
+**What this entry does not show.** Multi-curve handshake latency across
+Ed25519/P-384/P-521 (verified functionally in `m7_grpc_diff.rs` and
+`transport_and_errors.rs`); live `dcrd`/SPV network-backed RPCs (`RpcSync`,
+`SpvSync`, `PublishTransaction`); notification-stream fan-out under thousands
+of subscribers (covered by `ADR-0015`'s bounded queues); multi-thousand-tx
+wallets; other machines, processors, architectures (ARM), operating systems
+(macOS, Windows), and file systems. No 15%-warn or 25%-fail regression gate
+was applied because this is the first dedicated-machine run for `grpc.*`; this
+entry is their reference baseline.
+
+Raw: `s1/` (`run-1-rust.txt` to `run-5-go.txt`, `table.md`), `purse-bench-go`,
+and `state.txt` (before/after load averages, `top` snapshots, CPU governor,
+and both binary SHA-256s).

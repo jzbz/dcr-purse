@@ -35,15 +35,15 @@ The brief's Phase 12 exit (section 6, Phase 12, Milestone M7, governed by
    secret paths `≤ 1.15×` Go) against verbatim pinned Go
    `internal/rpc/rpcserver`, with 4-platform CI green.
 
-*Status: **verified locally — awaiting quiet `machine d1` run of record,
-4-platform CI green, optional live Decrediton GUI check, and formal owner
-closure** (2026-12-09): all implementation slices (`P0–P5`), automated
-headless `@grpc/grpc-js@1.13.6` Decrediton `release-v2.1.7` M7 acceptance
-(`P6`), gRPC concurrency benchmark harness + lock-free optimizations
-achieving 36/36 indicative metrics strictly faster than Go (`0.006×`–`0.93×`,
-`P7`), desktop ASan libFuzzer soak on `grpc_proto`, and documentation (`P8`)
-are complete. `purse-walletrpc` and `purse-grpc` remain `ported` until formal
-owner Phase 12 / Milestone M7 closure.*
+*Status: **verified — awaiting 4-platform CI green, optional live Decrediton
+GUI check, and formal owner closure** (2026-12-09): all implementation slices
+(`P0–P5`), automated headless `@grpc/grpc-js@1.13.6` Decrediton
+`release-v2.1.7` M7 acceptance (`P6`), the dedicated quiet `machine d1`
+ADR-0014 Phase 12 `grpc.*` run of record achieving 36/36 metrics strictly
+faster than Go (`0.006×`–`0.898×`, `P7`), desktop ASan libFuzzer soak on
+`grpc_proto`, and documentation (`P8`) are complete. `purse-walletrpc` and
+`purse-grpc` remain `ported` until formal owner Phase 12 / Milestone M7
+closure.*
 
 Parity pin: `dcrwallet 54b85b33` (`54b85b336077587eaf20112dc695355ce06fc76e`).
 `dcroxide` revision: `1587ca1` (`1587ca1917c120f18e9be40917b1ebc6f3b197fa`).
@@ -201,42 +201,39 @@ on 2026-12-09 as recommended `(a)` ([PHASE12-QUESTIONS.md](PHASE12-QUESTIONS.md)
     `spawn_stream_blocking`, single-read `ValidateAddress`, and inlined fast
     pure-local read-only handlers (`Balance`, `ValidateAddress`, and
     passphrase-less `SignMessage`).
-- **Indicative release measurement** (`--runs 3 --reps 5 --cpus 8-15 --only
-  grpc.`, x86_64 Linux desktop, `rustc 1.100.0`, `go1.27.4`, 6/6 `CHECK`s
-  equal; **not** the quiet `machine d1` run of record): **36/36 metrics
-  strictly faster than Go (`0.006×`–`0.93×`)**, peak anonymous RSS ~`15.9 MiB`
-  vs Go ~`37.5 MiB` (`0.42×`), total run wall time `2.1 s` vs Go `22.4 s`:
+- **Dedicated quiet `machine d1` run of record (commit `091fbf5`, 2026-12-09
+  `07:22:46–07:24:48 UTC`):** `--runs 5 --reps 5 --cpus 8-15 --only grpc.`,
+  `rustc 1.100.0`, `go1.27.4`, 6/6 `CHECK`s equal across all 10 processes; full
+  tables, process ranges, load averages, `top` snapshots, and binary SHA-256s
+  recorded in [bench-ledger.md](bench-ledger.md) and
+  [ADR-0014](adr/0014-performance.md). **36/36 timed metrics strictly faster
+  than Go (`0.006×`–`0.898×`)**, peak anonymous RSS `15,980 KiB` vs Go
+  `35,800 KiB` (**`0.446×`**), `VmHWM` `29,892 KiB` vs Go `56,488 KiB`
+  (**`0.529×`**):
 
 | Workload (1 / 8 clients) | `p50` Rust / Go | `p99` Rust / Go | `per_req` Rust / Go |
 |---|---|---|---|
-| `grpc.c1.balance` | `25.84 µs` / `250.40 µs` (`0.10×`) | `55.53 µs` / `538.62 µs` (`0.10×`) | `28.47 µs` / `284.28 µs` (`0.10×`) |
-| `grpc.c8.balance` | `62.10 µs` / `811.74 µs` (`0.08×`) | `141.15 µs` / `1.53 ms` (`0.09×`) | `8.91 µs` / `105.34 µs` (`0.08×`) |
-| `grpc.c1.accounts` | `106.53 µs` / `319.07 µs` (`0.33×`) | `182.16 µs` / `649.48 µs` (`0.28×`) | `112.72 µs` / `360.23 µs` (`0.31×`) |
-| `grpc.c8.accounts` | `634.29 µs` / `2.42 ms` (`0.26×`) | `801.85 µs` / `3.05 ms` (`0.26×`) | `80.01 µs` / `303.77 µs` (`0.26×`) |
-| `grpc.c1.validateaddress` | `72.06 µs` / `103.30 µs` (`0.70×`) | `127.30 µs` / `207.42 µs` (`0.61×`) | `77.09 µs` / `109.69 µs` (`0.70×`) |
-| `grpc.c8.validateaddress` | `112.65 µs` / `487.84 µs` (`0.23×`) | `382.49 µs` / `1.05 ms` (`0.36×`) | `16.42 µs` / `62.09 µs` (`0.26×`) |
-| `grpc.c1.gettransactions` | `421.30 µs` / `10.57 ms` (`0.04×`) | `640.99 µs` / `11.86 ms` (`0.05×`) | `443.07 µs` / `10.61 ms` (`0.04×`) |
-| `grpc.c8.gettransactions` | `677.97 µs` / `44.96 ms` (`0.02×`) | `1.36 ms` / `230.69 ms` (`0.01×`) | `96.48 µs` / `9.93 ms` (`0.01×`) |
-| `grpc.c1.signmessage` (secret) | `52.69 µs` / `96.11 µs` (`0.55×`) | `76.54 µs` / `198.52 µs` (`0.39×`) | `55.91 µs` / `101.75 µs` (`0.55×`) |
-| `grpc.c8.signmessage` (secret) | `94.41 µs` / `102.01 µs` (`0.93×`) | `248.72 µs` / `1.38 ms` (`0.18×`) | `13.66 µs` / `47.18 µs` (`0.29×`) |
-| `grpc.c1.nextaddress` | `170.33 µs` / `324.27 µs` (`0.53×`) | `252.56 µs` / `550.79 µs` (`0.46×`) | `174.77 µs` / `339.89 µs` (`0.51×`) |
-| `grpc.c8.nextaddress` | `999.78 µs` / `1.53 ms` (`0.65×`) | `1.16 ms` / `2.50 ms` (`0.46×`) | `126.82 µs` / `203.34 µs` (`0.62×`) |
-
-- The dedicated quiet `machine d1` run of record (`--runs 5 --reps 5 --cpus
-  8-15 --only grpc.`) and its [bench-ledger.md](bench-ledger.md) /
-  [ADR-0014](adr/0014-performance.md) addendum await owner go-ahead that the
-  machine is quiet.
+| `grpc.c1.balance` | `25.70 µs` / `246.84 µs` (**0.104×**) | `46.33 µs` / `546.61 µs` (**0.085×**) | `27.23 µs` / `278.64 µs` (**0.098×**) |
+| `grpc.c8.balance` | `60.73 µs` / `797.81 µs` (**0.076×**) | `139.86 µs` / `1.49 ms` (**0.094×**) | `8.75 µs` / `104.08 µs` (**0.084×**) |
+| `grpc.c1.accounts` | `104.85 µs` / `312.51 µs` (**0.336×**) | `152.17 µs` / `641.66 µs` (**0.237×**) | `108.00 µs` / `354.50 µs` (**0.305×**) |
+| `grpc.c8.accounts` | `613.12 µs` / `2.38 ms` (**0.258×**) | `721.74 µs` / `2.92 ms` (**0.247×**) | `77.43 µs` / `299.45 µs` (**0.259×**) |
+| `grpc.c1.validateaddress` | `71.01 µs` / `100.84 µs` (**0.704×**) | `114.60 µs` / `190.03 µs` (**0.603×**) | `73.70 µs` / `105.88 µs` (**0.696×**) |
+| `grpc.c8.validateaddress` | `111.73 µs` / `474.62 µs` (**0.235×**) | `349.78 µs` / `959.57 µs` (**0.365×**) | `16.24 µs` / `60.22 µs` (**0.270×**) |
+| `grpc.c1.gettransactions` | `416.90 µs` / `10.40 ms` (**0.040×**) | `638.52 µs` / `11.65 ms` (**0.055×**) | `436.48 µs` / `10.44 ms` (**0.042×**) |
+| `grpc.c8.gettransactions` | `652.97 µs` / `46.87 ms` (**0.014×**) | `1.30 ms` / `229.73 ms` (**0.006×**) | `91.67 µs` / `9.84 ms` (**0.009×**) |
+| `grpc.c1.signmessage` (secret) | `52.36 µs` / `96.08 µs` (**0.545×**) | `81.71 µs` / `193.35 µs` (**0.423×**) | `55.42 µs` / `101.87 µs` (**0.544×**) |
+| `grpc.c8.signmessage` (secret) | `89.57 µs` / `99.78 µs` (**0.898×**) | `205.07 µs` / `1.25 ms` (**0.164×**) | `12.83 µs` / `47.12 µs` (**0.272×**) |
+| `grpc.c1.nextaddress` | `165.65 µs` / `319.32 µs` (**0.519×**) | `226.99 µs` / `571.11 µs` (**0.397×**) | `168.72 µs` / `338.70 µs` (**0.498×**) |
+| `grpc.c8.nextaddress` | `987.62 µs` / `1.52 ms` (**0.650×**) | `1.10 ms` / `2.41 ms` (**0.457×**) | `124.99 µs` / `197.98 µs` (**0.631×**) |
 
 ## 7. Owner sign-off checklist (for formal Phase 12 / Milestone M7 closure)
 
-On explicit owner approval (after the quiet `machine d1` run of record,
-optional live Decrediton GUI check, and passing 15/15 4-platform CI run):
+On explicit owner approval (after optional live Decrediton GUI check and
+passing 15/15 4-platform CI run):
 
-1. Record the quiet `machine d1` `grpc.*` run of record in
-   [bench-ledger.md](bench-ledger.md) and [ADR-0014](adr/0014-performance.md).
-2. Promote `purse-walletrpc` and `purse-grpc` from `ported` to `pinned` in
+1. Promote `purse-walletrpc` and `purse-grpc` from `ported` to `pinned` in
    [PARITY.md](PARITY.md) and [README.md](../README.md).
-3. Mark Phase 12 (Milestone M7) formally **closed** in `PHASE12-EXIT.md`,
+2. Mark Phase 12 (Milestone M7) formally **closed** in `PHASE12-EXIT.md`,
    `PARITY.md`, and `README.md`, citing the passing 15/15 4-platform CI run ID
    and commit hash.
 

@@ -1,0 +1,30 @@
+[package]
+name = "purse-mixclient"
+description = "StakeShuffle CoinShuffle++/DiceMix Light mixing client for dcr-purse (dcrd/mixing v0.7.5 mixclient + keyagreement)"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+dcroxide-chaincfg.workspace = true
+dcroxide-chainhash.workspace = true
+dcroxide-crypto.workspace = true
+dcroxide-dcrec.workspace = true
+dcroxide-mixing.workspace = true
+dcroxide-txscript.workspace = true
+dcroxide-wire.workspace = true
+k256.workspace = true
+purse-ctx.workspace = true
+purse-dcrutil.workspace = true
+sntrup4591761.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+purse-testutil.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

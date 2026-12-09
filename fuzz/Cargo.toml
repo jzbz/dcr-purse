@@ -29,6 +29,7 @@ dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c12
 libfuzzer-sys = "0.4"
 prost = "0.14.6"
 purse-boltread = { path = "../crates/purse-boltread" }
+purse-config = { path = "../crates/purse-config" }
 purse-dcrutil = { path = "../crates/purse-dcrutil" }
 purse-errors = { path = "../crates/purse-errors" }
 purse-hdkeychain = { path = "../crates/purse-hdkeychain" }
@@ -42,6 +43,7 @@ purse-store = { path = "../crates/purse-store" }
 purse-txauthor = { path = "../crates/purse-txauthor" }
 purse-txrules = { path = "../crates/purse-txrules" }
 purse-udb = { path = "../crates/purse-udb" }
+purse-vsp = { path = "../crates/purse-vsp" }
 # The wallet_verify_message target: message verification.
 purse-wallet = { path = "../crates/purse-wallet" }
 purse-walletrpc = { path = "../crates/purse-walletrpc" }
@@ -169,6 +171,20 @@ bench = false
 [[bin]]
 name = "grpc_proto"
 path = "fuzz_targets/grpc_proto.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vsp_parse"
+path = "fuzz_targets/vsp_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_parse"
+path = "fuzz_targets/config_parse.rs"
 test = false
 doc = false
 bench = false

@@ -3,11 +3,15 @@
 // the LICENSE file.
 
 //! Standalone offline maintenance utilities for `dcr-purse` (brief §5,
-//! ADR-0018 Decision item 5, Phase 8 OQ9 (a)).
+//! ADR-0018 Decision item 5, Spec 22 §5.9 & §5.11):
 //!
-//! Currently ships `purse-backup` (`verify <file>` and `restore <file>`).
-//! Spec 22's `treasurykey` and `repaircfilters` subtools join this crate in
-//! Phase 13.
+//! - `purse-backup` (`verify <file>` and `restore <file>`)
+//! - `treasurykey` (secp256k1 Schnorr-typed treasury key generator)
+//! - `repaircfilters` (pre-DCP0005 committed filter batch importer over
+//!   TLS WebSocket JSON-RPC)
+
+pub mod repaircfilters;
+pub mod treasurykey;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Standalone maintenance tools for dcr-purse (purse-backup verify and restore)"
+description = "Standalone maintenance tools for dcr-purse (purse-backup, treasurykey, repaircfilters)"
 
 [lints]
 workspace = true
@@ -19,15 +19,33 @@ path = "src/lib.rs"
 name = "purse-backup"
 path = "src/bin/purse-backup.rs"
 
+[[bin]]
+name = "treasurykey"
+path = "src/bin/treasurykey.rs"
+
+[[bin]]
+name = "repaircfilters"
+path = "src/bin/repaircfilters.rs"
+
 [dependencies]
+dcroxide-chaincfg.workspace = true
+dcroxide-chainhash.workspace = true
+dcroxide-crypto.workspace = true
+dcroxide-dcrec.workspace = true
 purse-config.workspace = true
+purse-ctx.workspace = true
+purse-dcrutil.workspace = true
+purse-prompt.workspace = true
+purse-snacl.workspace = true
 purse-store.workspace = true
 purse-udb.workspace = true
+purse-wsrpc.workspace = true
 redb.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
-dcroxide-chaincfg.workspace = true
-purse-ctx.workspace = true
+purse-jsonrpc.workspace = true
 purse-loader.workspace = true
 purse-wallet.workspace = true
 tempfile = "3"

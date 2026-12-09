@@ -1914,14 +1914,24 @@ name = "purse-tools"
 version = "0.1.0"
 dependencies = [
  "dcroxide-chaincfg",
+ "dcroxide-chainhash",
+ "dcroxide-crypto",
+ "dcroxide-dcrec",
  "purse-config",
  "purse-ctx",
+ "purse-dcrutil",
+ "purse-jsonrpc",
  "purse-loader",
+ "purse-prompt",
+ "purse-snacl",
  "purse-store",
  "purse-udb",
  "purse-wallet",
+ "purse-wsrpc",
  "redb",
+ "serde_json",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]

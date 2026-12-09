@@ -267,6 +267,9 @@ pub struct TestHooks {
     pub before_cm: Option<TestHookFn>,
     /// Optional stage timeout override for fast deterministic tests.
     pub stage_timeout_override: Option<Duration>,
+    /// Optional epoch duration override for deterministic tests so session
+    /// context deadlines cannot collide with a wall-clock 3-minute boundary.
+    pub epoch_override: Option<Duration>,
     /// Skip random peer/publish jitter sleeps in tests.
     pub zero_jitter: bool,
     /// Disable local root solving (`PRFlagCanSolveRoots = 0`) to exercise the
@@ -711,6 +714,10 @@ impl<W: MixWallet> Client<W> {
             .unwrap_or(self.stage_timeout)
     }
 
+    fn effective_epoch(&self) -> Duration {
+        self.hooks().epoch_override.unwrap_or(self.epoch)
+    }
+
     fn log_debug(&self, msg: &str) {
         if let Some(l) = self.logger() {
             l.debug(msg);
@@ -932,7 +939,8 @@ impl<W: MixWallet> Client<W> {
         if hooks.test_tick.is_some() {
             return Ok(());
         }
-        let epoch_secs = self.epoch.as_secs().max(1);
+        let epoch = self.effective_epoch();
+        let epoch_secs = epoch.as_secs().max(1);
         let now_sys = SystemTime::now();
         let now_unix = now_sys
             .duration_since(UNIX_EPOCH)
@@ -953,7 +961,7 @@ impl<W: MixWallet> Client<W> {
         let mut wait = Duration::ZERO;
         if now_sys >= send_before {
             wait = send_after.duration_since(now_sys).unwrap_or(Duration::ZERO);
-            send_before = add_sys(send_before, self.epoch);
+            send_before = add_sys(send_before, epoch);
         }
         let span = send_before
             .duration_since(now_sys)
@@ -966,7 +974,8 @@ impl<W: MixWallet> Client<W> {
     }
 
     fn wait_for_epoch(&self) -> Result<u64, ClientError> {
-        let epoch_secs = self.epoch.as_secs().max(1);
+        let epoch = self.effective_epoch();
+        let epoch_secs = epoch.as_secs().max(1);
         let now_sys = SystemTime::now();
         let now_unix = now_sys
             .duration_since(UNIX_EPOCH)
@@ -1219,7 +1228,8 @@ impl<W: MixWallet> Client<W> {
         epoch_unix: u64,
     ) {
         let stage_timeout = self.effective_stage_timeout();
-        let epoch_secs = self.epoch.as_secs().max(1);
+        let epoch = self.effective_epoch();
+        let epoch_secs = epoch.as_secs().max(1);
         let next_epoch_sys = add_sys(
             UNIX_EPOCH,
             Duration::from_secs(epoch_unix.saturating_add(epoch_secs)),

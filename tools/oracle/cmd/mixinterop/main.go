@@ -41,6 +41,7 @@ type inMsg struct {
 	Mcounts        []uint32 `json:"mcounts,omitempty"`
 	CorruptGoCT    bool     `json:"corrupt_go_ct,omitempty"`
 	StageTimeoutMs int64    `json:"stage_timeout_ms,omitempty"`
+	EpochDurSecs   int64    `json:"epoch_dur_secs,omitempty"`
 	EpochSecs      int64    `json:"epoch_secs,omitempty"`
 	Cmd            string   `json:"cmd,omitempty"`
 	Hex            string   `json:"hex,omitempty"`
@@ -334,6 +335,9 @@ func main() {
 	setUnexportedField(client, "testWaiting", testWaiting)
 	setUnexportedField(client, "testTickC", testTickC)
 	setUnexportedField(client, "stageTimeout", stageTimeout)
+	if start.EpochDurSecs > 0 {
+		setUnexportedField(client, "epoch", time.Duration(start.EpochDurSecs)*time.Second)
+	}
 	setUnexportedField(client, "maxJitter", time.Millisecond)
 	setUnexportedField(client, "peerJitter", time.Millisecond)
 	installTestHooks(client, stageTimeout, start.CorruptGoCT)

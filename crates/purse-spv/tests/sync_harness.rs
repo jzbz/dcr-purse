@@ -805,7 +805,11 @@ fn initial_sync_discovery_rescan_steady_state_and_relay() {
         wait_until(Duration::from_secs(5), || wallet.main_chain_tip().1 == 25),
         "steady-state block 25 not connected"
     );
-    assert!(tip_events.load(Ordering::SeqCst) >= 1);
+    assert!(
+        wait_until(Duration::from_secs(5), || tip_events.load(Ordering::SeqCst)
+            >= 1),
+        "steady-state block 25 did not emit tip_changed notification"
+    );
     assert_eq!(acct0_total(&wallet, 1), Amount(650_000_000));
 
     // Steady-state mempool tx inv -> wallet fetches and records unmined tx.
@@ -1230,10 +1234,9 @@ fn cfilter_watchdog_recovers_after_stall_and_straggler_disconnected() {
     let syncer = fast_syncer(
         Arc::clone(&wallet),
         tmp.path(),
-        // List straggler first so it often wins the initial handshake race
-        // before the honest peer connects (verifying `initial_sync_target_height`
-        // still rises to the honest peer's tip during the startup burst).
-        vec![straggler.addr_string(), peer.addr_string()],
+        // List honest peer first so a slow runner cannot complete a 2-block
+        // initial sync against `straggler` before `peer` finishes its handshake.
+        vec![peer.addr_string(), straggler.addr_string()],
         cfg,
     );
 
@@ -1242,8 +1245,20 @@ fn cfilter_watchdog_recovers_after_stall_and_straggler_disconnected() {
     let c_bg = ctx.clone();
     let run_handle = thread::spawn(move || s_bg.run(&c_bg));
 
-    // Wait long enough for at least one watchdog cycle to fire, then un-stall.
-    thread::sleep(Duration::from_millis(450));
+    // Wait until `peer` has received a stalled cfilter request, then wait past
+    // the 250 ms watchdog so at least one watchdog cycle fires before unstalling.
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            !peer
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .cfilter_requests
+                .is_empty()
+        }),
+        "peer never received initial cfilter request"
+    );
+    thread::sleep(Duration::from_millis(350));
     peer.state
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

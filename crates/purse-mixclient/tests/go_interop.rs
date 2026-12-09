@@ -46,7 +46,23 @@ use purse_testutil::{hex, oracle_bin_or_skip, unhex};
 
 const START_HEIGHT: u32 = 100;
 const MIX_VALUE: i64 = 1 << 20;
-const STAGE_TIMEOUT_MS: u64 = 1200;
+// Gives Go's slower sntrup blame recomputation comfortable headroom before
+// Rust's Run-1 KE deadline on contended CI runners.
+const STAGE_TIMEOUT_MS: u64 = 1500;
+
+// Serialize cross-language Go+Rust interop sessions within this test binary
+// so 6 concurrent 5-peer Go/Rust sessions do not contend for 2-4 CI vCPUs.
+static INTEROP_LOCK: Mutex<()> = Mutex::new(());
+
+/// Choose an epoch duration `d` in `600..=1800` seconds such that `now % d < 120`.
+/// Then `epoch = (now / d) * d` lies in the recent past (`0..119 s` ago, accepted
+/// by mixpool) while `epoch + d` lies at least 8 minutes in the future so Go's
+/// session context deadline can never expire mid-test at a wall-clock boundary.
+fn safe_epoch_dur_secs(now: u64) -> u64 {
+    (600..=1800)
+        .find(|&d| now % d < 120)
+        .expect("safe epoch duration exists")
+}
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -138,6 +154,7 @@ impl GoBridge {
         rust_pool: MixPool<InteropChain>,
         go_mcounts: &[u32],
         corrupt_go_ct: bool,
+        epoch_dur_secs: u64,
         published_txs: Arc<Mutex<HashMap<Hash, MsgTx>>>,
     ) -> Self {
         let mut child = Command::new(bin)
@@ -158,6 +175,7 @@ impl GoBridge {
                 "mcounts": go_mcounts,
                 "corrupt_go_ct": corrupt_go_ct,
                 "stage_timeout_ms": STAGE_TIMEOUT_MS,
+                "epoch_dur_secs": epoch_dur_secs,
             }),
         );
 
@@ -389,6 +407,7 @@ fn run_go_rust_interop(
     expected_rust_ok: usize,
     extra_hooks: impl FnOnce(Sender<()>, Receiver<u64>) -> TestHooks,
 ) -> Option<InteropOutcome> {
+    let _serial = INTEROP_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let bin = oracle_bin_or_skip("mixinterop")?;
 
     let chain = InteropChain {
@@ -397,11 +416,13 @@ fn run_go_rust_interop(
     let rust_pool = MixPool::new(chain);
     let published_txs = Arc::new(Mutex::new(HashMap::new()));
 
+    let epoch_dur_secs = safe_epoch_dur_secs(now_unix_secs());
     let bridge = GoBridge::spawn(
         &bin,
         rust_pool.clone(),
         go_mcounts,
         corrupt_go_ct,
+        epoch_dur_secs,
         Arc::clone(&published_txs),
     );
     let rust_wallet = RustInteropWallet::new(
@@ -412,7 +433,8 @@ fn run_go_rust_interop(
 
     let (rust_wait_tx, rust_wait_rx) = unbounded();
     let (rust_tick_tx, rust_tick_rx) = unbounded();
-    let hooks = extra_hooks(rust_wait_tx, rust_tick_rx);
+    let mut hooks = extra_hooks(rust_wait_tx, rust_tick_rx);
+    hooks.epoch_override = Some(Duration::from_secs(epoch_dur_secs));
 
     let rust_client = Client::new(Arc::clone(&rust_wallet));
     rust_client.set_test_hooks(hooks);
@@ -516,7 +538,7 @@ fn run_go_rust_interop(
 
     // Collect completions from the expected honest Go and Rust peers (and record
     // any blamed peer exits cleanly).
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + Duration::from_secs(90);
     let mut go_tx_hashes = Vec::new();
     let mut rust_tx_hashes = Vec::new();
     let mut go_blamed = 0usize;

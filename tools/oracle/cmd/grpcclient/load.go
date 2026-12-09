@@ -249,7 +249,7 @@ func cmdSlowread(raw json.RawMessage) (any, error) {
 		d.Control = func(network, address string, c syscall.RawConn) error {
 			var serr error
 			err := c.Control(func(fd uintptr) {
-				serr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, a.RcvBuf)
+				serr = setRcvBuf(fd, a.RcvBuf)
 			})
 			if err != nil {
 				return err

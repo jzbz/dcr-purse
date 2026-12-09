@@ -7029,3 +7029,117 @@ fn every_state_of_go_s_reproduced_defects_passes_the_check() {
         },
     );
 }
+
+/// Regression test from Phase 13 mutation testing (OQ4):
+/// - `expiry == tip_height` MUST be pruned (`<=`, not `<`); `expiry == tip_height + 1` MUST stay.
+/// - An unmined SSGen vote targeting a non-tip block MUST be pruned while an
+///   unmined SSGen vote targeting `tip_hash` MUST stay.
+#[test]
+fn prune_unmined_expiry_boundary_and_stale_vote() {
+    let (store, ts, _path) = tx_store("testnet3");
+    let rec = |m: MsgTx| TxRecord::from_msg_tx(m, 0).expect("TxRecord");
+    let hash_of = |h: &BlockHeader| Hash32(h.block_hash().0);
+    store
+        .update(|tx| {
+            let mut g = BlockGenerator::new();
+            let b1 = g.generate(1);
+            let b2 = g.generate(1);
+            insert_main_chain_headers(&ts, tx, &[&b1, &b2]);
+            let h1 = hash_of(&b1);
+            let h2 = hash_of(&b2);
+            let (_, tip_h) = ts.main_chain_tip(tx).expect("tip");
+            assert_eq!(tip_h, 2);
+
+            // Exact boundary: expiry == tip_height (2) must be pruned.
+            let mut exp_eq = paying(&[(Hash([0x21; 32]), 0)], &[500], 1);
+            exp_eq.expiry = 2;
+            let rec_eq = rec(exp_eq);
+            ts.insert_mem_pool_tx(tx, &rec_eq).expect("insert exp_eq");
+
+            // Future expiry: expiry == tip_height + 1 (3) must stay.
+            let mut exp_gt = paying(&[(Hash([0x22; 32]), 0)], &[500], 2);
+            exp_gt.expiry = 3;
+            let rec_gt = rec(exp_gt);
+            ts.insert_mem_pool_tx(tx, &rec_gt).expect("insert exp_gt");
+
+            // Stale vote on b1 (not tip) must be pruned; live vote on b2 (tip) must stay.
+            let make_vote = |ticket_byte: u8, voted_hash: &Hash32, voted_height: u32| {
+                let mut voted = voted_hash.0.to_vec();
+                voted.extend_from_slice(&voted_height.to_le_bytes());
+                let pay = p2pkh(Some(0xbb), u64::from(ticket_byte));
+                rec(MsgTx {
+                    tx_in: vec![
+                        TxIn {
+                            previous_out_point: OutPoint {
+                                hash: Hash::ZERO,
+                                index: u32::MAX,
+                                tree: 0,
+                            },
+                            sequence: u32::MAX,
+                            value_in: 300,
+                            block_height: dcroxide_wire::NULL_BLOCK_HEIGHT,
+                            block_index: dcroxide_wire::NULL_BLOCK_INDEX,
+                            signature_script: vec![0x00, 0x00],
+                        },
+                        TxIn {
+                            previous_out_point: OutPoint {
+                                hash: Hash([ticket_byte; 32]),
+                                index: 0,
+                                tree: 1,
+                            },
+                            sequence: u32::MAX,
+                            value_in: 1000,
+                            ..TxIn::default()
+                        },
+                    ],
+                    tx_out: vec![
+                        TxOut {
+                            value: 0,
+                            version: 0,
+                            pk_script: op_return(&voted),
+                        },
+                        TxOut {
+                            value: 0,
+                            version: 0,
+                            pk_script: op_return(&[1, 0]),
+                        },
+                        TxOut {
+                            value: 1300,
+                            version: 0,
+                            pk_script: pay,
+                        },
+                    ],
+                    ..MsgTx::default()
+                })
+            };
+
+            let stale_vote = make_vote(0x31, &h1, 1);
+            let live_vote = make_vote(0x32, &h2, 2);
+            assert!(dcroxide_stake::is_ssgen(stale_vote.msg_tx()));
+            assert!(dcroxide_stake::is_ssgen(live_vote.msg_tx()));
+            ts.insert_mem_pool_tx(tx, &stale_vote)
+                .expect("insert stale");
+            ts.insert_mem_pool_tx(tx, &live_vote).expect("insert live");
+
+            let removed = ts.prune_unmined(tx, 0).expect("prune_unmined");
+            assert!(
+                removed.contains(rec_eq.hash()),
+                "expiry == tip_height must be pruned"
+            );
+            assert!(
+                !removed.contains(rec_gt.hash()),
+                "expiry == tip_height + 1 must remain"
+            );
+            assert!(
+                removed.contains(stale_vote.hash()),
+                "vote on non-tip block must be pruned"
+            );
+            assert!(
+                !removed.contains(live_vote.hash()),
+                "vote on tip block must remain"
+            );
+            assert_eq!(removed.len(), 2);
+            Ok::<_, purse_store::Error>(())
+        })
+        .expect("commit");
+}

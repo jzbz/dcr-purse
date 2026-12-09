@@ -129,29 +129,33 @@ impl Drop for TempDir {
 
 /// Loopback TCP relay fronting `N` upstream SPV peer endpoints with symmetric
 /// propagation delay (`rtt / 2` per direction via pipelined reader -> delay
-/// channel -> writer threads) and an optional per-peer directional bandwidth
-/// cap (`bw_kbps` KiB/s).
+/// channel -> writer threads), an optional per-peer directional bandwidth
+/// cap (`bw_kbps` KiB/s), and an optional packet-loss arm (`loss_ppm` parts
+/// per million, emulating TCP fast-retransmit head-of-line stalls of
+/// `max(1.5 * RTT, 20 ms)` per 1,460-byte MSS segment).
 pub struct SpvTcpRelay {
     listen_addrs: Vec<SocketAddr>,
     stop: Arc<AtomicBool>,
     handles: Vec<thread::JoinHandle<()>>,
     total_bytes: Arc<AtomicU64>,
     connections: Arc<AtomicU64>,
+    loss_events: Arc<AtomicU64>,
 }
 
 impl SpvTcpRelay {
     /// Starts one loopback relay listener per upstream peer address.
-    pub fn start(upstreams: &[String], rtt_ms: u64, bw_kbps: u64) -> Self {
+    pub fn start(upstreams: &[String], rtt_ms: u64, bw_kbps: u64, loss_ppm: u64) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let total_bytes = Arc::new(AtomicU64::new(0));
         let connections = Arc::new(AtomicU64::new(0));
+        let loss_events = Arc::new(AtomicU64::new(0));
         let one_way = Duration::from_micros(rtt_ms.saturating_mul(500));
         let bytes_per_sec = bw_kbps.saturating_mul(1024);
 
         let mut listen_addrs = Vec::with_capacity(upstreams.len());
         let mut handles = Vec::with_capacity(upstreams.len());
 
-        for upstream in upstreams {
+        for (peer_idx, upstream) in upstreams.iter().enumerate() {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind SpvTcpRelay listener");
             let local_addr = listener.local_addr().expect("relay local_addr");
             listener
@@ -163,6 +167,7 @@ impl SpvTcpRelay {
             let stop_bg = Arc::clone(&stop);
             let bytes_bg = Arc::clone(&total_bytes);
             let conns_bg = Arc::clone(&connections);
+            let loss_bg = Arc::clone(&loss_events);
             let h = thread::Builder::new()
                 .name(format!("spv-relay-{}", local_addr.port()))
                 .spawn(move || {
@@ -172,10 +177,12 @@ impl SpvTcpRelay {
                                 if stop_bg.load(Ordering::Acquire) {
                                     break;
                                 }
-                                conns_bg.fetch_add(1, Ordering::AcqRel);
+                                let conn_id = conns_bg.fetch_add(1, Ordering::AcqRel);
                                 let up = upstream_addr.clone();
                                 let sb = Arc::clone(&stop_bg);
                                 let bb = Arc::clone(&bytes_bg);
+                                let lb = Arc::clone(&loss_bg);
+                                let seed = ((peer_idx as u64) << 32) ^ conn_id ^ 0x5105_5001;
                                 let _ = thread::Builder::new()
                                     .name("spv-relay-conn".to_owned())
                                     .spawn(move || {
@@ -184,8 +191,11 @@ impl SpvTcpRelay {
                                             &up,
                                             one_way,
                                             bytes_per_sec,
+                                            loss_ppm,
+                                            seed,
                                             &sb,
                                             &bb,
+                                            &lb,
                                         );
                                     });
                             }
@@ -206,6 +216,7 @@ impl SpvTcpRelay {
             handles,
             total_bytes,
             connections,
+            loss_events,
         }
     }
 
@@ -227,6 +238,11 @@ impl SpvTcpRelay {
     pub fn connections(&self) -> u64 {
         self.connections.load(Ordering::Acquire)
     }
+
+    /// Total simulated TCP packet-loss recovery events injected.
+    pub fn loss_events(&self) -> u64 {
+        self.loss_events.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for SpvTcpRelay {
@@ -241,13 +257,17 @@ impl Drop for SpvTcpRelay {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn relay_connection(
     client: TcpStream,
     upstream_addr: &str,
     one_way: Duration,
     bytes_per_sec: u64,
+    loss_ppm: u64,
+    seed: u64,
     stop: &Arc<AtomicBool>,
     total_bytes: &Arc<AtomicU64>,
+    loss_events: &Arc<AtomicU64>,
 ) {
     let Ok(upstream) = TcpStream::connect(upstream_addr) else {
         return;
@@ -266,43 +286,86 @@ fn relay_connection(
 
     let sb1 = Arc::clone(stop);
     let bb1 = Arc::clone(total_bytes);
+    let lb1 = Arc::clone(loss_events);
     let t_c2u = thread::spawn(move || {
-        relay_half(c_read, u_write, one_way, bytes_per_sec, &sb1, &bb1);
+        relay_half(
+            c_read,
+            u_write,
+            one_way,
+            bytes_per_sec,
+            loss_ppm,
+            seed ^ 0x1,
+            &sb1,
+            &bb1,
+            &lb1,
+        );
     });
 
     let sb2 = Arc::clone(stop);
     let bb2 = Arc::clone(total_bytes);
+    let lb2 = Arc::clone(loss_events);
     let t_u2c = thread::spawn(move || {
-        relay_half(u_read, c_write, one_way, bytes_per_sec, &sb2, &bb2);
+        relay_half(
+            u_read,
+            c_write,
+            one_way,
+            bytes_per_sec,
+            loss_ppm,
+            seed ^ 0x2,
+            &sb2,
+            &bb2,
+            &lb2,
+        );
     });
 
     let _ = t_c2u.join();
     let _ = t_u2c.join();
 }
 
-/// Pipelined one-way delayed & bandwidth-paced TCP forwarder:
+/// Pipelined one-way delayed, bandwidth-paced, and loss-emulating TCP forwarder:
 /// reader thread timestamps each chunk with `now + one_way`, while writer
-/// thread sleeps until `release_at.max(next_bw_slot)` so pipelined frames
+/// thread sleeps until `release_at.max(next_bw_slot)` (and injects deterministic
+/// seeded TCP fast-retransmit stalls when `loss_ppm > 0`) so pipelined frames
 /// preserve true wire propagation delay without artificial per-packet RTT
 /// serialization.
+#[allow(clippy::too_many_arguments)]
 fn relay_half(
     mut src: TcpStream,
     mut dst: TcpStream,
     one_way: Duration,
     bytes_per_sec: u64,
+    loss_ppm: u64,
+    seed: u64,
     stop: &Arc<AtomicBool>,
     total_bytes: &Arc<AtomicU64>,
+    loss_events: &Arc<AtomicU64>,
 ) {
     let (tx, rx) = unbounded::<(Instant, Vec<u8>)>();
     let sb = Arc::clone(stop);
     let bb = Arc::clone(total_bytes);
+    let lb = Arc::clone(loss_events);
     let writer = thread::spawn(move || {
         let mut next_bw_slot = Instant::now();
+        let mut rng = SplitMix64(seed);
+        let retransmit_delay = one_way.saturating_mul(3).max(Duration::from_millis(20));
         while let Ok((release_at, chunk)) = rx.recv() {
             if sb.load(Ordering::Acquire) {
                 break;
             }
-            let target = if bytes_per_sec > 0 {
+            if loss_ppm > 0 {
+                // One Bernoulli trial per 1,460-byte TCP MSS segment.
+                let segments = chunk.len().div_ceil(1_460).max(1);
+                for _ in 0..segments {
+                    if rng.next_u64() % 1_000_000 < loss_ppm {
+                        lb.fetch_add(1, Ordering::Relaxed);
+                        next_bw_slot = next_bw_slot
+                            .max(Instant::now())
+                            .checked_add(retransmit_delay)
+                            .unwrap_or(next_bw_slot);
+                    }
+                }
+            }
+            let target = if bytes_per_sec > 0 || loss_ppm > 0 {
                 release_at.max(next_bw_slot)
             } else {
                 release_at
@@ -572,12 +635,13 @@ pub struct MockSpvFleet {
     handles: Vec<thread::JoinHandle<()>>,
     rtt_ms: u64,
     bw_kbps: u64,
+    loss_ppm: u64,
 }
 
 impl MockSpvFleet {
     /// Starts 8 protocol-11 mock SPV peer listeners serving `num_blocks` simnet
     /// blocks, optionally wrapped by [`SpvTcpRelay`].
-    pub fn start(smoke: bool, rtt_ms: u64, bw_kbps: u64) -> Self {
+    pub fn start(smoke: bool, rtt_ms: u64, bw_kbps: u64, loss_ppm: u64) -> Self {
         let num_blocks = mock_block_count(smoke);
         let num_txs = mock_tx_count(smoke);
         let chain = Arc::new(MockChain::build(num_blocks, num_txs, default_seed()));
@@ -621,9 +685,9 @@ impl MockSpvFleet {
             handles.push(h);
         }
 
-        let relay = if rtt_ms > 0 || bw_kbps > 0 {
+        let relay = if rtt_ms > 0 || bw_kbps > 0 || loss_ppm > 0 {
             let upstreams: Vec<String> = peer_addrs.iter().map(ToString::to_string).collect();
-            Some(SpvTcpRelay::start(&upstreams, rtt_ms, bw_kbps))
+            Some(SpvTcpRelay::start(&upstreams, rtt_ms, bw_kbps, loss_ppm))
         } else {
             None
         };
@@ -635,6 +699,7 @@ impl MockSpvFleet {
             handles,
             rtt_ms,
             bw_kbps,
+            loss_ppm,
         }
     }
 
@@ -656,6 +721,10 @@ impl MockSpvFleet {
             (
                 "PURSE_BENCH_SPV_BW_KBPS".to_owned(),
                 self.bw_kbps.to_string(),
+            ),
+            (
+                "PURSE_BENCH_SPV_LOSS_PPM".to_owned(),
+                self.loss_ppm.to_string(),
             ),
         ]
     }

@@ -240,6 +240,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --workspace --no-deps --locked
 
+  no-cc:
+    name: pure-Rust build check (no C compiler, dcroxide ADR-0014)
+    runs-on: ubuntu-latest
+    env:
+      CC: /bin/false
+      CXX: /bin/false
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p dcr-purse -p purse-tools --locked
+
   fuzz-smoke:
     name: fuzz smoke (60s per target)
     runs-on: ubuntu-latest

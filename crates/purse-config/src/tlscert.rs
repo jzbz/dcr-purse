@@ -32,7 +32,7 @@ const CERT_VALIDITY_YEARS: i64 = 10;
 const TEN_YEARS_SECS: i64 = 10 * 365 * 24 * 3600;
 
 /// PEM-encoded TLS server certificate and private key pair.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RpcKeyPair {
     /// PEM-encoded `CERTIFICATE`.
     pub cert_pem: Vec<u8>,
@@ -40,9 +40,18 @@ pub struct RpcKeyPair {
     pub key_pem: Vec<u8>,
 }
 
+impl std::fmt::Debug for RpcKeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RpcKeyPair")
+            .field("cert_pem_len", &self.cert_pem.len())
+            .field("key_pem", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Ephemeral client CA and signed client keypair issued for `--issueclientcert`
 /// (`dcrwallet/rpcserver.go:288-308`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IssuedClientCert {
     /// PEM-encoded PKCS#8 `PRIVATE KEY` of the client.
     pub key_pem: Vec<u8>,
@@ -50,6 +59,16 @@ pub struct IssuedClientCert {
     pub cert_pem: Vec<u8>,
     /// PEM-encoded `CERTIFICATE` of the ephemeral CA (added to server trust store).
     pub ca_pem: Vec<u8>,
+}
+
+impl std::fmt::Debug for IssuedClientCert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedClientCert")
+            .field("key_pem", &"<redacted>")
+            .field("cert_pem_len", &self.cert_pem.len())
+            .field("ca_pem_len", &self.ca_pem.len())
+            .finish()
+    }
 }
 
 impl IssuedClientCert {
@@ -423,5 +442,21 @@ mod tests {
             let _verifier = GoClientCertVerifier::from_pem(&issued.ca_pem)
                 .unwrap_or_else(|e| panic!("CA verifier failed for {curve:?}: {e}"));
         }
+    }
+
+    #[test]
+    fn debug_redacts_tls_private_keys() {
+        let issued = issue_ephemeral_client_cert(CurveId::Ed25519).unwrap();
+        let issued_dbg = format!("{issued:?}");
+        assert!(issued_dbg.contains("<redacted>"));
+        assert!(!issued_dbg.contains("BEGIN PRIVATE KEY"));
+
+        let pair = RpcKeyPair {
+            cert_pem: issued.cert_pem,
+            key_pem: issued.key_pem,
+        };
+        let pair_dbg = format!("{pair:?}");
+        assert!(pair_dbg.contains("<redacted>"));
+        assert!(!pair_dbg.contains("BEGIN PRIVATE KEY"));
     }
 }

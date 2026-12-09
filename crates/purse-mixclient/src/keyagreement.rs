@@ -240,7 +240,7 @@ pub struct RevealedKeys {
 /// Both outer vectors have length `mcounts[my_index]` (one row per own message),
 /// and each inner vector has length `mtot = sum(mcounts)` (one entry per global
 /// message slot; the self-slot `(i, own_global_slot(i))` holds empty `Vec`s).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SharedSecrets {
     /// Slot-reservation secrets: `sr_secrets[own_msg][global_msg]` (32 bytes or
     /// empty at self-slot).
@@ -248,6 +248,15 @@ pub struct SharedSecrets {
     /// XOR DC-net pad vectors: `dc_secrets[own_msg][global_msg]` (`mtot` × 20-byte
     /// elements, or empty at self-slot).
     pub dc_secrets: Vec<Vec<Vec<[u8; 20]>>>,
+}
+
+impl fmt::Debug for SharedSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedSecrets")
+            .field("sr_rows", &self.sr_secrets.len())
+            .field("dc_rows", &self.dc_secrets.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for SharedSecrets {
@@ -471,5 +480,23 @@ impl Kx {
             sr_secrets,
             dc_secrets,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_secrets_debug_redacts_material() {
+        let s = SharedSecrets {
+            sr_secrets: vec![vec![vec![0xAB; 32]]],
+            dc_secrets: vec![vec![vec![[0xCD; 20]]]],
+        };
+        let dbg = format!("{s:?}");
+        assert!(dbg.contains("sr_rows: 1"));
+        assert!(dbg.contains("dc_rows: 1"));
+        assert!(!dbg.contains("171")); // 0xAB
+        assert!(!dbg.contains("205")); // 0xCD
     }
 }

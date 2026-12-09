@@ -185,6 +185,12 @@ debug = "line-tables-only"
 panic = "abort"
 overflow-checks = false
 
+# Distribution profile (dcroxide ADR-0014): release binaries with debuginfo
+# stripped for deterministic reproducible release tarballs.
+[profile.dist]
+inherits = "release"
+strip = "debuginfo"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "deny"

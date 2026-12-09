@@ -359,6 +359,14 @@ impl Preset {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(40_000);
+        let reorg_every = std::env::var("PURSE_UDB_REORG_EVERY")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(30);
+        let disapprove_every = std::env::var("PURSE_UDB_DISAPPROVAL_EVERY")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(200);
         Preset {
             accounts: 4,
             blocks,
@@ -369,8 +377,8 @@ impl Preset {
             ticket_rate: 0.08,
             miss_share: 0.01,
             unmined_rate: 0.5,
-            reorg_every: 30,
-            disapprove_every: 200,
+            reorg_every,
+            disapprove_every,
         }
     }
 }
@@ -3310,4 +3318,439 @@ fn hot_paths_against_dcrwallet() {
         let _ = fs::remove_file(dir.join(f));
     }
     eprintln!("{}\n{}", result.notes, result.table);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 13 M3 follow-up (PHASE3-EXIT.md Verdict #5; OQ3):
+//   - Rust bytes-written / write-call / fsync accounting via CountedBackend
+//   - Active PruneUnmined removing expired unmined transactions
+//   - Concurrent read throughput with >4 reader threads (8 threads default)
+
+#[derive(Debug)]
+struct Counting {
+    inner: redb::backends::FileBackend,
+    bytes: std::sync::atomic::AtomicU64,
+    writes: std::sync::atomic::AtomicU64,
+    syncs: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Debug, Clone)]
+struct Counted(std::sync::Arc<Counting>);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct IoCounts {
+    bytes: u64,
+    writes: u64,
+    syncs: u64,
+}
+
+impl Counting {
+    fn io(&self) -> IoCounts {
+        use std::sync::atomic::Ordering::Relaxed;
+        IoCounts {
+            bytes: self.bytes.load(Relaxed),
+            writes: self.writes.load(Relaxed),
+            syncs: self.syncs.load(Relaxed),
+        }
+    }
+}
+
+impl IoCounts {
+    fn since(self, before: IoCounts) -> IoCounts {
+        IoCounts {
+            bytes: self.bytes - before.bytes,
+            writes: self.writes - before.writes,
+            syncs: self.syncs - before.syncs,
+        }
+    }
+}
+
+impl redb::StorageBackend for Counted {
+    fn len(&self) -> Result<u64, redb::BackendError> {
+        self.0.inner.len()
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
+        self.0.inner.read(offset, out)
+    }
+
+    fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
+        self.0.inner.set_len(len)
+    }
+
+    fn sync_data(&self) -> Result<(), redb::BackendError> {
+        self.0
+            .syncs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.inner.sync_data()
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.0.writes.fetch_add(1, Relaxed);
+        self.0.bytes.fetch_add(data.len() as u64, Relaxed);
+        self.0.inner.write(offset, data)
+    }
+
+    fn close(&self) -> Result<(), redb::BackendError> {
+        self.0.inner.close()
+    }
+}
+
+fn create_counted_rust(
+    path: &Path,
+    w: &Workload,
+    chain: &ChainParams,
+) -> (RustWallet, std::sync::Arc<Counting>, IoCounts) {
+    let _ = fs::remove_file(path);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .expect("create counted store file");
+    let c = std::sync::Arc::new(Counting {
+        inner: redb::backends::FileBackend::new(file),
+        bytes: std::sync::atomic::AtomicU64::new(0),
+        writes: std::sync::atomic::AtomicU64::new(0),
+        syncs: std::sync::atomic::AtomicU64::new(0),
+    });
+    let store = purse_store::OpenOptions::new()
+        .create_on_backend(Counted(c.clone()), |_| Ok(()))
+        .expect("create counted store");
+    must(
+        purse_udb::initialize(
+            &store,
+            chain,
+            &w.seed,
+            PUB_PASS,
+            PRIV_PASS,
+            &mut OsRandom,
+            &Limits::DEFAULT,
+        ),
+        "initialize",
+    );
+    let mgr = open_manager(&store, chain);
+    store
+        .update(|tx| {
+            mgr.unlock(PRIV_PASS).expect("unlock");
+            for a in 1..w.accounts {
+                let created = mgr
+                    .new_account(tx, format!("acct-{a}").as_bytes())
+                    .expect("new account");
+                assert_eq!(created, a);
+            }
+            for r in &w.ranges {
+                if !r.hashes.is_empty() {
+                    let last = u32::try_from(r.hashes.len() - 1).expect("child index");
+                    mgr.sync_account_to_addr_index(tx, r.account, last, r.branch)
+                        .expect("sync range");
+                }
+            }
+            Ok::<_, StoreError>(())
+        })
+        .expect("setup commit");
+    let setup_io = c.io();
+    let rw = RustWallet {
+        store,
+        mgr,
+        ts: TxStore::new(chain).expect("txstore"),
+        chain: *chain,
+    };
+    (rw, c, setup_io)
+}
+
+#[derive(Debug)]
+struct M3FollowupSummary {
+    setup_io: IoCounts,
+    sync_io: IoCounts,
+    tip_io: IoCounts,
+    prune_io: IoCounts,
+    pruned_count: usize,
+    prune_ns: f64,
+    reader_threads: usize,
+    reader_iters_per_thread: usize,
+    concurrent_wall_ns: f64,
+    concurrent_ops_per_sec: f64,
+}
+
+fn run_m3_followup(
+    dir: &Path,
+    preset: &Preset,
+    expiring_sends: usize,
+    reader_threads: usize,
+    reader_iters: usize,
+) -> M3FollowupSummary {
+    let chain = ChainParams::by_name("simnet").expect("simnet");
+    let w = generate(preset, &chain);
+    let db_path = dir.join("m3-followup.redb");
+    let (rw, c, setup_io) = create_counted_rust(&db_path, &w, &chain);
+
+    let b_sync = c.io();
+    let _ = rust_ingest(&rw, &w.sync);
+    let sync_io = c.io().since(b_sync);
+
+    let b_tip = c.io();
+    let _ = rust_ingest(&rw, &w.tip);
+    let tip_io = c.io().since(b_tip);
+
+    // Build expiring unmined transactions spending distinct confirmed unspent
+    // outputs so PruneUnmined actively removes them once the next block connects
+    // past their Expiry height.
+    let (tip_hash, tip_height, spendable) = {
+        let mut rtx = rw.store.read().expect("read tip and utxos");
+        let (h, height) = must(rw.ts.main_chain_tip(&mut rtx), "tip");
+        let utxos = must(rw.ts.unspent_outputs(&mut rtx), "utxos");
+        let mut usable = Vec::new();
+        for u in utxos {
+            if u.block.block.height > 0 && !u.from_coinbase && u.amount > 100_000 {
+                usable.push(u);
+            }
+        }
+        (h, height, usable)
+    };
+
+    let target_expiry = u32::try_from(tip_height + 1).expect("expiry height");
+    let count = expiring_sends.min(spendable.len());
+    assert!(
+        count > 0,
+        "need at least one spendable confirmed UTXO for PruneUnmined test"
+    );
+
+    // Insert the expiring unmined sends (expiry == next block height).
+    rw.store
+        .update(|tx| {
+            for u in spendable.iter().take(count) {
+                let mut msg = MsgTx {
+                    version: 1,
+                    expiry: target_expiry,
+                    ..MsgTx::default()
+                };
+                msg.tx_in.push(TxIn {
+                    previous_out_point: OutPoint {
+                        hash: u.outpoint.hash,
+                        index: u.outpoint.index,
+                        tree: u.outpoint.tree,
+                    },
+                    sequence: u32::MAX,
+                    value_in: u.amount,
+                    block_height: u32::try_from(u.block.block.height).expect("u height"),
+                    block_index: 0,
+                    signature_script: vec![0x00; 107],
+                });
+                msg.tx_out.push(TxOut {
+                    value: u.amount - 10_000,
+                    version: 0,
+                    pk_script: u.pk_script.clone(),
+                });
+                let rec = must(TxRecord::from_msg_tx(msg, RECEIVED), "expiring rec");
+                process_tx(tx, &rw, &rec, None);
+            }
+            Ok::<_, StoreError>(())
+        })
+        .expect("insert expiring unmined");
+
+    // Advance one empty block to `tip_height + 1` and measure active PruneUnmined.
+    let next_height = u32::try_from(tip_height + 1).expect("next height");
+    let mut next_hd = simnet_genesis();
+    next_hd.prev_block = dcroxide_chainhash::Hash(tip_hash.0);
+    next_hd.height = next_height;
+    next_hd.timestamp = 1_700_000_000u32.wrapping_add(next_height.wrapping_mul(60));
+    next_hd.sbits = 20 * 100_000_000;
+    next_hd.vote_bits = 1;
+    let next_hash = Hash32(next_hd.block_hash().0);
+    let next_header = HeaderBytes(next_hd.serialize());
+    let empty_filter = FilterV2::from_bytes(blockcf2::B, blockcf2::M, &[]).expect("empty filter");
+
+    let b_prune = c.io();
+    let t_prune = Instant::now();
+    let mut pruned_count = 0usize;
+    rw.store
+        .update(|tx| {
+            must(
+                rw.ts
+                    .extend_main_chain(tx, &next_header, &next_hash, Some(empty_filter.bytes())),
+                "extend for prune",
+            );
+            must(
+                rw.ts.update_processed_txs_block_marker(tx, &next_hash),
+                "marker",
+            );
+            match rw.ts.prune_unmined(tx, 0) {
+                Ok(removed) => pruned_count = removed.len(),
+                Err(e) => panic!("PruneUnmined: {}", e.error),
+            }
+            Ok::<_, StoreError>(())
+        })
+        .expect("prune commit");
+    let prune_ns = ns(t_prune.elapsed());
+    let prune_io = c.io().since(b_prune);
+    assert!(
+        pruned_count >= count,
+        "expected PruneUnmined to remove at least {count} expired sends, got {pruned_count}"
+    );
+
+    // Concurrent >4-thread read benchmark (8 reader threads default) running
+    // account_balance, account_balances, range_transactions, and unspent_tickets
+    // in parallel against the same Store.
+    let shared = std::sync::Arc::new(rw);
+    let expected_digest = {
+        let mut h = Sha256::new();
+        let mut rtx = shared.store.read().expect("ref read");
+        let bals = must(shared.ts.account_balances(&mut rtx, 1), "ref balances");
+        for b in &bals {
+            h.update(b.account.to_le_bytes());
+            h.update(b.total.to_le_bytes());
+            h.update(b.spendable.to_le_bytes());
+        }
+        let tickets = must(
+            shared
+                .ts
+                .unspent_tickets(&mut rtx, next_height as i32, true),
+            "ref tickets",
+        );
+        h.update((tickets.len() as u64).to_le_bytes());
+        h.finalize()
+    };
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(reader_threads));
+    let t_conc = Instant::now();
+    let handles: Vec<_> = (0..reader_threads)
+        .map(|tid| {
+            let rw = std::sync::Arc::clone(&shared);
+            let bar = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                bar.wait();
+                for iter in 0..reader_iters {
+                    let mut h = Sha256::new();
+                    let mut rtx = rw.store.read().expect("reader read");
+                    let bals = must(rw.ts.account_balances(&mut rtx, 1), "balances");
+                    for b in &bals {
+                        h.update(b.account.to_le_bytes());
+                        h.update(b.total.to_le_bytes());
+                        h.update(b.spendable.to_le_bytes());
+                    }
+                    let _ = must(rw.ts.account_balance(&mut rtx, 0, 1), "acct 0");
+                    let tickets = must(
+                        rw.ts.unspent_tickets(&mut rtx, next_height as i32, true),
+                        "tickets",
+                    );
+                    h.update((tickets.len() as u64).to_le_bytes());
+                    let start_h = (next_height as i32).saturating_sub(25);
+                    must(
+                        rw.ts
+                            .range_transactions(&mut rtx, start_h, next_height as i32, |batch| {
+                                Ok(batch.is_empty())
+                            }),
+                        "range",
+                    );
+                    assert_eq!(
+                        h.finalize(),
+                        expected_digest,
+                        "thread {tid} iter {iter} observed inconsistent snapshot"
+                    );
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("reader thread");
+    }
+    let concurrent_wall_ns = ns(t_conc.elapsed());
+    let total_ops = (reader_threads * reader_iters * 4) as f64;
+    let concurrent_ops_per_sec = total_ops / (concurrent_wall_ns / 1e9);
+
+    let rw = std::sync::Arc::try_unwrap(shared).ok().expect("sole owner");
+    rw.store.close().expect("close");
+    M3FollowupSummary {
+        setup_io,
+        sync_io,
+        tip_io,
+        prune_io,
+        pruned_count,
+        prune_ns,
+        reader_threads,
+        reader_iters_per_thread: reader_iters,
+        concurrent_wall_ns,
+        concurrent_ops_per_sec,
+    }
+}
+
+/// Fast CI smoke for Phase 13 M3 follow-ups (OQ3 / PHASE3-EXIT.md Verdict #5):
+/// Rust bytes-written accounting, active `PruneUnmined` pruning expired unmined
+/// sends, and 8 concurrent reader threads (`>4 threads`).
+#[test]
+fn m3_followup_prune_bytes_and_8_readers_smoke() {
+    let dir = scratch("m3-followup-smoke");
+    let s = run_m3_followup(&dir, &Preset::small(), 6, 8, 5);
+    assert!(s.setup_io.bytes > 0 && s.setup_io.syncs > 0);
+    assert!(s.sync_io.bytes > 0 && s.sync_io.syncs > 0);
+    assert!(s.tip_io.bytes > 0 && s.tip_io.syncs > 0);
+    assert!(s.prune_io.bytes > 0 && s.prune_io.syncs > 0);
+    assert!(s.pruned_count >= 6);
+    assert!(s.concurrent_ops_per_sec > 0.0);
+    eprintln!(
+        "m3-followup smoke: pruned={} prune={} setup={}B/{}syncs sync={}B/{}syncs tip={}B/{}syncs prune_io={}B/{}syncs readers={}x{} ({:.0} ops/s)",
+        s.pruned_count,
+        human(s.prune_ns),
+        s.setup_io.bytes,
+        s.setup_io.syncs,
+        s.sync_io.bytes,
+        s.sync_io.syncs,
+        s.tip_io.bytes,
+        s.tip_io.syncs,
+        s.prune_io.bytes,
+        s.prune_io.syncs,
+        s.reader_threads,
+        s.reader_iters_per_thread,
+        s.concurrent_ops_per_sec,
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Full Phase 13 M3 follow-up measurement (for dedicated quiet machine runs):
+/// Rust bytes/writes/syncs across the full M3 workload, active `PruneUnmined`
+/// removing 32 expired unmined sends, and 8 concurrent reader threads.
+#[test]
+#[ignore = "a measurement: release build, PURSE_STORE_BENCH_DIR, pinned, minutes"]
+fn m3_followup_measure() {
+    let base = PathBuf::from(
+        std::env::var_os("PURSE_STORE_BENCH_DIR")
+            .expect("set PURSE_STORE_BENCH_DIR to a directory outside the repository"),
+    );
+    let dir = base.join(format!("m3-followup-{}", unix_now()));
+    fs::create_dir_all(&dir).expect("create followup dir");
+    let threads = std::env::var("PURSE_UDB_READER_THREADS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8);
+    let s = run_m3_followup(&dir, &Preset::measure(), 32, threads, 50);
+    let report = format!(
+        "setup_io:   bytes={} writes={} syncs={}\n\
+         sync_io:    bytes={} writes={} syncs={}\n\
+         tip_io:     bytes={} writes={} syncs={}\n\
+         prune_io:   bytes={} writes={} syncs={} pruned={} time={}\n\
+         readers:    threads={} iters={} wall={} ops_per_sec={:.1}\n",
+        s.setup_io.bytes,
+        s.setup_io.writes,
+        s.setup_io.syncs,
+        s.sync_io.bytes,
+        s.sync_io.writes,
+        s.sync_io.syncs,
+        s.tip_io.bytes,
+        s.tip_io.writes,
+        s.tip_io.syncs,
+        s.prune_io.bytes,
+        s.prune_io.writes,
+        s.prune_io.syncs,
+        s.pruned_count,
+        human(s.prune_ns),
+        s.reader_threads,
+        s.reader_iters_per_thread,
+        human(s.concurrent_wall_ns),
+        s.concurrent_ops_per_sec,
+    );
+    fs::write(dir.join("m3-followup.txt"), &report).expect("write report");
+    let _ = fs::remove_file(dir.join("m3-followup.redb"));
+    eprintln!("{report}");
 }

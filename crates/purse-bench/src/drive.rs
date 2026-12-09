@@ -191,13 +191,17 @@ pub fn drive(opts: &DriveOptions) -> Result<Outcome, String> {
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
+    let spv_loss_ppm = std::env::var("PURSE_BENCH_SPV_LOSS_PPM")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
     let spv_network =
         std::env::var("PURSE_BENCH_SPV_NETWORK").unwrap_or_else(|_| "simnet".to_owned());
     let (mock_spv, external_spv_relay) = if spv_selected {
         if let Ok(peers_raw) = std::env::var("PURSE_BENCH_SPV_PEERS")
             && !peers_raw.trim().is_empty()
         {
-            if spv_rtt_ms > 0 || spv_bw_kbps > 0 {
+            if spv_rtt_ms > 0 || spv_bw_kbps > 0 || spv_loss_ppm > 0 {
                 let upstreams: Vec<String> = peers_raw
                     .split(',')
                     .map(str::trim)
@@ -210,6 +214,7 @@ pub fn drive(opts: &DriveOptions) -> Result<Outcome, String> {
                         &upstreams,
                         spv_rtt_ms,
                         spv_bw_kbps,
+                        spv_loss_ppm,
                     )),
                 )
             } else {
@@ -223,6 +228,7 @@ pub fn drive(opts: &DriveOptions) -> Result<Outcome, String> {
                     opts.cfg.smoke,
                     spv_rtt_ms,
                     spv_bw_kbps,
+                    spv_loss_ppm,
                 )),
                 None,
             )

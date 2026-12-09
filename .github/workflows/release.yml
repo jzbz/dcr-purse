@@ -1,0 +1,132 @@
+name: Release
+
+# Release engineering workflow (dcroxide ADR-0014; offline two-signature model):
+#
+# 1. Owner signs and pushes a `v*` tag on a verified commit SHA (`git tag -s`).
+#    This workflow NEVER creates tags and NEVER publishes releases.
+# 2. Two independent jobs (`build-a`, `build-b`) build Tier 1 x86_64 Linux
+#    (`--profile dist --locked`) from different checkout paths with no cache
+#    restored and `CC=/bin/false CXX=/bin/false` (pure-Rust rule).
+# 3. `verify-and-draft` asserts byte-for-byte SHA-256 identity between `build-a`
+#    and `build-b`. On `v*` tag pushes it creates a DRAFT pre-release with the
+#    verified tarball, one `SHA256SUMS` file, and GitHub build-provenance
+#    attestation. On `workflow_dispatch` it runs the full double-build check
+#    without touching GitHub Releases.
+# 4. Owner independently rebuilds off GitHub with `tools/repro-build.sh`,
+#    verifies exact `SHA256SUMS` match, signs `SHA256SUMS` offline
+#    (`gpg --detach-sign --armor SHA256SUMS`), uploads `SHA256SUMS.asc`
+#    (no `--clobber`), verifies as a stranger, and publishes on go-ahead.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Dry-run label for reproducible double-build check (never creates a release)"
+        type: string
+        default: "dryrun"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-a:
+    name: dist build A (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: build-alpha
+      - run: rustup toolchain install
+        working-directory: build-alpha
+      - run: rustup target add x86_64-unknown-linux-gnu
+        working-directory: build-alpha
+      - name: Build deterministic release tarball (path A)
+        env:
+          BUILD_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          chmod +x build-alpha/tools/repro-build.sh
+          build-alpha/tools/repro-build.sh "$BUILD_TAG" "$RUNNER_TEMP/dist-a"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-a
+          path: ${{ runner.temp }}/dist-a/*.tar.gz
+          if-no-files-found: error
+
+  build-b:
+    name: dist build B (x86_64-unknown-linux-gnu, distinct path)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: nested/build-beta
+      - run: rustup toolchain install
+        working-directory: nested/build-beta
+      - run: rustup target add x86_64-unknown-linux-gnu
+        working-directory: nested/build-beta
+      - name: Build deterministic release tarball (path B)
+        env:
+          BUILD_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          chmod +x nested/build-beta/tools/repro-build.sh
+          nested/build-beta/tools/repro-build.sh "$BUILD_TAG" "$RUNNER_TEMP/dist-b"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-b
+          path: ${{ runner.temp }}/dist-b/*.tar.gz
+          if-no-files-found: error
+
+  verify-and-draft:
+    name: verify reproducibility and draft release
+    needs: [build-a, build-b]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-a
+          path: dist-a
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-b
+          path: dist-b
+
+      - name: Assert byte-for-byte identity between build A and build B
+        run: |
+          set -euo pipefail
+          (cd dist-a && sha256sum *.tar.gz) > sums-a.txt
+          (cd dist-b && sha256sum *.tar.gz) > sums-b.txt
+          cat sums-a.txt
+          diff -u sums-a.txt sums-b.txt
+          cp sums-a.txt SHA256SUMS
+
+      - name: Attest build provenance
+        if: github.ref_type == 'tag'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist-a/*.tar.gz"
+
+      - name: Create draft pre-release with archive and SHA256SUMS
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --draft \
+            --prerelease \
+            --title "dcr-purse $TAG" \
+            --notes "Draft pre-release for $TAG. Awaiting off-GitHub reproducible rebuild and offline maintainer PGP signature over SHA256SUMS." \
+            dist-a/*.tar.gz \
+            SHA256SUMS

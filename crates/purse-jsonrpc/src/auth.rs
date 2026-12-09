@@ -11,9 +11,10 @@ use dcroxide_gotls::{
     ClientCaPool, GoClientCertVerifier, GoServerConfigs, GoServerOptions, KeyPair,
 };
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 /// Authentication mode configured for the JSON-RPC server.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum AuthConfig {
     /// HTTP Basic authentication with username and password.
     Basic {
@@ -28,6 +29,20 @@ pub enum AuthConfig {
     /// Authentication disabled (only when explicitly configured with empty
     /// credentials and non-`clientcert` mode, matching Go `s.authsha == nil`).
     None,
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Basic { username, .. } => f
+                .debug_struct("Basic")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+            Self::ClientCert => f.write_str("ClientCert"),
+            Self::None => f.write_str("None"),
+        }
+    }
 }
 
 /// TLS configuration for the JSON-RPC server.
@@ -135,9 +150,17 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 
 /// Precomputed SHA-256 authenticator for HTTP Basic and WebSocket
 /// `authenticate` checks.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct BasicAuthenticator {
     auth_sha: Option<[u8; 32]>,
+}
+
+impl std::fmt::Debug for BasicAuthenticator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BasicAuthenticator")
+            .field("enabled", &self.auth_sha.is_some())
+            .finish()
+    }
 }
 
 impl BasicAuthenticator {
@@ -158,8 +181,9 @@ impl BasicAuthenticator {
             }
             AuthConfig::Basic { username, password } => {
                 if !username.is_empty() && !password.is_empty() {
-                    let hdr = http_basic_auth(username, password);
+                    let mut hdr = http_basic_auth(username, password);
                     let digest: [u8; 32] = Sha256::digest(hdr.as_bytes()).into();
+                    hdr.zeroize();
                     Ok(Self {
                         auth_sha: Some(digest),
                     })
@@ -199,8 +223,30 @@ impl BasicAuthenticator {
         let Some(expected) = &self.auth_sha else {
             return false;
         };
-        let hdr = http_basic_auth(username, passphrase);
+        let mut hdr = http_basic_auth(username, passphrase);
         let actual: [u8; 32] = Sha256::digest(hdr.as_bytes()).into();
+        hdr.zeroize();
         ct_eq_32(&actual, expected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_rpc_password_and_digest() {
+        let cfg = AuthConfig::Basic {
+            username: "rpcuser".to_string(),
+            password: "super-secret-rpc-password".to_string(),
+        };
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(!cfg_dbg.contains("super-secret-rpc-password"));
+        assert!(cfg_dbg.contains("<redacted>"));
+
+        let auth = BasicAuthenticator::new(&cfg, true).expect("build auth");
+        let auth_dbg = format!("{auth:?}");
+        assert!(auth_dbg.contains("enabled: true"));
+        assert!(!auth_dbg.contains("auth_sha"));
     }
 }

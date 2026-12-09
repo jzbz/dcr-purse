@@ -1,20 +1,28 @@
 name: Nightly
 
-# Nightly crash-consistency differential (ADR-0002 open item 3, decided
-# 2026-11-29): rewrites generated operation scripts across all six udb
-# families (addrmgr, txstore, txstore_credits, txstore_cms, txstore_select,
-# aux) and all four networks to insert `rt.reopen` after every top-level
-# write, comparing every operation record and both masked and unmasked
-# logical exports against Go's oprunner.
+# Scheduled hardening suite (Phase 13 OQ2 (a), brief §6 Phase 13, ADR-0002 item 3,
+# ADR-0018):
+# 1. `reopen-after-every-write`: crash-consistency differential rewriting generated
+#    operation scripts across all six udb families and all four networks to insert
+#    `rt.reopen` after every top-level write against Go's oprunner.
+# 2. `restore-differential`: standing Layer 6 restore-from-seed differential across
+#    `purse-rpcsync` and `purse-spv` against pinned Go `dcrwallet 54b85b33`.
+# 3. `schema-backup-restore`: standing ADR-0018 released-schema upgrade and
+#    `purse-backup` verify/restore verification across Linux, macOS, and Windows.
+# 4. `fuzz-soak`: extended ASan libFuzzer soak across all 20 Layer 5 fuzz targets.
 on:
   schedule:
     - cron: "0 4 * * *"
   workflow_dispatch:
     inputs:
       scripts:
-        description: "Number of generated scripts to run across the 6 families (1 to 200; default 24)"
+        description: "Number of generated scripts for rt.reopen (1 to 200; default 24)"
         type: string
         default: "24"
+      fuzz_seconds:
+        description: "Seconds per fuzz target in extended soak (30 to 600; default 180)"
+        type: string
+        default: "180"
 
 env:
   CARGO_TERM_COLOR: always
@@ -45,3 +53,61 @@ jobs:
           cache-dependency-path: tools/oracle/go.sum
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p purse-udb --test oracle --locked -- --ignored --exact nightly_reopen_after_every_write_matches_go --nocapture
+
+  restore-differential:
+    name: Layer 6 restore-from-seed differential (RPC + SPV)
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: tools/oracle/go.sum
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p purse-wallet --test p6_oracle --test p6_rescan_discovery --test p8_exit_scenarios_oracle --locked --no-fail-fast
+      - run: cargo test -p purse-rpcsync -p purse-spv --locked --no-fail-fast
+
+  schema-backup-restore:
+    name: released schema upgrade + backup/restore (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p purse-store --test migration --locked -- every_released_schema_fixture_opens_and_upgrades_to_current --exact --nocapture
+      - run: cargo test -p purse-tools --locked --no-fail-fast
+
+  fuzz-soak:
+    name: extended ASan fuzz soak (all 20 Layer 5 targets)
+    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+      FUZZ_SECONDS: ${{ github.event_name == 'workflow_dispatch' && (inputs.fuzz_seconds || '180') || '180' }}
+    steps:
+      - name: Check fuzz_seconds input
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          export LC_ALL=C
+          if ! [[ $FUZZ_SECONDS =~ ^[1-9][0-9]*$ ]] || [ "$FUZZ_SECONDS" -lt 30 ] || [ "$FUZZ_SECONDS" -gt 600 ]; then
+            echo "::error::fuzz_seconds must be between 30 and 600"
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install cargo-fuzz --locked
+      - name: Run all 20 fuzz targets
+        run: |
+          set -euo pipefail
+          for target in $(cargo fuzz list --fuzz-dir fuzz); do
+            mode=""
+            case "$target" in store_open|backup_verify) mode="-O" ;; esac
+            cargo fuzz run $mode --fuzz-dir fuzz "$target" -- \
+              -max_total_time="$FUZZ_SECONDS" -timeout=20 -rss_limit_mb=2048 -max_len=4096
+          done

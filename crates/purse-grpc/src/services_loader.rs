@@ -40,11 +40,11 @@ const INSECURE_PUB_PASSPHRASE: &[u8] = b"public";
 /// Minimum age for `CreateWalletRequest.birth_time` (24 hours, spec 20 §5.5.2).
 const MIN_BIRTH_TIME_AGE_SECS: i64 = 24 * 60 * 60;
 
-fn effective_pub_passphrase(raw: Vec<u8>) -> Vec<u8> {
+fn effective_pub_passphrase(raw: Vec<u8>) -> Zeroizing<Vec<u8>> {
     if raw.is_empty() {
-        INSECURE_PUB_PASSPHRASE.to_vec()
+        Zeroizing::new(INSECURE_PUB_PASSPHRASE.to_vec())
     } else {
-        raw
+        Zeroizing::new(raw)
     }
 }
 

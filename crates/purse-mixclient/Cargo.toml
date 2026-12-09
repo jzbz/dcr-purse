@@ -9,6 +9,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+crossbeam-channel.workspace = true
 dcroxide-chaincfg.workspace = true
 dcroxide-chainhash.workspace = true
 dcroxide-crypto.workspace = true
@@ -16,9 +17,12 @@ dcroxide-dcrec.workspace = true
 dcroxide-mixing.workspace = true
 dcroxide-txscript.workspace = true
 dcroxide-wire.workspace = true
+getrandom = "0.4"
 k256.workspace = true
 purse-ctx.workspace = true
 purse-dcrutil.workspace = true
+purse-logging.workspace = true
+purse-mixsolver.workspace = true
 sntrup4591761.workspace = true
 zeroize.workspace = true
 

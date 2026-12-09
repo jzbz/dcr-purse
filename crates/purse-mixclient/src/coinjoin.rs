@@ -8,8 +8,9 @@
 //! (`dcrd/mixing@v0.7.5/mixclient/coinjoin.go`, `client.go:2263-2288,2585-2606`,
 //! Spec 12 §4.7, §5.8, §5.9.4).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use dcroxide_chainhash::Hash;
 use dcroxide_dcrec::secp256k1::PrivateKey;
@@ -316,10 +317,94 @@ pub fn validate_merged_coinjoin(tx: &MsgTx, prs: &[MsgMixPairReq]) -> Result<(),
     Ok(())
 }
 
+/// Validate every input of a merged coinjoin transaction against the P2PKH
+/// public keys declared in `prs`, collecting **all** failing contributor
+/// identities in `prs` order (`mixclient/client.go:2260-2340`, Spec 12 §5.8.5).
+///
+/// Returns an empty `Vec` when every input passes script validation.
+#[must_use]
+pub fn validate_merged_coinjoin_all_blamed(tx: &MsgTx, prs: &[MsgMixPairReq]) -> Vec<[u8; 33]> {
+    let mut utxo_info: HashMap<OutPointKey, UtxoInfo> = HashMap::new();
+    for pr in prs {
+        for u in &pr.utxos {
+            let h160 = stdaddr::hash160(&u.pub_key);
+            utxo_info.insert(
+                (u.out_point.hash, u.out_point.index, u.out_point.tree),
+                UtxoInfo {
+                    contributor: pr.identity,
+                    h160,
+                    opcode: u.opcode,
+                },
+            );
+        }
+    }
+
+    let flags = ScriptFlags::DISCOURAGE_UPGRADABLE_NOPS
+        | ScriptFlags::VERIFY_CHECK_LOCK_TIME_VERIFY
+        | ScriptFlags::VERIFY_CHECK_SEQUENCE_VERIFY
+        | ScriptFlags::VERIFY_CLEAN_STACK
+        | ScriptFlags::VERIFY_SHA256
+        | ScriptFlags::VERIFY_SIG_PUSH_ONLY
+        | ScriptFlags::VERIFY_TREASURY;
+
+    let mut blamed_outpoints: HashSet<OutPointKey> = HashSet::new();
+    let mut script_buf = [0u8; 26];
+    for (idx, tx_in) in tx.tx_in.iter().enumerate() {
+        let key = (
+            tx_in.previous_out_point.hash,
+            tx_in.previous_out_point.index,
+            tx_in.previous_out_point.tree,
+        );
+        let Some(&UtxoInfo { h160, opcode, .. }) = utxo_info.get(&key) else {
+            blamed_outpoints.insert(key);
+            continue;
+        };
+
+        script_buf[1] = OP_DUP;
+        script_buf[2] = OP_HASH160;
+        script_buf[3] = OP_DATA_20;
+        script_buf[4..24].copy_from_slice(&h160);
+        script_buf[24] = OP_EQUALVERIFY;
+        script_buf[25] = OP_CHECKSIG;
+        let pk_script: &[u8] = if opcode == 0 {
+            &script_buf[1..]
+        } else if opcode == OP_SSGEN || opcode == OP_SSRTX || opcode == OP_TGEN {
+            script_buf[0] = opcode;
+            &script_buf[..]
+        } else {
+            blamed_outpoints.insert(key);
+            continue;
+        };
+
+        let ok = Engine::new(pk_script, tx, idx, flags, 0)
+            .and_then(|mut eng| eng.execute())
+            .is_ok();
+        if !ok {
+            blamed_outpoints.insert(key);
+        }
+    }
+
+    if blamed_outpoints.is_empty() {
+        return Vec::new();
+    }
+
+    let mut blamed = Vec::new();
+    for pr in prs {
+        if pr.utxos.iter().any(|u| {
+            blamed_outpoints.contains(&(u.out_point.hash, u.out_point.index, u.out_point.tree))
+        }) {
+            blamed.push(pr.identity);
+        }
+    }
+    blamed
+}
+
+type SharedGenFunc = Arc<dyn Fn(u32) -> Result<Vec<[u8; MSIZE]>, String> + Send + Sync>;
+
 /// Per-request StakeShuffle coinjoin descriptor and assembly state
 /// (`dcrd/mixing@v0.7.5/mixclient/coinjoin.go:39-295`).
 pub struct CoinJoin {
-    gen_func: GenFunc,
+    gen_func: SharedGenFunc,
     tx: MsgTx,
     tx_hash: Hash,
     change: Option<TxOut>,
@@ -368,7 +453,7 @@ impl CoinJoin {
             expiry: 0,
         };
         Self {
-            gen_func,
+            gen_func: Arc::from(gen_func),
             tx,
             tx_hash: Hash::ZERO,
             change,
@@ -476,6 +561,47 @@ impl CoinJoin {
     pub fn set_final_tx(&mut self, tx: MsgTx) {
         self.tx_hash = tx.tx_hash();
         self.tx = tx;
+    }
+
+    /// Replace the recorded output indices of this request's mixed outputs in
+    /// [`Self::tx`], in `gen` order.
+    pub fn set_mixed_indices(&mut self, indices: Vec<usize>) {
+        self.mixed_indices = indices;
+    }
+
+    /// Clone a clean per-run coinjoin template sharing the same `gen_func`,
+    /// PR inputs, change output, and denomination but an empty transaction
+    /// (OQ2 `Q14`: per-run coinjoin isolation).
+    pub(crate) fn clone_template(&self) -> Self {
+        Self {
+            gen_func: Arc::clone(&self.gen_func),
+            tx: MsgTx {
+                ser_type: dcroxide_wire::TxSerializeType::Full,
+                version: self.tx.version,
+                tx_in: Vec::new(),
+                tx_out: Vec::new(),
+                lock_time: self.tx.lock_time,
+                expiry: self.tx.expiry,
+            },
+            tx_hash: Hash::ZERO,
+            change: self.change.clone(),
+            prev_scripts: self.prev_scripts.clone(),
+            contributed: HashMap::new(),
+            pr_utxos: self.pr_utxos.clone(),
+            my_inputs: Vec::new(),
+            gen_scripts: self.gen_scripts.clone(),
+            mixed_indices: Vec::new(),
+            mix_value: self.mix_value,
+            input_value: self.input_value,
+            pr_expiry: self.pr_expiry,
+            mcount: self.mcount,
+        }
+    }
+
+    /// Set the expected generated mixed output scripts directly from a peer's
+    /// `dc_msg` vector (`p2pkh_script` of each 20-byte message).
+    pub(crate) fn set_gen_scripts_from_msgs(&mut self, msgs: &[[u8; MSIZE]]) {
+        self.gen_scripts = msgs.iter().map(p2pkh_script).collect();
     }
 
     /// Output indexes of this request's mixed outputs in [`Self::tx`], in `gen`

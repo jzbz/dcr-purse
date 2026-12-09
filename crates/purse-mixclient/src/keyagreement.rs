@@ -284,14 +284,40 @@ impl Kx {
 
     /// Generate a [`Kx`] directly from a [`ChaCha20Prng`].
     pub fn from_prng(prng: &mut ChaCha20Prng) -> Result<Self, KeyAgreementError> {
-        struct PrngReader<'a>(&'a mut ChaCha20Prng);
-        impl Read for PrngReader<'_> {
+        let (kx, _) = Self::from_prng_counting(prng)?;
+        Ok(kx)
+    }
+
+    /// Generate a [`Kx`] from a [`ChaCha20Prng`], returning both the key pair
+    /// and the exact number of keystream bytes consumed (used to restore the
+    /// exact post-keygen stream offset before every `encapsulate` pass, fixing
+    /// Spec 12 Quirk `Q3` / OQ2 (a)).
+    pub fn from_prng_counting(prng: &mut ChaCha20Prng) -> Result<(Self, usize), KeyAgreementError> {
+        struct CountingPrngReader<'a> {
+            prng: &'a mut ChaCha20Prng,
+            consumed: usize,
+        }
+        impl Read for CountingPrngReader<'_> {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                self.0.read(buf);
+                self.prng.read(buf);
+                self.consumed = self.consumed.saturating_add(buf.len());
                 Ok(buf.len())
             }
         }
-        Self::new(&mut PrngReader(prng))
+        let mut reader = CountingPrngReader { prng, consumed: 0 };
+        let kx = Self::new(&mut reader)?;
+        Ok((kx, reader.consumed))
+    }
+
+    /// Advance a [`ChaCha20Prng`] forward by `bytes` keystream bytes.
+    pub(crate) fn advance_prng(prng: &mut ChaCha20Prng, mut bytes: usize) {
+        let mut scratch = [0u8; 256];
+        while bytes > 0 {
+            let step = bytes.min(scratch.len());
+            prng.read(&mut scratch[..step]);
+            bytes = bytes.saturating_sub(step);
+        }
+        scratch.zeroize();
     }
 
     /// Encapsulate a `sntrup4591761` shared key to every peer's PQ public key

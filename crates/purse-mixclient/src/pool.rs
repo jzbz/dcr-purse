@@ -424,6 +424,211 @@ impl<B: MixBlockChain> MixPool<B> {
             };
         }
     }
+
+    /// Wait until any candidate session `(sid, expected_ke_count)` in
+    /// `candidates` has collected at least `expected_ke_count` KE messages (or
+    /// returns `None` on deadline / cancellation / `SecretsRevealed` across all
+    /// candidates).
+    ///
+    /// Checks candidates in slice order on every wakeup, matching Go's
+    /// `completePairing` (`mixclient/client.go:1416-1487`) without spawning
+    /// per-run waiter threads.
+    pub(crate) fn receive_any_ke(
+        &self,
+        ctx: &Ctx,
+        candidates: &[([u8; 32], usize)],
+        deadline: Option<Instant>,
+    ) -> Result<Option<(usize, Vec<MsgMixKeyExchange>)>, PoolError>
+    where
+        B: Send + 'static,
+    {
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+
+        let (wait_ctx, wait_cancel) = ctx.with_cancel();
+        let active = Arc::new(AtomicBool::new(true));
+        let active_cb = Arc::clone(&active);
+        let inner_wake = Arc::downgrade(&self.inner);
+        wait_ctx.after_func(move || {
+            if !active_cb.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(inner) = inner_wake.upgrade() {
+                let _g = inner.0.lock().unwrap_or_else(PoisonError::into_inner);
+                inner.1.notify_all();
+            }
+        });
+        struct WakeDrop {
+            active: Arc<AtomicBool>,
+            _cancel: purse_ctx::Cancel,
+        }
+        impl Drop for WakeDrop {
+            fn drop(&mut self) {
+                self.active.store(false, Ordering::Release);
+            }
+        }
+        let _wake_drop = WakeDrop {
+            active,
+            _cancel: wait_cancel,
+        };
+
+        let mut pool = self.inner.0.lock().unwrap_or_else(PoisonError::into_inner);
+
+        loop {
+            let mut all_errored = true;
+            let mut last_err: Option<PoolError> = None;
+
+            for (idx, &(sid, expected)) in candidates.iter().enumerate() {
+                let mut snap = Received {
+                    sid,
+                    kes: Some(Vec::new()),
+                    cts: None,
+                    srs: None,
+                    dcs: None,
+                    cms: None,
+                    fps: None,
+                    rss: None,
+                    receive_all: false,
+                };
+                match pool.receive(&mut snap) {
+                    Ok(()) => {
+                        all_errored = false;
+                        let kes = snap.kes.unwrap_or_default();
+                        if kes.len() >= expected {
+                            return Ok(Some((idx, kes)));
+                        }
+                    }
+                    Err(PoolError::SecretsRevealed) => {
+                        last_err = Some(PoolError::SecretsRevealed);
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
+                }
+            }
+
+            if all_errored {
+                if let Some(e) = last_err {
+                    return Err(e);
+                }
+                return Ok(None);
+            }
+
+            if ctx.is_done() || deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return Ok(None);
+            }
+
+            pool = match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        continue;
+                    }
+                    let (g, _) = self
+                        .inner
+                        .1
+                        .wait_timeout(pool, rem)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    g
+                }
+                None => self
+                    .inner
+                    .1
+                    .wait(pool)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+    }
+
+    /// Wait until at least one `MsgMixFactoredPoly` from a peer identity NOT in
+    /// `checked_identities` is present in session `sid`, or until `RS` arrives
+    /// (`PoolError::SecretsRevealed`), or until `ctx` / `deadline` elapses.
+    ///
+    /// Replaces Go's busy-spin loop in `Client.roots` (OQ2 `Q5` / ADR-0010 Open
+    /// point 5).
+    pub(crate) fn wait_for_new_fp(
+        &self,
+        ctx: &Ctx,
+        sid: [u8; 32],
+        checked_identities: &HashSet<[u8; 33]>,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<MsgMixFactoredPoly>, PoolError>
+    where
+        B: Send + 'static,
+    {
+        let (wait_ctx, wait_cancel) = ctx.with_cancel();
+        let active = Arc::new(AtomicBool::new(true));
+        let active_cb = Arc::clone(&active);
+        let inner_wake = Arc::downgrade(&self.inner);
+        wait_ctx.after_func(move || {
+            if !active_cb.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(inner) = inner_wake.upgrade() {
+                let _g = inner.0.lock().unwrap_or_else(PoisonError::into_inner);
+                inner.1.notify_all();
+            }
+        });
+        struct WakeDrop {
+            active: Arc<AtomicBool>,
+            _cancel: purse_ctx::Cancel,
+        }
+        impl Drop for WakeDrop {
+            fn drop(&mut self) {
+                self.active.store(false, Ordering::Release);
+            }
+        }
+        let _wake_drop = WakeDrop {
+            active,
+            _cancel: wait_cancel,
+        };
+
+        let mut pool = self.inner.0.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let mut snap = Received {
+                sid,
+                kes: None,
+                cts: None,
+                srs: None,
+                dcs: None,
+                cms: None,
+                fps: Some(Vec::new()),
+                rss: None,
+                receive_all: false,
+            };
+            match pool.receive(&mut snap) {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+            let fps = snap.fps.unwrap_or_default();
+            let has_new = fps
+                .iter()
+                .any(|fp| !checked_identities.contains(&fp.identity));
+            if has_new || ctx.is_done() || deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return Ok(fps);
+            }
+            pool = match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        continue;
+                    }
+                    let (g, _) = self
+                        .inner
+                        .1
+                        .wait_timeout(pool, rem)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    g
+                }
+                None => self
+                    .inner
+                    .1
+                    .wait(pool)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+    }
 }
 
 fn count_distinct_senders(snap: &Received, kind: ReceiveKind) -> usize {

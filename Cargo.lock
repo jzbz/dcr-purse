@@ -1363,6 +1363,7 @@ dependencies = [
 name = "purse-mixclient"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "dcroxide-chaincfg",
  "dcroxide-chainhash",
  "dcroxide-crypto",
@@ -1370,9 +1371,12 @@ dependencies = [
  "dcroxide-mixing",
  "dcroxide-txscript",
  "dcroxide-wire",
+ "getrandom 0.4.3",
  "k256",
  "purse-ctx",
  "purse-dcrutil",
+ "purse-logging",
+ "purse-mixsolver",
  "purse-testutil",
  "serde_json",
  "sntrup4591761",

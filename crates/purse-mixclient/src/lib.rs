@@ -5,7 +5,7 @@
 //! StakeShuffle (CoinShuffle++ / DiceMix Light) mixing client for `dcr-purse`,
 //! mirroring `github.com/decred/dcrd/mixing@v0.7.5` (`keyagreement.go` and
 //! `mixclient/`) over [`dcroxide_mixing`], [`sntrup4591761`], and
-//! `purse-mixsolver`.
+//! [`purse_mixsolver`].
 //!
 //! All secret material (ECDH private keys, post-quantum private keys,
 //! cleartexts, seeds) is wiped on drop via [`zeroize`], and slot/output
@@ -13,14 +13,22 @@
 
 #![forbid(unsafe_code)]
 
+pub mod blame;
+pub mod client;
 pub mod coinjoin;
 pub mod keyagreement;
 pub mod limits;
 pub mod pool;
 
+pub use blame::BlamedIdentities;
+pub use client::{
+    Client, ClientError, MixWallet, PAIRING_VERSION, PAIRING_VERSION_TESTNET, StageDeadlines,
+    TestHookContext, TestHookFn, TestHooks,
+};
 pub use coinjoin::{
     CoinJoin, CoinJoinError, CoinJoinSigner, GenFunc, MSIZE, const_time_slot_search,
     constant_time_output_search, secrets_commitment, validate_merged_coinjoin,
+    validate_merged_coinjoin_all_blamed,
 };
 pub use dcroxide_mixing::{
     ChaCha20Prng, F, FieldInt, MAX_MCOUNT, MAX_MIX_AMOUNT, MAX_MIX_TX_SERIALIZE_SIZE, MAX_MTOT,

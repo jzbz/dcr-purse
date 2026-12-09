@@ -8,7 +8,9 @@
 //! §5.2, §5.3; Phase 9 OQ2 (a)).
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use crossbeam_channel::select;
 use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
 use dcroxide_stake::{check_sstx, sstx_null_output_amounts};
@@ -16,17 +18,21 @@ use dcroxide_txscript::stdaddr::Address;
 use dcroxide_wire::{MsgTx, OutPoint, TX_TREE_REGULAR, TxIn, TxOut};
 use purse_dcrutil::Amount;
 use purse_errors::{AnyError, Kind, Op, e};
+use purse_mixclient::CoinJoin;
 use purse_snacl::RandomSource;
 use purse_txrules::poolfees::stake_pool_ticket_fee;
-use purse_txrules::txsizes::{REDEEM_P2PKH_INPUT_SIZE, estimate_serialize_size};
+use purse_txrules::txsizes::{
+    P2PKH_PK_SCRIPT_SIZE, REDEEM_P2PKH_INPUT_SIZE, estimate_serialize_size,
+};
 use purse_udb::addrmgr::INTERNAL_BRANCH;
 use purse_udb::txstore::TxRecord;
 
-use crate::addresses::{AddressUpdates, GapPolicy};
+use crate::addresses::{AccountBranchChildUpdates, AddressUpdates, GapPolicy, P2pkhChangeSource};
 use crate::createtx::AuthorTx;
 use crate::ctx::{Cancel, Ctx};
+use crate::mixing::smallest_mix_change;
 use crate::network::NetworkBackend;
-use crate::select::{Input, ProcessRandom};
+use crate::select::{Input, ProcessRandom, uint64n};
 use crate::sign::validate_msg_tx;
 use crate::split::{PurchaseTicketsRequest, needed_per_ticket};
 use crate::unmined::unix_now;
@@ -306,21 +312,10 @@ impl Wallet {
         received: i64,
     ) -> (PurchaseTicketsResponse, Result<(), AnyError>) {
         const OP: Op = Op::new("wallet.PurchaseTickets");
-        if req.mixing {
-            if !self.mixing_enabled() {
-                return (
-                    PurchaseTicketsResponse::default(),
-                    Err(e!(OP, Kind::Invalid, "wallet mixing support is disabled").into()),
-                );
-            }
+        if req.mixing && !self.mixing_enabled() {
             return (
                 PurchaseTicketsResponse::default(),
-                Err(e!(
-                    OP,
-                    Kind::Invalid,
-                    "mixed ticket purchases are not yet supported"
-                )
-                .into()),
+                Err(e!(OP, Kind::Invalid, "wallet mixing support is disabled").into()),
             );
         }
 
@@ -671,7 +666,12 @@ impl Wallet {
 
         // Step 8: Split loop (decrement count on InsufficientBalance when > 1).
         let (split_tx, out_indexes) = loop {
-            match self.individual_split_with(ctx, req, needed, rng, received) {
+            let split_res = if req.mixing {
+                self.mixed_split(ctx, req, needed, rng)
+            } else {
+                self.individual_split_with(ctx, req, needed, rng, received)
+            };
+            match split_res {
                 Ok(pair) => break pair,
                 Err(err) => {
                     if err.is_kind(Kind::InsufficientBalance) && req.count > 1 {
@@ -703,8 +703,32 @@ impl Wallet {
             }
             self.mark_recently_published(split_hash);
             if let Err(err) = n.publish_transactions(ctx, std::slice::from_ref(&split_tx)) {
-                return (PurchaseTicketsResponse::default(), Err(err));
+                // OQ4 (a): for mixed splits, `dicemix` already published the
+                // coinjoin; tolerate idempotent duplicate / already-mined errors.
+                if !(req.mixing && is_duplicate_tx_publish_err(&err)) {
+                    return (PurchaseTicketsResponse::default(), Err(err));
+                }
             }
+        }
+
+        // Step 10: Calculate ascending trickle times for mixed tickets
+        // (`wallet/createtx.go:1487-1500`: 20s..60s from now by default).
+        let mut trickle_tickets: Vec<Instant> = Vec::new();
+        if req.mixing && !req.dont_sign_tx {
+            let (min_wait, span_wait) = self.mix_trickle_range();
+            let now = Instant::now();
+            let span_nanos = u64::try_from(span_wait.as_nanos()).unwrap_or(0);
+            trickle_tickets.reserve(out_indexes.len());
+            for _ in 0..out_indexes.len() {
+                let jitter = if span_nanos > 0 {
+                    Duration::from_nanos(uint64n(rng, span_nanos).unwrap_or(0))
+                } else {
+                    Duration::ZERO
+                };
+                let offset = min_wait.saturating_add(jitter);
+                trickle_tickets.push(now.checked_add(offset).unwrap_or(now));
+            }
+            trickle_tickets.sort();
         }
 
         // Step 11: Create and sign tickets.
@@ -745,13 +769,18 @@ impl Wallet {
                 return (PurchaseTicketsResponse::default(), Err(err));
             }
 
+            let (subsidy_account, subsidy_branch) = if req.mixing {
+                (req.mixed_account, req.mixed_account_branch)
+            } else {
+                (req.source_account, INTERNAL_BRANCH)
+            };
             let addr_subsidy = match self.next_address(
                 ctx,
                 op,
                 &mut AddressUpdates::Own,
                 &[],
-                req.source_account,
-                INTERNAL_BRANCH,
+                subsidy_account,
+                subsidy_branch,
                 GapPolicy::Ignore,
             ) {
                 Ok(a) => a,
@@ -815,8 +844,26 @@ impl Wallet {
             return (response, Ok(()));
         }
 
-        // Step 13: Publish tickets sequentially and hand off to VSP.
+        // Step 13: Publish tickets sequentially (with ascending trickle when
+        // mixing) and hand off to VSP.
         for (i, ticket) in response.tickets.iter().enumerate() {
+            if let Some(&trickle_at) = trickle_tickets.get(i) {
+                let wait = trickle_at.saturating_duration_since(Instant::now());
+                if !wait.is_zero() {
+                    let timer = crossbeam_channel::after(wait);
+                    if let Some(done_rx) = ctx.done_rx() {
+                        select! {
+                            recv(done_rx) -> _ => {
+                                let cancel_err = ctx.err().unwrap_or_else(|| crate::ctx::CANCELED.clone());
+                                return (response, Err(e!(op, cancel_err).into()));
+                            }
+                            recv(timer) -> _ => {}
+                        }
+                    } else {
+                        let _ = timer.recv();
+                    }
+                }
+            }
             if let Some(cancel_err) = ctx.err() {
                 return (response, Err(e!(op, cancel_err).into()));
             }
@@ -866,4 +913,155 @@ impl Wallet {
 
         (response, Ok(()))
     }
+
+    /// Go's `mixedSplit` (`wallet/createtx.go:1000-1093`, Spec 13 §7):
+    /// participates in a CoinShuffle++ mixing session to create `req.count`
+    /// outputs sized to `needed_per_ticket` (plus optional change) paying
+    /// `(req.mixed_split_account, req.mixed_account_branch)`.
+    fn mixed_split(
+        self: &Arc<Self>,
+        ctx: &Ctx,
+        req: &PurchaseTicketsRequest,
+        needed_per_ticket: Amount,
+        rng: &mut (impl RandomSource + ?Sized),
+    ) -> Result<(MsgTx, Vec<usize>), AnyError> {
+        let count_usize = usize::try_from(req.count.max(0)).unwrap_or(0);
+        let placeholder_script = vec![0u8; usize::try_from(P2PKH_PK_SCRIPT_SIZE).unwrap_or(25)];
+        let mix_outs: Vec<TxOut> = (0..count_usize)
+            .map(|_| TxOut {
+                value: needed_per_ticket.0,
+                version: 0,
+                pk_script: placeholder_script.clone(),
+            })
+            .collect();
+
+        let relay_fee = self.relay_fee();
+        let max_tx_size = i64::try_from(self.chain_params().max_tx_size).unwrap_or(i64::MAX);
+        let mut change_updates = AccountBranchChildUpdates::default();
+
+        struct UnlockMany<'a> {
+            wallet: &'a Wallet,
+            outpoints: Vec<OutPoint>,
+        }
+        impl Drop for UnlockMany<'_> {
+            fn drop(&mut self) {
+                for op in &self.outpoints {
+                    self.wallet.unlock_outpoint(&op.hash, op.index);
+                }
+            }
+        }
+
+        let mut unlock_guard = UnlockMany {
+            wallet: self,
+            outpoints: Vec::new(),
+        };
+
+        let atx = {
+            let mut locked = self.outpoints();
+            let authored = self.store().view(|dbtx| -> Result<_, AnyError> {
+                let mut r = dbtx;
+                let (_, tip_height) = self.tx_store().main_chain_tip(&mut r)?;
+                let ignore = |op: &OutPoint| locked.contains(&(op.hash, op.index));
+                let mut input_source = self.tx_store().make_input_source(
+                    &mut r,
+                    rng,
+                    req.source_account,
+                    req.min_conf,
+                    tip_height,
+                    Some(&ignore),
+                )?;
+                let mut change_source = P2pkhChangeSource {
+                    wallet: self,
+                    ctx,
+                    account: req.change_account,
+                    gap_policy: GapPolicy::Ignore,
+                    updates: AddressUpdates::Deferred(&mut change_updates),
+                };
+                Ok(purse_txauthor::new_unsigned_transaction(
+                    mix_outs,
+                    relay_fee,
+                    &mut input_source,
+                    &mut change_source,
+                    max_tx_size,
+                )?)
+            })?;
+            for tx_in in &authored.tx.tx_in {
+                let op = tx_in.previous_out_point;
+                locked.insert((op.hash, op.index));
+                unlock_guard.outpoints.push(op);
+            }
+            authored
+        };
+
+        let log = self.wallet_logger();
+        if let Some(l) = &log {
+            for tx_in in &atx.tx.tx_in {
+                l.info(&format!(
+                    "Selected input {} ({}) for ticket purchase split transaction",
+                    tx_in.previous_out_point,
+                    Amount(tx_in.value_in)
+                ));
+            }
+        }
+
+        let mut change = if atx.change_index >= 0 {
+            atx.tx.tx_out.get(atx.change_index as usize).cloned()
+        } else {
+            None
+        };
+        if let Some(ch) = &change
+            && ch.value < smallest_mix_change(relay_fee).0
+        {
+            change = None;
+        }
+
+        let gen_fn = self.make_gen(
+            ctx.clone(),
+            req.mixed_split_account,
+            req.mixed_account_branch,
+        );
+        let expires = self.dicemix_expiry();
+        let mut cj = CoinJoin::new(
+            gen_fn,
+            change,
+            needed_per_ticket.0,
+            expires,
+            count_usize as u32,
+        );
+        for (i, tx_in) in atx.tx.tx_in.iter().enumerate() {
+            let prev_script = atx.prev_scripts.get(i).map(Vec::as_slice).unwrap_or(&[]);
+            self.add_coinjoin_input(
+                &mut cj,
+                tx_in.previous_out_point,
+                tx_in.value_in,
+                prev_script,
+                0,
+            )?;
+        }
+
+        self.dicemix(ctx, &mut cj)?;
+        change_updates.update_db(self, None)?;
+
+        let split_tx = cj.tx().clone();
+        let split_hash = split_tx.tx_hash();
+        if let Some(l) = &log {
+            l.info(&format!(
+                "Completed CoinShuffle++ mix of ticket split transaction {split_hash}"
+            ));
+        }
+        Ok((split_tx, cj.mixed_indices().to_vec()))
+    }
+}
+
+/// Idempotent duplicate-transaction detection for mixed split re-publishing
+/// (Phase 11 OQ4 (a)).
+fn is_duplicate_tx_publish_err(err: &AnyError) -> bool {
+    if err.is_kind(Kind::Exist) {
+        return true;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("-40")
+        || msg.contains("already have transaction")
+        || msg.contains("already in block chain")
+        || msg.contains("duplicate")
 }

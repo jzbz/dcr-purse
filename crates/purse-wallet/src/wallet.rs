@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
@@ -21,6 +22,7 @@ use purse_chain::{DCP0001, DifficultyValidator, checkpoint_hash, checkpoint_heig
 use purse_dcrutil::Amount;
 use purse_errors::{AnyError, Kind, Op, e};
 use purse_logging::SubsystemLogger;
+use purse_mixclient::{Client as MixClient, MixPool, TestHooks};
 use purse_snacl::{Limits, RandomSource};
 use purse_store::{Hash32, Store};
 use purse_udb::Manager;
@@ -31,6 +33,7 @@ use purse_vsp::DialFn;
 use crate::addresses::{Buffers, load_buffers};
 use crate::ctx::{Cancel, Ctx};
 use crate::lock::{LockLog, LockState, Timeout};
+use crate::mixing::{MixSemaphores, WalletMixAdapter, WalletMixChain};
 use crate::network::NetworkBackend;
 use crate::notifications::{NotificationLimits, NotificationServer, WalletView};
 use crate::notify::{NotificationSink, TxView};
@@ -162,6 +165,18 @@ pub struct Wallet {
     vsp_max_fee: Amount,
     /// Go's `mixSplitLimit` (`wallet/wallet.go`).
     mix_split_limit: i64,
+    /// Wallet-side StakeShuffle mixpool (`wallet/mixing.go`, Phase 11).
+    pub(crate) mixpool: MixPool<WalletMixChain>,
+    /// Running StakeShuffle client set during [`Wallet::run`].
+    pub(crate) mix_client: Mutex<Option<Arc<MixClient<WalletMixAdapter>>>>,
+    /// Per-denomination mix concurrency semaphores (`wallet.mixSems`).
+    pub(crate) mix_sems: MixSemaphores,
+    /// Optional `MIXC` subsystem logger forwarded into `mix_client`.
+    pub(crate) mixc_log: Mutex<Option<SubsystemLogger>>,
+    /// Optional test hooks forwarded into `mix_client`.
+    pub(crate) mix_test_hooks: Mutex<Option<TestHooks>>,
+    /// Optional mixed-ticket trickle override `(min, span)` for fast tests.
+    pub(crate) mix_trickle_override: Mutex<Option<(Duration, Duration)>>,
     /// Go's `networkBackend` under `networkBackendMu`.
     network_backend: Mutex<Option<Arc<dyn NetworkBackend>>>,
     /// Go's `lockedOutpoints` under `lockedOutpointMu`: the key is the
@@ -434,6 +449,15 @@ impl Wallet {
             },
             NotificationLimits::default(),
         );
+        if cfg.mix_split_limit < 0 {
+            return Err(e!(OP, Kind::Invalid, "mix split limit cannot be negative").into());
+        }
+        let mix_sems = MixSemaphores::new(usize::try_from(cfg.mix_split_limit).unwrap_or(0));
+        let mixpool = MixPool::new(WalletMixChain::new(
+            Arc::clone(&store),
+            tx_store.clone(),
+            params.clone(),
+        ));
         let (vsp_shutdown_ctx, vsp_shutdown_cancel) = Ctx::background().with_cancel();
         Ok(Wallet {
             store,
@@ -456,6 +480,12 @@ impl Wallet {
             mixing_enabled: cfg.mixing_enabled,
             vsp_max_fee: cfg.vsp_max_fee,
             mix_split_limit: cfg.mix_split_limit,
+            mixpool,
+            mix_client: Mutex::new(None),
+            mix_sems,
+            mixc_log: Mutex::new(None),
+            mix_test_hooks: Mutex::new(None),
+            mix_trickle_override: Mutex::new(None),
             network_backend: Mutex::new(None),
             locked_outpoints: Mutex::new(HashSet::new()),
             recently_published: Mutex::new(HashSet::new()),

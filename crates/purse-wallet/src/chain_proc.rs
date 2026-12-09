@@ -860,6 +860,10 @@ impl Wallet {
         forest.prune_chain(chain);
         forest.prune(new_tip_height, self.chain_params());
 
+        if !chain.is_empty() {
+            self.expire_mix_messages(new_tip_height.max(0) as u32);
+        }
+
         self.ntfn_server()
             .notify_main_chain_tip_changed(chain_tip_changes);
         self.ntfn_server().send_attached_block_notification();

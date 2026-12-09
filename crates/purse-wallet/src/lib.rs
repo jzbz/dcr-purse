@@ -479,6 +479,7 @@ mod gcs_fast;
 mod lock;
 pub mod maturity;
 mod message;
+pub mod mixing;
 mod multisig;
 mod network;
 mod notifications;
@@ -516,6 +517,11 @@ pub use lock::{LockEvent, LockLog, Timeout};
 pub use message::{
     SIGNED_MESSAGE_MAGIC, ZERO_KEY_TEXT, message_hash, normalize_hash, recover_compact_error_text,
     verify_message,
+};
+pub use mixing::{
+    DenomSelection, ERR_NO_SPLIT_DENOMINATION, ERR_THROTTLED_MIX_REQUEST, SPLIT_POINTS,
+    WalletMixAdapter, WalletMixChain, net_to_pool_message, pool_message_to_net,
+    pool_message_to_wire, select_mix_denomination, smallest_mix_change, wire_to_pool_message,
 };
 pub use multisig::{
     BlockIdentity, CreatedTx, MultisigTx, OutputRedeemer, P2shMultiSigOutput, TESTNET2_MAGIC,

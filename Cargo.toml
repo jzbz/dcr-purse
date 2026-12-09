@@ -46,6 +46,7 @@ purse-ipc = { path = "crates/purse-ipc" }
 purse-jsonrpc = { path = "crates/purse-jsonrpc" }
 purse-loader = { path = "crates/purse-loader" }
 purse-logging = { path = "crates/purse-logging" }
+purse-mixclient = { path = "crates/purse-mixclient" }
 purse-mixsolver = { path = "crates/purse-mixsolver" }
 purse-p2p = { path = "crates/purse-p2p" }
 purse-prompt = { path = "crates/purse-prompt" }

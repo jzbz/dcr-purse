@@ -32,6 +32,8 @@ dcroxide-dcrjson.workspace = true
 # The version 2 committed filter a NetworkBackend's `CFiltersV2` returns
 # (`gcs.FilterV2`). Default features off, as purse-udb takes it.
 dcroxide-gcs.workspace = true
+# StakeShuffle mixing pool & primitives (Phase 11 OQ1 (a)).
+dcroxide-mixing.workspace = true
 # `stake.TxType`: `LockedOutpoints` reports the stake tree for every
 # transaction that is not regular; the unmined record path's vote,
 # treasury-spend and ticket-commitment checks (`IsSSGen`, `IsTSpend`,
@@ -76,8 +78,10 @@ purse-hdkeychain = { path = "../purse-hdkeychain", features = ["chaincfg"] }
 # The random source creation and opening draw from, and the scrypt cost
 # bound.
 purse-snacl = { path = "../purse-snacl" }
-# Subsystem loggers for wallet (`WLLT`) and VSP client (`VSPC`) logging.
+# Subsystem loggers for wallet (`WLLT`), VSP (`VSPC`), and mixing (`MIXC`).
 purse-logging.workspace = true
+# StakeShuffle CoinShuffle++/DiceMix Light client (Phase 11).
+purse-mixclient.workspace = true
 # The wallet store (ADR-0003), which the wallet holds as dcrwallet's
 # `Wallet` holds its `walletdb.DB`.
 purse-store = { path = "../purse-store" }

@@ -17,7 +17,8 @@ pub mod syncer;
 pub use addr::normalize_address;
 pub use callbacks::Callbacks;
 pub use hooks::{
-    LogLevel, MixAcceptError, MixingHook, SyncLogger, VotingHook, WalletVotingHook, ZERO_MIX_SOURCE,
+    LogLevel, MixAcceptError, MixingHook, SyncLogger, VotingHook, WalletMixingHook,
+    WalletVotingHook, ZERO_MIX_SOURCE,
 };
 pub use semver::{REQUIRED_API_VERSION, Semver, semver_compatible};
 pub use syncer::{

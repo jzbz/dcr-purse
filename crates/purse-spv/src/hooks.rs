@@ -9,9 +9,11 @@
 use std::sync::Arc;
 
 use dcroxide_chainhash::Hash;
+use dcroxide_mixing::PoolError;
 use dcroxide_wire::{BlockHeader, Message, MsgTx};
-use purse_errors::AnyError;
+use purse_errors::{AnyError, Kind, e};
 use purse_p2p::RemotePeer;
+use purse_wallet::{Wallet, pool_message_to_wire, wire_to_pool_message};
 
 /// Peer connection/disconnection callback `(peer_count, peer_addr)`.
 pub type PeerEventCallback = Arc<dyn Fn(i32, &str) + Send + Sync>;
@@ -105,6 +107,58 @@ pub trait SpvMixingHook: Send + Sync {
     ) -> Result<(), SpvMixAcceptError>;
 }
 
+/// Live [`SpvMixingHook`] backed by [`Wallet`] (Phase 11 Slice P3): forwards
+/// `mixing_enabled`, `mix_message`, and `accept_mix_message_by_source`
+/// (translating `PoolError::MissingOwnPR` to [`SpvMixAcceptError::MissingOwnPr`])
+/// directly to the loaded wallet's mixpool.
+pub struct WalletSpvMixingHook {
+    wallet: Arc<Wallet>,
+}
+
+impl WalletSpvMixingHook {
+    /// Creates an SPV mixing hook backed by `wallet`.
+    #[must_use]
+    pub fn new(wallet: Arc<Wallet>) -> Self {
+        Self { wallet }
+    }
+}
+
+impl SpvMixingHook for WalletSpvMixingHook {
+    fn mixing_enabled(&self) -> bool {
+        self.wallet.mixing_enabled()
+    }
+
+    fn mix_message(&self, hash: &Hash) -> Result<Message, AnyError> {
+        self.wallet
+            .mix_message(hash)
+            .map(pool_message_to_wire)
+            .map_err(|err| match err {
+                PoolError::MessageNotFound => e!(Kind::NotExist, err.to_string()).into(),
+                other => AnyError::new(other.to_string()),
+            })
+    }
+
+    fn accept_mix_message_by_source(
+        &self,
+        msg: &Message,
+        source_id: u64,
+    ) -> Result<(), SpvMixAcceptError> {
+        let Some(pm) = wire_to_pool_message(msg) else {
+            return Err(SpvMixAcceptError::Other(
+                e!(Kind::Invalid, "not a mixing message").into(),
+            ));
+        };
+        match self.wallet.accept_mix_message_by_source(&pm, source_id) {
+            Ok(()) => Ok(()),
+            Err(PoolError::MissingOwnPR(missing_pr)) => Err(SpvMixAcceptError::MissingOwnPr {
+                missing_pr,
+                err: AnyError::new(PoolError::MissingOwnPR(missing_pr).to_string()),
+            }),
+            Err(err) => Err(SpvMixAcceptError::Other(AnyError::new(err.to_string()))),
+        }
+    }
+}
+
 /// Connected-peer projection matching Spec 14 §3.7 (`getpeerinfo` in
 /// `purse-jsonrpc` and Phase 12 gRPC `GetPeerInfo`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +203,132 @@ impl PeerInfoSnapshot {
                 reason = "Spec 14 §3.7 casts ban score to int32"
             )]
             ban_score: rp.ban_score() as i32,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use dcroxide_chaincfg::testnet3_params;
+    use dcroxide_dcrec::secp256k1::PrivateKey;
+    use dcroxide_mixing::{SCRIPT_CLASS_P2PKH_V0, sign_message, sort_prs_for_session};
+    use dcroxide_wire::{MsgMixKeyExchange, MsgMixPairReq, MsgPing};
+    use purse_snacl::{Limits, OsRandom};
+    use purse_store::{OpenOptions, Store};
+    use purse_wallet::Config;
+
+    use super::*;
+
+    fn test_wallet(mixing_enabled: bool) -> (tempfile::TempDir, Arc<Wallet>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wallet.db");
+        let params = testnet3_params();
+        let store: Store = OpenOptions::new().create(&path).expect("store");
+        let store = Arc::new(store);
+        purse_wallet::create(
+            &store,
+            &params,
+            b"public",
+            b"private",
+            Some(&[0x43; 32]),
+            &mut OsRandom,
+            &Limits::DEFAULT,
+        )
+        .expect("create");
+        let cfg = Config {
+            mixing_enabled,
+            ..Config::default()
+        };
+        let w = Arc::new(
+            Wallet::open(
+                store,
+                params,
+                b"public",
+                cfg,
+                Box::new(OsRandom),
+                Limits::DEFAULT,
+            )
+            .expect("open"),
+        );
+        (dir, w)
+    }
+
+    #[test]
+    fn wallet_spv_mixing_hook_forwards_lookup_and_missing_own_pr() {
+        let (_d0, w_off) = test_wallet(false);
+        let disabled = WalletSpvMixingHook::new(w_off);
+        assert!(!disabled.mixing_enabled());
+
+        let (_d1, w_on) = test_wallet(true);
+        let enabled = WalletSpvMixingHook::new(w_on);
+        assert!(enabled.mixing_enabled());
+
+        // Missing hash translates PoolError::MessageNotFound -> Kind::NotExist.
+        let err = enabled
+            .mix_message(&Hash([0x99; 32]))
+            .expect_err("missing mix message");
+        assert!(
+            err.is_kind(Kind::NotExist),
+            "expected NotExist, got {err:?}"
+        );
+
+        // Non-mixing wire message rejected with Other.
+        match enabled.accept_mix_message_by_source(&Message::Ping(MsgPing { nonce: 1 }), 7) {
+            Err(SpvMixAcceptError::Other(err)) => assert!(err.is_kind(Kind::Invalid)),
+            other => panic!("expected Other(Invalid), got {other:?}"),
+        }
+
+        // Run-0 KE referencing an unknown PR translates PoolError::MissingOwnPR.
+        let mut key_bytes = [0u8; 32];
+        key_bytes[31] = 9;
+        let priv_key = PrivateKey::from_bytes(&key_bytes).expect("priv key");
+        let id = priv_key.public_key().serialize_compressed();
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let epoch = (now_secs / 180) * 180;
+
+        let mut dummy_pr = MsgMixPairReq {
+            signature: [0u8; 64],
+            identity: id,
+            expiry: 100,
+            mix_amount: 1 << 20,
+            script_class: SCRIPT_CLASS_P2PKH_V0.to_string(),
+            tx_version: 1,
+            lock_time: 0,
+            message_count: 1,
+            input_value: 1 << 22,
+            utxos: Vec::new(),
+            change: None,
+            flags: 0,
+            pairing_flags: 0,
+        };
+        sign_message(&mut dummy_pr, &priv_key).expect("sign dummy PR");
+        let missing_pr = dummy_pr.mix_hash().expect("pr hash");
+        let sid = sort_prs_for_session(std::slice::from_mut(&mut dummy_pr), epoch);
+
+        let mut ke = MsgMixKeyExchange {
+            signature: [0u8; 64],
+            identity: id,
+            session_id: sid,
+            epoch,
+            run: 0,
+            pos: 0,
+            ecdh: [0u8; 33],
+            pqpk: [0u8; 1218],
+            commitment: [0u8; 32],
+            seen_prs: vec![missing_pr],
+        };
+        sign_message(&mut ke, &priv_key).expect("sign KE");
+
+        match enabled.accept_mix_message_by_source(&Message::MixKeyExchange(Box::new(ke)), 7) {
+            Err(SpvMixAcceptError::MissingOwnPr {
+                missing_pr: got, ..
+            }) => assert_eq!(got, missing_pr),
+            other => panic!("expected MissingOwnPr({missing_pr}), got {other:?}"),
         }
     }
 }

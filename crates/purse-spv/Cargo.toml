@@ -17,6 +17,7 @@ dcroxide-chainhash.workspace = true
 dcroxide-crypto.workspace = true
 dcroxide-dcrec.workspace = true
 dcroxide-gcs.workspace = true
+dcroxide-mixing.workspace = true
 dcroxide-stake.workspace = true
 dcroxide-txscript.workspace = true
 dcroxide-wire.workspace = true

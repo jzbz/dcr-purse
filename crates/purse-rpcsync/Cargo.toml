@@ -15,6 +15,7 @@ workspace = true
 crossbeam-channel.workspace = true
 dcroxide-chainhash.workspace = true
 dcroxide-gcs.workspace = true
+dcroxide-mixing.workspace = true
 dcroxide-stake.workspace = true
 dcroxide-txscript.workspace = true
 dcroxide-wire.workspace = true
@@ -30,6 +31,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 
 [dev-dependencies]
 dcroxide-chaincfg.workspace = true
+dcroxide-dcrec.workspace = true
 dcroxide-standalone.workspace = true
 purse-export-check = { path = "../purse-export-check" }
 purse-snacl = { path = "../purse-snacl" }

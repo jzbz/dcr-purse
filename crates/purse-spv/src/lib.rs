@@ -24,7 +24,7 @@ mod sync;
 pub use backoff::{backoff_jitter, compute_cfilter_need_mask, next_backoff};
 pub use hooks::{
     MempoolTxsCallback, Notifications, PeerEventCallback, PeerInfoSnapshot, SpvMixAcceptError,
-    SpvMixingHook, TipChangedCallback,
+    SpvMixingHook, TipChangedCallback, WalletSpvMixingHook,
 };
 pub use rescan::{check_tspend, filter_relevant, rescan_block, verify_tspend_signature};
 pub use sync::{

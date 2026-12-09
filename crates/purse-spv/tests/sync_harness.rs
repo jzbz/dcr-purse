@@ -1356,3 +1356,100 @@ fn pipelined_multi_batch_sync_keeps_healthy_peers_and_deduplicates_cfilters() {
     peer1.shutdown();
     peer2.shutdown();
 }
+
+#[test]
+fn steady_state_announcement_recovers_after_cfilter_stall_without_poisoning_sidechain() {
+    let params = simnet_params();
+    let tmp = tempfile::tempdir().unwrap();
+    let seed = [0x77u8; 32];
+
+    let mut chain = Vec::with_capacity(6);
+    let mut prev = params.genesis_block.header;
+    for h in 1..=6u32 {
+        let blk = mine_simnet_block(&prev, 10, Vec::new(), h);
+        prev = blk.header;
+        chain.push(blk);
+    }
+
+    let mut peer = FakePeerHandle::spawn(chain[..2].to_vec(), PeerBehavior::default());
+    // Second peer stays at height 2 so disconnecting `peer` does not drop
+    // peer count to 0 (which intentionally tears down `Syncer::run`).
+    let mut keepalive = FakePeerHandle::spawn(chain[..2].to_vec(), PeerBehavior::default());
+    let wallet = create_simnet_wallet(tmp.path(), seed, None);
+
+    let book = Arc::new(AddrBook::new(tmp.path(), None));
+    let lp = LocalPeer::with_config(
+        wallet.chain_params(),
+        book,
+        None,
+        PeerConfig {
+            stall_timeout: Duration::from_millis(400),
+            handshake_read_timeout: Duration::from_secs(3),
+            ping_interval: Duration::from_secs(60),
+            pong_timeout: Duration::from_secs(5),
+            ..PeerConfig::default()
+        },
+    );
+    let cfg = SyncerConfig {
+        max_backoff_override: Some(Duration::from_millis(50)),
+        ..SyncerConfig::default()
+    };
+    let syncer = Syncer::with_config(Arc::clone(&wallet), lp, None, cfg);
+    syncer.set_persistent_peers(vec![peer.addr_string(), keepalive.addr_string()]);
+
+    let (ctx, cancel) = Ctx::background().with_cancel();
+    let s_bg = Arc::clone(&syncer);
+    let c_bg = ctx.clone();
+    let run_handle = thread::spawn(move || s_bg.run(&c_bg));
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            syncer.synced_status().0 && wallet.main_chain_tip().1 == 2 && peer.sendheaders_seen()
+        }),
+        "syncer did not reach initial steady state at height 2"
+    );
+
+    // Extend peer to height 6 while stalling its cfilter replies, then announce
+    // headers 3..=6. The first steady-state `handle_block_announcements` will
+    // stall and fail; pruning `best` out of the sidechain forest ensures the
+    // reconnected peer's `headers_async` retry attaches blocks 3..=6 cleanly.
+    let blk3_hash = chain[2].hash;
+    {
+        let mut st = peer.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.behavior.stall_cfilters = true;
+    }
+    peer.replace_chain(chain.clone());
+    let announced: Vec<BlockHeader> = chain[2..].iter().map(|b| b.header).collect();
+    peer.push(Message::Headers(MsgHeaders { headers: announced }));
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            peer.cfilter_requests().contains(&blk3_hash)
+        }),
+        "peer never received steady-state cfilter request for block 3"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            peer.disconnect_count.load(Ordering::Acquire) > 0
+        }),
+        "stalled peer was not disconnected after steady-state cfilter timeout"
+    );
+    peer.state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .behavior
+        .stall_cfilters = false;
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            wallet.main_chain_tip().1 == 6
+        }),
+        "wallet remained stuck at height {} after steady-state cfilter stall",
+        wallet.main_chain_tip().1
+    );
+
+    cancel.cancel();
+    let _ = run_handle.join().unwrap();
+    peer.shutdown();
+    keepalive.shutdown();
+}

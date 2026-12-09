@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, bounded, never, select, unbounded};
+use crossbeam_channel::{Receiver, Sender, after, bounded, never, select, unbounded};
 use dcroxide_addrmgr::GoTime;
 use dcroxide_chainhash::Hash;
 use dcroxide_crypto::rand::Prng;
@@ -2262,11 +2262,41 @@ impl Syncer {
                 cv: &self.remotes_cv,
             };
 
+            let remaining = watchdog_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return self.trigger_cfilter_watchdog(nodes);
+            }
+
+            // Enforce `watchdog_deadline` on the in-flight RPC whenever the
+            // remaining budget is shorter than `rp.stall_timeout()` (short
+            // watchdogs in tests or the final retry of a production watchdog).
+            // When `remaining >= rp.stall_timeout()`, the peer's own stall
+            // timer already fires before `watchdog_deadline`, avoiding any
+            // per-chunk timer thread on the fast path.
+            let (req_ctx, watchdog_guard) = if remaining < rp.stall_timeout() {
+                let (child_ctx, child_cancel) = ctx.with_cancel();
+                let (done_tx, done_rx) = bounded::<()>(1);
+                let timer_handle = thread::Builder::new()
+                    .name("spv-cf-wd".to_string())
+                    .spawn(move || {
+                        select! {
+                            recv(done_rx) -> _ => {}
+                            recv(after(remaining)) -> _ => {
+                                child_cancel.cancel();
+                            }
+                        }
+                    })
+                    .ok();
+                (child_ctx, Some((done_tx, timer_handle)))
+            } else {
+                (ctx.clone(), None)
+            };
+
             let t0 = Instant::now();
             let fetch_res = if rp.pver() >= PVER && nodes.len() > 1 {
                 let first = nodes[0].1;
                 let last = nodes[nodes.len().saturating_sub(1)].1;
-                match rp.batched_cfilters_v2(ctx, first, last) {
+                match rp.batched_cfilters_v2(&req_ctx, first, last) {
                     Ok(fps) if fps.len() == nodes.len() => Ok(fps),
                     Ok(fps) => {
                         let msg = format!(
@@ -2287,14 +2317,25 @@ impl Syncer {
                 }
             } else {
                 let hashes: Vec<Hash> = nodes.iter().map(|(_, h, _)| *h).collect();
-                rp.cfilters_v2(ctx, &hashes)
+                rp.cfilters_v2(&req_ctx, &hashes)
             };
+
+            let watchdog_canceled = watchdog_guard.is_some() && req_ctx.is_done() && !ctx.is_done();
+            if let Some((done_tx, timer_handle)) = watchdog_guard {
+                drop(done_tx);
+                if let Some(h) = timer_handle {
+                    let _ = h.join();
+                }
+            }
 
             let fps = match fetch_res {
                 Ok(fps) => fps,
                 Err(err) => {
                     if let Some(cerr) = ctx.err() {
                         return Err(cerr);
+                    }
+                    if watchdog_canceled || Instant::now() >= watchdog_deadline {
+                        return self.trigger_cfilter_watchdog(nodes);
                     }
                     if err.is_kind(Kind::Protocol) {
                         rp.disconnect(Some(AnyError::new(err.to_string())));
@@ -3158,47 +3199,61 @@ impl Syncer {
             return Ok(());
         }
 
-        // Fetch and verify cfilters for every node of `best` from the announcing peer.
-        let best_hashes: Vec<Hash> = best.iter().map(|n| n.hash).collect();
-        let filters = rp.cfilters_v2(ctx, &best_hashes)?;
-        if filters.len() != best.len() {
-            return Err(Error::from_parts(
-                Op::from(op),
-                Kind::Protocol,
-                Some(AnyError::new(format!(
-                    "peer returned {} cfilters for {} announced blocks",
-                    filters.len(),
-                    best.len()
-                ))),
-            )
-            .into());
-        }
-        let net = self.wallet.chain_params().net;
-        for (node, fp) in best.iter_mut().zip(filters) {
-            cfilter_v2_header_commitment(
-                net,
-                &node.header,
-                &fp.filter,
-                fp.proof_index,
-                &fp.proof_hashes,
-            )?;
-            node.filter_v2 = Some(fp.filter);
-        }
-
-        // If transactions are current (`rescan_point == None`), scan the chain
-        // for relevant transactions and set `relevant_txs = Some(...)` so
-        // `ChainSwitch` advances the processed-transactions marker!
+        // Fetch and verify cfilters, scan, and switch onto `best`. If any step
+        // fails (e.g. announcing peer stalls or sends a corrupt filter), prune
+        // `best` back out of the sidechain forest so a later announcement of
+        // the same headers from a healthy or reconnected peer is not skipped
+        // as already present in `sc`.
         let mut all_matching_txs: Vec<MsgTx> = Vec::new();
-        if self.wallet.rescan_point()?.is_none() {
-            let mut matched_map = self.scan_chain(ctx, rp, &best, bmap)?;
-            for node in &mut best {
-                let txs = matched_map.remove(&node.hash).unwrap_or_default();
-                all_matching_txs.extend(txs.iter().cloned());
-                node.relevant_txs = Some(txs);
+        let switch_res: Result<Vec<BlockNode>, AnyError> = (|| {
+            let best_hashes: Vec<Hash> = best.iter().map(|n| n.hash).collect();
+            let filters = rp.cfilters_v2(ctx, &best_hashes)?;
+            if filters.len() != best.len() {
+                return Err(Error::from_parts(
+                    Op::from(op),
+                    Kind::Protocol,
+                    Some(AnyError::new(format!(
+                        "peer returned {} cfilters for {} announced blocks",
+                        filters.len(),
+                        best.len()
+                    ))),
+                )
+                .into());
             }
-        }
+            let net = self.wallet.chain_params().net;
+            for (node, fp) in best.iter_mut().zip(filters) {
+                cfilter_v2_header_commitment(
+                    net,
+                    &node.header,
+                    &fp.filter,
+                    fp.proof_index,
+                    &fp.proof_hashes,
+                )?;
+                node.filter_v2 = Some(fp.filter);
+            }
 
-        let prev = self.wallet.chain_switch(ctx, &mut sc, &best)?;
+            // If transactions are current (`rescan_point == None`), scan the chain
+            // for relevant transactions and set `relevant_txs = Some(...)` so
+            // `ChainSwitch` advances the processed-transactions marker!
+            if self.wallet.rescan_point()?.is_none() {
+                let mut matched_map = self.scan_chain(ctx, rp, &best, bmap)?;
+                for node in &mut best {
+                    let txs = matched_map.remove(&node.hash).unwrap_or_default();
+                    all_matching_txs.extend(txs.iter().cloned());
+                    node.relevant_txs = Some(txs);
+                }
+            }
+
+            self.wallet.chain_switch(ctx, &mut sc, &best)
+        })();
+
+        let prev = match switch_res {
+            Ok(prev) => prev,
+            Err(err) => {
+                sc.prune_chain(&best);
+                return Err(err);
+            }
+        };
         let reorg_depth = i32::try_from(prev.len()).unwrap_or(i32::MAX);
         if !prev.is_empty() {
             if let Some(l) = &self.log

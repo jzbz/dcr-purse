@@ -890,6 +890,12 @@ impl RemotePeer {
         self.latency_us.load(Ordering::Relaxed)
     }
 
+    /// Configured per-request stall timeout for this peer.
+    #[must_use]
+    pub fn stall_timeout(&self) -> Duration {
+        self.lp.cfg.stall_timeout
+    }
+
     fn record_latency(&self, elapsed: Duration) {
         let sample = (elapsed.as_micros() as u64).max(1);
         let prev = self.latency_us.load(Ordering::Relaxed);

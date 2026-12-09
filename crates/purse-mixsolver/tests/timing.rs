@@ -8,7 +8,7 @@
 //! - `speed_gate` (ignored; release only) is the gate of ADR-0010,
 //!   Decision 5: 21 fixed seeded instances at `mtot` = 512, timed one at a
 //!   time on one thread, fail if the median exceeds 1 s. The gate is
-//!   defined on the slowest CI runner (`ubuntu-24.04-arm`). Build first,
+//!   defined on the slowest CI runner (`ubuntu-26.04-arm`). Build first,
 //!   unpinned, then pin only the measurement to one core (under `taskset`
 //!   cargo would build with one job, every rustc confined to that core):
 //!

@@ -41,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-26.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
       # purse-snacl's processor_count_is_gos also runs its leg under a CPU
@@ -147,7 +147,7 @@ jobs:
   mixsolver-speed-gate:
     name: mixsolver speed gate (ADR-0010)
     # The gate is a 1 s median at 512 roots on the slowest runner.
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install

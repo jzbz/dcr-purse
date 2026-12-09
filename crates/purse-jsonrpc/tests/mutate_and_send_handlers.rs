@@ -1424,12 +1424,16 @@ fn test_phase9_and_phase11_deferred_stubs_and_dead_names() {
     // Live handler now calls Wallet::lookup_vsp -> NotExist (-4 wallet error).
     assert_eq!(code, -4, "unexpected err: {msg}");
     assert!(msg.contains("not found"), "unexpected msg: {msg}");
-    let (code, _) = err_code(addr2, "mixaccount", "[]");
-    assert_eq!(code, -1);
+    // Live handlers now invoke Wallet::mix_account / Wallet::mix_output.
+    // This fixture wallet was opened with mixing_enabled = false -> -4 wallet error.
+    let (code, msg) = err_code(addr2, "mixaccount", "[]");
+    assert_eq!(code, -4, "unexpected err: {msg}");
+    assert!(msg.contains("disabled"), "unexpected msg: {msg}");
     let (code, _) = err_code(addr2, "mixoutput", r#"["bad-op"]"#);
     assert_eq!(code, -4);
-    let (code, _) = err_code(addr2, "mixoutput", &format!(r#"["{good_hash}:0"]"#));
-    assert_eq!(code, -1);
+    let (code, msg) = err_code(addr2, "mixoutput", &format!(r#"["{good_hash}:0"]"#));
+    assert_eq!(code, -4, "unexpected err: {msg}");
+    assert!(msg.contains("disabled"), "unexpected msg: {msg}");
     srv2.stop();
 }
 
@@ -1482,6 +1486,92 @@ fn test_purchaseticket_signed_and_unsigned_jsonrpc() {
     assert!(
         backend.published_hashes().len() >= 2,
         "expected split + ticket published"
+    );
+
+    srv.stop();
+}
+
+#[test]
+fn test_mixing_jsonrpc_live_mixaccount_mixoutput_and_getcoinjoins() {
+    let dir = temp_test_dir("mixing_live");
+    let store = Arc::new(
+        purse_store::OpenOptions::new()
+            .create(&dir.join("wallet.redb"))
+            .expect("create store"),
+    );
+    let params = simnet_params();
+    purse_wallet::create(
+        &store,
+        &params,
+        PUB_PASS,
+        PRIV_PASS,
+        Some(&[0x66; 32]),
+        &mut purse_snacl::OsRandom,
+        &purse_snacl::Limits::DEFAULT,
+    )
+    .expect("create wallet");
+    let wcfg = purse_wallet::Config {
+        gap_limit: 20,
+        relay_fee: Amount(10_000),
+        mixing_enabled: true,
+        mix_split_limit: 4,
+        ..purse_wallet::Config::default()
+    };
+    let w = Arc::new(
+        Wallet::open(
+            store,
+            params.clone(),
+            PUB_PASS,
+            wcfg,
+            Box::new(purse_snacl::OsRandom),
+            purse_snacl::Limits::DEFAULT,
+        )
+        .expect("open wallet"),
+    );
+    w.unlock(PRIV_PASS, None).expect("unlock");
+    w.store()
+        .update(|tx| w.manager().new_account(tx, b"mixed"))
+        .expect("create mixed acct");
+    let backend = Arc::new(RecordingBackend::new());
+    w.set_network_backend(Some(Arc::clone(&backend) as Arc<dyn NetworkBackend>));
+
+    let src: Arc<dyn WalletSource> = Arc::new(StaticWalletSource::new(Some(Arc::clone(&w))));
+    let mut cfg = ServerConfig::new(params);
+    cfg.mixing_enabled = true;
+    cfg.mix_account = "mixed".to_string();
+    cfg.mix_branch = 0;
+    cfg.mix_change_account = "default".to_string();
+    cfg.ticket_split_account = "mixed".to_string();
+    let srv =
+        Server::start(Ctx::background(), cfg, src, vec![bind_ephemeral()]).expect("start server");
+    let addr = srv.listen_addrs()[0];
+
+    // 1. mixaccount on empty wallet succeeds with JSON null.
+    let res = ok_result(addr, "mixaccount", "[]");
+    assert!(res.is_null(), "expected null from mixaccount, got {res}");
+
+    // 2. getcoinjoinsbyacct returns empty JSON object.
+    let cj_map = ok_result(addr, "getcoinjoinsbyacct", "[]");
+    assert_eq!(cj_map.as_object().expect("object").len(), 0);
+
+    // 3. mixoutput with unknown outpoint reaches Wallet::mix_output -> -4.
+    let missing_hash = "11".repeat(32);
+    let (code, msg) = err_code(addr, "mixoutput", &format!(r#"["{missing_hash}:0"]"#));
+    assert_eq!(code, -4, "expected -4 for missing outpoint, got {msg}");
+
+    // 4. purchaseticket with mixing_enabled reaches mixed_split -> dicemix
+    //    ("mixing client is not running") rather than the old Phase 11 stub.
+    let a0 = ok_result(addr, "getnewaddress", "[]")
+        .as_str()
+        .unwrap()
+        .to_string();
+    let decoded = decode_address(&a0, &simnet_params()).unwrap();
+    seed_confirmed_funding_tx(&w, vec![(decoded, 10_000_000_000)]);
+    let (code, msg) = err_code(addr, "purchaseticket", r#"["default", 1, 1]"#);
+    assert_eq!(code, -4, "expected -4 from dicemix, got {msg}");
+    assert!(
+        msg.contains("mixing client is not running"),
+        "expected live dicemix error, got: {msg}"
     );
 
     srv.stop();

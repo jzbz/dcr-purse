@@ -254,9 +254,9 @@ impl TB {
             let (buy_ctx, buy_cancel) = run_ctx.with_cancel();
             cancels.push(buy_cancel);
 
-            if cfg_snap.buy_tickets && multiple > 0 {
+            let cfg_arc = Arc::new(cfg_snap);
+            if cfg_arc.buy_tickets && multiple > 0 {
                 let sdiff_cell: Arc<OnceLock<Amount>> = Arc::new(OnceLock::new());
-                let cfg_arc = Arc::new(cfg_snap);
                 let header_arc = Arc::new(tip_header);
                 let pass_arc: Arc<[u8]> = Arc::from(passphrase);
 
@@ -304,6 +304,35 @@ impl TB {
                     {
                         handles.push(handle);
                     }
+                }
+            }
+
+            // Mix unmixed change outputs on tip change when both `--mixchange`
+            // and `--mixing` are configured (`ticketbuyer/tb.go:196-205, 323-336`).
+            // Uses `run_ctx` (not `buy_ctx`) so stake-difficulty window cancels
+            // do not interrupt in-flight change mixes.
+            if cfg_arc.mix_change && cfg_arc.mixing {
+                let w = Arc::clone(&self.wallet);
+                let cfg = Arc::clone(&cfg_arc);
+                let mix_ctx = run_ctx.clone();
+                let log = self.log.clone();
+                if let Ok(handle) = thread::Builder::new()
+                    .name("ticketbuyer-mix".to_string())
+                    .spawn(move || {
+                        if let Err(err) = w.mix_account(
+                            &mix_ctx,
+                            cfg.change_account,
+                            cfg.mixed_account,
+                            cfg.mixed_account_branch,
+                        ) {
+                            let is_quiet = mix_ctx.is_done() || is_context_cancel(&err);
+                            if !is_quiet && let Some(l) = &log {
+                                l.error(&format!("Account mixing failed: {err}"));
+                            }
+                        }
+                    })
+                {
+                    handles.push(handle);
                 }
             }
         }

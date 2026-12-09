@@ -1399,28 +1399,27 @@ pub(crate) fn handle_process_unmanaged_ticket(
     Ok("null".to_string())
 }
 
-/// `mixaccount` (`methods.go:5649-5677`; Phase 11 deferred backend).
+/// `mixaccount` (`methods.go:5649-5677`).
 pub(crate) fn handle_mix_account(
     srv: &ServerInner,
-    _ctx: &Ctx,
+    ctx: &Ctx,
     _fields: &[GoValue],
 ) -> Result<String, RPCError> {
     if !srv.mixing_enabled {
         return Err(rpc_error(codes::WALLET, "Mixing is not configured"));
     }
     let w = loaded_wallet(srv)?;
-    let _mix_acct = account_number_or_not_found(&w, &srv.mix_account)?;
-    let _change_acct = account_number_or_not_found(&w, &srv.mix_change_account)?;
-    Err(rpc_error(
-        codes::UNIMPLEMENTED,
-        "CoinShuffle++ account mixing is not yet implemented (Phase 11)",
-    ))
+    let mix_acct = account_number_or_not_found(&w, &srv.mix_account)?;
+    let change_acct = account_number_or_not_found(&w, &srv.mix_change_account)?;
+    w.mix_account(ctx, change_acct, mix_acct, srv.mix_branch)
+        .map_err(|err| convert_any_error(&err))?;
+    Ok("null".to_string())
 }
 
-/// `mixoutput` (`methods.go:5613-5647`; Phase 11 deferred backend).
+/// `mixoutput` (`methods.go:5613-5647`).
 pub(crate) fn handle_mix_output(
     srv: &ServerInner,
-    _ctx: &Ctx,
+    ctx: &Ctx,
     fields: &[GoValue],
 ) -> Result<String, RPCError> {
     if !srv.mixing_enabled {
@@ -1428,13 +1427,12 @@ pub(crate) fn handle_mix_output(
     }
     let w = loaded_wallet(srv)?;
     let outpoint_str = req_str(fields, 0)?;
-    let _outpoint = parse_outpoint(outpoint_str).map_err(|err| rpc_error(codes::WALLET, err))?;
-    let _mix_acct = account_number_or_not_found(&w, &srv.mix_account)?;
-    let _change_acct = account_number_or_not_found(&w, &srv.mix_change_account)?;
-    Err(rpc_error(
-        codes::UNIMPLEMENTED,
-        "CoinShuffle++ output mixing is not yet implemented (Phase 11)",
-    ))
+    let outpoint = parse_outpoint(outpoint_str).map_err(|err| rpc_error(codes::WALLET, err))?;
+    let mix_acct = account_number_or_not_found(&w, &srv.mix_account)?;
+    let change_acct = account_number_or_not_found(&w, &srv.mix_change_account)?;
+    w.mix_output(ctx, &outpoint, change_acct, mix_acct, srv.mix_branch)
+        .map_err(|err| convert_any_error(&err))?;
+    Ok("null".to_string())
 }
 
 // -----------------------------------------------------------------------------

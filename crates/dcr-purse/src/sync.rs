@@ -19,10 +19,12 @@ use purse_jsonrpc::BackendKind;
 use purse_logging::SubsystemLogger;
 use purse_p2p::AddrBook;
 use purse_rpcsync::{
-    DEFAULT_RECONNECT_DELAY, LogLevel as SyncLogLevel, RpcOptions, SyncLogger, VotingHook,
-    WalletVotingHook, rpc_sync_loop,
+    DEFAULT_RECONNECT_DELAY, LogLevel as SyncLogLevel, MixingHook, RpcOptions, SyncLogger,
+    VotingHook, WalletMixingHook, WalletVotingHook, rpc_sync_loop,
 };
-use purse_spv::{DEFAULT_SPV_RESTART_DELAY, SpvLoopOptions, spv_sync_loop};
+use purse_spv::{
+    DEFAULT_SPV_RESTART_DELAY, SpvLoopOptions, SpvMixingHook, WalletSpvMixingHook, spv_sync_loop,
+};
 use purse_wallet::Wallet;
 
 use crate::rpcsetup::DaemonWalletSource;
@@ -87,6 +89,8 @@ pub(crate) fn spawn_rpc_sync_loop(
             let source_for_cb = Arc::clone(&wallet_source);
             let voting_hook: Arc<dyn VotingHook> =
                 Arc::new(WalletVotingHook::new(Arc::clone(&wallet)));
+            let mixing_hook: Arc<dyn MixingHook> =
+                Arc::new(WalletMixingHook::new(Arc::clone(&wallet)));
             rpc_sync_loop(
                 &ctx,
                 wallet,
@@ -113,6 +117,7 @@ pub(crate) fn spawn_rpc_sync_loop(
                 },
                 move |syncer| {
                     syncer.set_voting_hook(Some(Arc::clone(&voting_hook)));
+                    syncer.set_mixing_hook(Some(Arc::clone(&mixing_hook)));
                     source_for_cb.set_active_syncer(Some(Arc::downgrade(syncer)));
                 },
                 DEFAULT_RECONNECT_DELAY,
@@ -204,7 +209,12 @@ pub(crate) fn spawn_spv_sync_loop(
         .name("spv-sync-loop".to_string())
         .spawn(move || {
             let source_for_cb = Arc::clone(&wallet_source);
+            let mixing_hook: Arc<dyn SpvMixingHook> =
+                Arc::new(WalletSpvMixingHook::new(Arc::clone(&wallet)));
             spv_sync_loop(&ctx, wallet, addr_book, opts, move |syncer| {
+                if let Some(ref s) = syncer {
+                    s.set_mixing_hook(Some(Arc::clone(&mixing_hook)));
+                }
                 source_for_cb.set_active_spv_syncer(syncer.as_ref().map(Arc::downgrade));
             });
             wallet_source.set_active_spv_syncer(None);

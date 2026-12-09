@@ -226,12 +226,9 @@ fn run_inner(
     if !cfg.mem_profile.is_empty() {
         dcrw_log.warn("Go memory profiling (--memprofile) is not built into dcr-purse; ignoring");
     }
-
-    // Phase 8 OQ7 (a): fail explicitly with clear phase-deferred errors for
-    // Phases 10 and 11 features.
-    if let Some(reason) = check_phase_deferred_flags(&cfg) {
-        dcrw_log.error(reason);
-        return 1;
+    // ADR-0010 D8: mixing roots are solved in process via `purse-mixsolver`.
+    if cfg.mixing_enabled && cfg.cspp_solver.explicitly_set() {
+        dcrw_log.warn("--csppsolver is ignored: mixing roots are solved in process");
     }
 
     if ctx.is_done() {
@@ -275,6 +272,7 @@ fn run_inner(
         // Attach subsystem loggers and SOCKS proxy dialer for VSP HTTP calls.
         w.set_wallet_logger(Some(log_backend.logger("WLLT")));
         w.set_vsp_logger(Some(log_backend.logger("VSPC")));
+        w.set_mixc_logger(log_backend.logger("MIXC"));
         if !cfg.proxy.is_empty() {
             let circuit_limit = u32::try_from(cfg.circuit_limit.max(0)).unwrap_or(0);
             let dial_fn = build_dial_fn(Some(SocksProxy {
@@ -447,52 +445,64 @@ fn run_inner(
             }
         }
 
-        if cfg.enable_ticket_buyer {
-            let purchase_name = if cfg.purchase_account.is_empty() {
-                "default"
-            } else {
-                cfg.purchase_account.as_str()
+        if cfg.enable_ticket_buyer || cfg.mix_change {
+            let mut purchase_acct = 0u32;
+            let mut voting_acct = 0u32;
+            let mut mixed_acct = 0u32;
+            let mut change_acct = 0u32;
+            let mut ticket_split_acct = 0u32;
+
+            let mut lookup_err: Option<(&'static str, String)> = None;
+            let mut lookup = |flag: &'static str, name: &str| -> u32 {
+                if lookup_err.is_some() {
+                    return 0;
+                }
+                match w_for_tb.account_number(name.as_bytes()) {
+                    Ok(n) => n,
+                    Err(_) => {
+                        lookup_err = Some((flag, name.to_string()));
+                        0
+                    }
+                }
             };
-            let purchase_acct = match w_for_tb.account_number(purchase_name.as_bytes()) {
-                Ok(n) => n,
-                Err(err) => {
-                    dcrw_log.error(&format!(
-                        "Unable to resolve purchase account {purchase_name}: {err}"
-                    ));
+
+            if cfg.enable_ticket_buyer {
+                let purchase_name = if cfg.purchase_account.is_empty() {
+                    "default"
+                } else {
+                    cfg.purchase_account.as_str()
+                };
+                purchase_acct = lookup("purchaseaccount", purchase_name);
+
+                if cfg.mixing_enabled && cfg.tb_opts.voting_account.is_empty() {
+                    dcrw_log.error("cannot run mixed ticketbuyer without --votingaccount");
                     w_for_tb.stop_vsp_clients();
                     return 1;
                 }
-            };
-            let voting_acct = if !cfg.tb_opts.voting_account.is_empty() {
-                match w_for_tb.account_number(cfg.tb_opts.voting_account.as_bytes()) {
-                    Ok(n) => n,
-                    Err(err) => {
-                        dcrw_log.error(&format!(
-                            "Unable to resolve voting account {}: {err}",
-                            cfg.tb_opts.voting_account
-                        ));
-                        w_for_tb.stop_vsp_clients();
-                        return 1;
-                    }
+                if !cfg.tb_opts.voting_account.is_empty() {
+                    voting_acct = lookup("ticketbuyer.votingaccount", &cfg.tb_opts.voting_account);
+                } else {
+                    voting_acct = purchase_acct;
                 }
-            } else {
-                purchase_acct
-            };
-            let change_acct = if !cfg.change_account.is_empty() {
-                match w_for_tb.account_number(cfg.change_account.as_bytes()) {
-                    Ok(n) => n,
-                    Err(err) => {
-                        dcrw_log.error(&format!(
-                            "Unable to resolve change account {}: {err}",
-                            cfg.change_account
-                        ));
-                        w_for_tb.stop_vsp_clients();
-                        return 1;
-                    }
+                if !cfg.change_account.is_empty() {
+                    change_acct = lookup("changeaccount", &cfg.change_account);
+                } else {
+                    change_acct = purchase_acct;
                 }
-            } else {
-                purchase_acct
-            };
+            }
+            if (cfg.enable_ticket_buyer && cfg.mixing_enabled) || cfg.mix_change {
+                mixed_acct = lookup("mixedaccount", &cfg.mixed_account_name);
+                change_acct = lookup("changeaccount", &cfg.change_account);
+            }
+            if cfg.enable_ticket_buyer && cfg.mixing_enabled {
+                ticket_split_acct = lookup("ticketsplitaccount", &cfg.ticket_split_account);
+            }
+
+            if let Some((flag, name)) = lookup_err {
+                dcrw_log.error(&format!("{flag}: account \"{name}\" does not exist"));
+                w_for_tb.stop_vsp_clients();
+                return 1;
+            }
 
             let tb_cfg = TicketBuyerConfig {
                 buy_tickets: cfg.enable_ticket_buyer,
@@ -501,9 +511,9 @@ fn run_inner(
                 maintain: Amount(cfg.tb_opts.balance_to_maintain_absolute),
                 limit: i64::try_from(cfg.tb_opts.limit).unwrap_or(i64::MAX),
                 mixing: cfg.mixing_enabled,
-                mixed_account: 0,
+                mixed_account: mixed_acct,
                 mixed_account_branch: cfg.mixed_branch,
-                ticket_split_account: 0,
+                ticket_split_account: ticket_split_acct,
                 change_account: change_acct,
                 mix_change: cfg.mix_change,
                 vsp: vsp_client.clone(),
@@ -632,17 +642,6 @@ fn run_create_watching_only(loaded: LoadedConfig, log_backend: &Arc<LogBackend>)
 
 fn init_log_file(backend: &LogBackend, spec: &FileLoggingSpec) -> io::Result<()> {
     backend.init_log_rotator(&spec.log_file, spec.size_kib)
-}
-
-/// Checks for features deferred past Phase 10 (Phase 8 OQ7 (a)).
-fn check_phase_deferred_flags(cfg: &Config) -> Option<&'static str> {
-    if cfg.mixing_enabled || cfg.mix_change {
-        return Some(
-            "CoinShuffle++ mixing (--mixing / --mixchange) is deferred to Phase 11 \
-             (not yet implemented in dcr-purse)",
-        );
-    }
-    None
 }
 
 enum OpenOutcome {

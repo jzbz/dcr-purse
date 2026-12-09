@@ -22,6 +22,7 @@ use dcroxide_wire::{BlockHeader, MsgBlock, MsgTx, OutPoint, TX_TREE_REGULAR, TxI
 use purse_ctx::{Cancel, Ctx};
 use purse_dcrutil::Amount;
 use purse_errors::{AnyError, Kind};
+use purse_logging::{LogBackend, LogFlags};
 use purse_snacl::{Limits, OsRandom};
 use purse_store::{Hash32, HeaderBytes, OpenOptions};
 use purse_testutil::oracle_or_skip;
@@ -369,4 +370,189 @@ fn tb_run_buys_on_tip_change_respects_window_edge_maintain_limit_and_shutdown() 
     let res = handle.join().expect("TB thread join");
     assert!(res.is_err(), "cancelled TB::run returns context error");
     assert!(stop_t0.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn tb_run_mix_change_dispatches_mix_account_on_tip_change() {
+    let sdiff = 200_000_000;
+    let store = Arc::new(
+        OpenOptions::new()
+            .create_on_backend(redb::backends::InMemoryBackend::new(), |_| Ok(()))
+            .expect("memory store"),
+    );
+    let params = simnet_params();
+    create(
+        &store,
+        &params,
+        b"pub",
+        b"priv",
+        Some(&[0x78; 32]),
+        &mut OsRandom,
+        &Limits::DEFAULT,
+    )
+    .unwrap();
+    let cfg = WalletConfig {
+        gap_limit: 20,
+        account_gap_limit: 10,
+        relay_fee: Amount(10_000),
+        mixing_enabled: true,
+        mix_split_limit: 4,
+        ..WalletConfig::default()
+    };
+    let w = Arc::new(
+        Wallet::open(
+            store,
+            params,
+            b"pub",
+            cfg,
+            Box::new(OsRandom),
+            Limits::DEFAULT,
+        )
+        .unwrap(),
+    );
+    let backend = RecordingBackend::new(Amount(sdiff));
+    w.set_network_backend(Some(backend));
+
+    let ctx = Ctx::background();
+    w.unlock(b"priv", None).unwrap();
+    let addr = w.new_external_address(&ctx, 0, GapPolicy::Error).unwrap();
+    let (ver, pk) = addr.payment_script();
+    let funding_tx = MsgTx {
+        version: 1,
+        tx_in: vec![TxIn {
+            previous_out_point: OutPoint {
+                hash: Hash([0x56; 32]),
+                index: 0,
+                tree: TX_TREE_REGULAR,
+            },
+            sequence: u32::MAX,
+            value_in: 100_010_000,
+            block_height: 0,
+            block_index: u32::MAX,
+            signature_script: Vec::new(),
+        }],
+        tx_out: vec![TxOut {
+            value: 100_000_000,
+            version: ver,
+            pk_script: pk,
+        }],
+        ..MsgTx::default()
+    };
+    let mut prev = w.chain_params().genesis_hash;
+    let empty_cf = FilterV2::from_bytes(blockcf2::B, blockcf2::M, &[]).unwrap();
+    w.store()
+        .update(|dbtx| -> Result<(), AnyError> {
+            for h in 1..=3u32 {
+                let hdr = BlockHeader {
+                    version: 1,
+                    prev_block: prev,
+                    merkle_root: Hash::ZERO,
+                    stake_root: Hash::ZERO,
+                    vote_bits: 1,
+                    final_state: [0; 6],
+                    voters: 0,
+                    fresh_stake: 0,
+                    revocations: 0,
+                    pool_size: 0,
+                    bits: 0,
+                    sbits: sdiff,
+                    height: h,
+                    size: 0,
+                    timestamp: 1_700_000_000u32 + h * 10,
+                    nonce: 0,
+                    extra_data: [0; 32],
+                    stake_version: 0,
+                };
+                let bh = hdr.block_hash();
+                let bh32 = Hash32(bh.0);
+                let bytes = HeaderBytes(hdr.serialize());
+                let meta = BlockMeta::from_header(&bh32, &bytes);
+                w.tx_store()
+                    .extend_main_chain(dbtx, &bytes, &bh32, Some(empty_cf.bytes()))?;
+                if h == 1 {
+                    let rec = TxRecord::from_msg_tx(funding_tx.clone(), 1_700_000_010).unwrap();
+                    w.tx_store().insert_mined_tx(dbtx, &rec, &bh32)?;
+                    w.tx_store()
+                        .add_credit(dbtx, &rec, Some(&meta), 0, false, 0)?;
+                }
+                if h == 3 {
+                    w.tx_store()
+                        .update_processed_txs_block_marker(dbtx, &bh32)?;
+                }
+                prev = bh;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // Capture TKBY logs into a shared buffer to verify mix_change invokes
+    // Wallet::mix_account (which reaches dicemix -> "mixing client is not running").
+    struct BufWriter(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for BufWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log_buf = Arc::new(Mutex::new(Vec::new()));
+    let log_backend = LogBackend::with_writer(
+        Box::new(BufWriter(Arc::clone(&log_buf))),
+        LogFlags::default(),
+        0,
+    );
+    let tkby_log = log_backend.logger("TKBY");
+
+    let tb = Arc::new(
+        TB::new(
+            Arc::clone(&w),
+            TbConfig {
+                buy_tickets: false,
+                account: 0,
+                voting_account: 0,
+                change_account: 0,
+                mixing: true,
+                mixed_account: 0,
+                mixed_account_branch: 0,
+                ticket_split_account: 0,
+                mix_change: true,
+                ..TbConfig::default()
+            },
+        )
+        .with_logger(Some(tkby_log)),
+    );
+
+    let (run_ctx, cancel) = Ctx::background().with_cancel();
+    let tb_bg = Arc::clone(&tb);
+    let ctx_bg = run_ctx.clone();
+    let handle = thread::spawn(move || tb_bg.run(&ctx_bg, b"priv"));
+    thread::sleep(Duration::from_millis(30));
+
+    w.ntfn_server()
+        .notify_main_chain_tip_changed(MainTipChangedNotification {
+            attached_blocks: vec![prev],
+            detached_blocks: Vec::new(),
+            new_height: 3,
+        });
+
+    let start = Instant::now();
+    let mut saw_mix = false;
+    while start.elapsed() < Duration::from_secs(3) {
+        let text = String::from_utf8_lossy(&log_buf.lock().unwrap()).into_owned();
+        if text.contains("Account mixing failed") && text.contains("mixing client is not running") {
+            saw_mix = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        saw_mix,
+        "mix_change must dispatch Wallet::mix_account on tip change; logs: {}",
+        String::from_utf8_lossy(&log_buf.lock().unwrap())
+    );
+
+    cancel.cancel();
+    let _ = handle.join().expect("tb thread join");
 }

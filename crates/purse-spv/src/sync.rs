@@ -755,6 +755,32 @@ impl Syncer {
             }
         }
 
+        // 2b. Wallet background tasks (StakeShuffle mixing client, `spv/sync.go:447-459`).
+        if self.mixing_enabled() {
+            let w = Arc::clone(&self.wallet);
+            let c = gctx.clone();
+            let gc = Arc::clone(&gcancel_cell);
+            let re = Arc::clone(&run_err);
+            if let Ok(h) = thread::Builder::new()
+                .name("spv-wallet-run".to_string())
+                .spawn(move || {
+                    if let Err(err) = w.run(&c)
+                        && !c.is_done()
+                    {
+                        {
+                            let mut g = re.lock().unwrap_or_else(PoisonError::into_inner);
+                            if g.is_none() {
+                                *g = Some(err);
+                            }
+                        }
+                        let _ = gc.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    }
+                })
+            {
+                handles.push(h);
+            }
+        }
+
         // 3. Peer acquisition threads (persistent OR candidate discovery).
         if !persistent.is_empty() {
             for addr in persistent {

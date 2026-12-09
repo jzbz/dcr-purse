@@ -353,7 +353,7 @@ pub(crate) fn start_rpc_servers(
             build_metadata: version::normalized_build_metadata(),
         };
         scfg.mixing_enabled = cfg.mixing_enabled;
-        scfg.mix_account = cfg.mixed_account.clone();
+        scfg.mix_account = cfg.mixed_account_name.clone();
         scfg.mix_branch = cfg.mixed_branch;
         scfg.mix_change_account = cfg.change_account.clone();
         scfg.ticket_split_account = cfg.ticket_split_account.clone();

@@ -251,29 +251,110 @@ fn createtemp_misuse_and_phase_deferred_flags_exit_1() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
 
-    // OQ7 (a): remaining phase-deferred flags fail explicitly with clear message.
+    // Phase 11 P4: --enableticketbuyer + --mixing requires --ticketbuyer.votingaccount.
     {
-        let (flag, expected_phase) = ("--mixing", "Phase 11");
         let out = Command::new(bin_path())
             .arg(format!("--appdata={}", tmp.path().display()))
             .arg("--simnet")
+            .arg("--createtemp")
+            .arg("--offline")
             .arg("--nofilelogging")
-            .arg("--noinitialload")
+            .arg("--nogrpc")
             .arg("--username=u")
             .arg("--password=p")
-            .arg("--nogrpc")
-            .arg(flag)
+            .arg(format!("--rpclisten=127.0.0.1:{}", free_loopback_port()))
+            .arg("--enableticketbuyer")
+            .arg("--mixing")
+            .arg("--mixedaccount=default/0")
+            .arg("--changeaccount=default")
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(1), "flag {flag} should exit 1");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "mixed ticketbuyer without votingaccount must exit 1"
+        );
         let combined = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(
-            combined.contains(expected_phase),
-            "flag {flag} expected {expected_phase}, got: {combined}"
+            combined.contains("cannot run mixed ticketbuyer without --votingaccount"),
+            "expected missing votingaccount message, got: {combined}"
+        );
+    }
+
+    // Phase 11 P4 + ADR-0010: --mixing starts cleanly, warns on --csppsolver,
+    // and serves live mixaccount / getcoinjoinsbyacct over JSON-RPC.
+    {
+        let mix_tmp = TempDir::new().unwrap();
+        let port = free_loopback_port();
+        let listen_addr = format!("127.0.0.1:{port}");
+        let child = Command::new(bin_path())
+            .arg(format!("--appdata={}", mix_tmp.path().display()))
+            .arg("--simnet")
+            .arg("--createtemp")
+            .arg("--offline")
+            .arg("--nofilelogging")
+            .arg("--nogrpc")
+            .arg(format!("--rpclisten={listen_addr}"))
+            .arg("--username=mixuser")
+            .arg("--password=mixpass")
+            .arg("--mixing")
+            .arg("--mixedaccount=default/0")
+            .arg("--changeaccount=default")
+            .arg("--csppsolver=/custom/csppsolver")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn mixing dcr-purse");
+
+        let cert_path = mix_tmp.path().join("rpc.cert");
+        let ca_pem = wait_for_file(&cert_path, Duration::from_secs(10));
+        wait_for_tcp(&listen_addr, Duration::from_secs(10));
+
+        let (status, resp) = tls_jsonrpc_post(
+            &listen_addr,
+            &ca_pem,
+            None,
+            Some(("mixuser", "mixpass")),
+            r#"{"jsonrpc":"1.0","id":1,"method":"mixaccount","params":[]}"#,
+        );
+        assert_eq!(status, 200);
+        assert!(resp["error"].is_null(), "mixaccount error: {resp}");
+        assert!(resp["result"].is_null(), "mixaccount result: {resp}");
+
+        let (status, resp) = tls_jsonrpc_post(
+            &listen_addr,
+            &ca_pem,
+            None,
+            Some(("mixuser", "mixpass")),
+            r#"{"jsonrpc":"1.0","id":2,"method":"getcoinjoinsbyacct","params":[]}"#,
+        );
+        assert_eq!(status, 200);
+        assert!(resp["error"].is_null(), "getcoinjoinsbyacct error: {resp}");
+        assert_eq!(resp["result"].as_object().unwrap().len(), 0);
+
+        let (status, _) = tls_jsonrpc_post(
+            &listen_addr,
+            &ca_pem,
+            None,
+            Some(("mixuser", "mixpass")),
+            r#"{"jsonrpc":"1.0","id":3,"method":"stop","params":[]}"#,
+        );
+        assert_eq!(status, 200);
+
+        let out = child.wait_with_output().expect("wait mixing daemon");
+        assert_eq!(out.status.code(), Some(0));
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("--csppsolver is ignored: mixing roots are solved in process"),
+            "expected ADR-0010 csppsolver warning, got: {combined}"
         );
     }
 }

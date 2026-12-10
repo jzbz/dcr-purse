@@ -36,16 +36,18 @@ The brief's Phase 11 exit (section 6, Phase 11, Milestone M6, governed by
 6. Full 4-platform CI green across Linux x86-64, Linux arm64, macOS, and
    Windows (`PURSE_REQUIRE_ORACLE=1`).
 
-*Status: **verified — awaiting formal owner closure** (2026-12-08): all
+*Status: **closed** (2026-12-09, decided, project owner, Phase 13 OQ6 (a)): all
 implementation slices (`P0–P7`), Go oracle differentials, direct cross-language
 Go/Rust `mixinterop` honest & CT/SR/DC/CM disruption tests, desktop ASan fuzz
 soaks (`sntrup_decapsulate` & `mix_msg`), live Milestone M6 mixed-fleet simnet
 acceptance (`dcrd release-v2.1.7` + `dcroxide 1587ca1` + Go `dcrwallet
-54b85b33`), and live empirical `Q16` `OP_SSTXCHANGE` proof are complete. Live
-public `testnet3` 3-minute-epoch SPV sync and epoch ticking passed, while live
-4-peer `testnet3` coinjoin broadcast remains pending tDCR faucet funding (see
-§5 below). `sntrup4591761`, `purse-mixsolver`, and `purse-mixclient` remain
-`ported` until formal owner Phase 11 / Milestone M6 closure.*
+54b85b33`), live empirical `Q16` `OP_SSTXCHANGE` proof, and 16/16 4-platform
+GitHub Actions CI run `48410344731` at `3d46220` (`Constant time` run
+`48410344637` green) are complete. Live public `testnet3` 3-minute-epoch SPV
+sync and epoch ticking passed, while optional live 4-peer `testnet3` coinjoin
+broadcast remains deferred pending tDCR faucet funding (see §5 below).
+`sntrup4591761`, `purse-mixsolver`, and `purse-mixclient` are promoted to
+`pinned` in [PARITY.md](PARITY.md) and [README.md](../README.md).*
 
 Parity pin: `dcrwallet 54b85b33` (`54b85b336077587eaf20112dc695355ce06fc76e`).
 `dcroxide` revision: `1587ca1` (`1587ca1917c120f18e9be40917b1ebc6f3b197fa`).
@@ -222,25 +224,26 @@ Executed live on 2026-12-08 on an x86_64 Linux desktop (`dcrd release-v2.1.7`,
 
 ## 6. 4-platform CI verification
 
-- Local pre-push verification (`cargo fmt --check`, `cargo clippy --workspace
-  --all-targets --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc
-  --workspace --no-deps --locked`, `PURSE_REQUIRE_ORACLE=1` test suites,
-  `tools/oracle` `go vet` & `go test`, `cargo deny check`, and `fuzz/` metadata)
-  passed on x86_64 Linux.
-- 4-platform GitHub Actions CI run on the P7 commit will be recorded here upon
-  formal owner closure.
+- **GitHub Actions CI run `48410344731` at `3d46220` (2026-12-09) — 16/16
+  GREEN:** `rustfmt + clippy`, `cargo doc (-D warnings)`, `test (ubuntu-latest)`,
+  `test (ubuntu-26.04-arm)`, `test (macos-latest)`, `test (windows-latest)`,
+  `test (overflow checks off, as release ships)`, `FLINT differential
+  (purse-mixsolver)`, `mixsolver speed gate (ADR-0010)`, `fuzz smoke (60s per
+  target)` (all 20 targets), `go vet and go test (tools/oracle)`, `go vet and
+  go test (tools/pinmove)`, `benchmark ratios against Go (ADR-0014, 2x)`,
+  `cargo-deny (licenses, advisories, sources, bans)`, `pure-Rust build check
+  (no C compiler, dcroxide ADR-0014)`, and `constant time, disassembly (wiped
+  base58 codecs, ADR-0012)` — plus `Constant time` timing workflow run
+  `48410344637` green on `3d46220`.
 
-## 7. Owner sign-off checklist (for formal Phase 11 / Milestone M6 closure)
+## 7. Owner sign-off checklist (completed 2026-12-09, Phase 13 OQ6 (a))
 
-On explicit owner approval (after verifying the 4-platform CI run on this
-commit):
-
-1. Promote `sntrup4591761`, `purse-mixsolver`, and `purse-mixclient` from
-   `ported` to `pinned` in [PARITY.md](PARITY.md) and [README.md](../README.md)
-   per OQ7 (a).
-2. Mark Phase 11 (Milestone M6) formally **closed** in `PHASE11-EXIT.md`,
-   `PARITY.md`, and `README.md`, citing the passing 15/15 4-platform CI run ID
-   and commit hash.
+1. **Done:** Promoted `sntrup4591761`, `purse-mixsolver`, and `purse-mixclient`
+   from `ported` to `pinned` in [PARITY.md](PARITY.md) and
+   [README.md](../README.md) per Phase 11 OQ7 (a) and Phase 13 OQ6 (a).
+2. **Done:** Marked Phase 11 (Milestone M6) formally **closed** in
+   `PHASE11-EXIT.md`, `PARITY.md`, and `README.md`, citing 16/16 4-platform CI
+   run `48410344731` at `3d46220`.
 
 ## 8. Carried to later phases
 

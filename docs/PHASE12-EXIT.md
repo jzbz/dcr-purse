@@ -35,15 +35,15 @@ The brief's Phase 12 exit (section 6, Phase 12, Milestone M7, governed by
    secret paths `≤ 1.15×` Go) against verbatim pinned Go
    `internal/rpc/rpcserver`, with 4-platform CI green.
 
-*Status: **verified — awaiting 4-platform CI green, optional live Decrediton
-GUI check, and formal owner closure** (2026-12-09): all implementation slices
-(`P0–P5`), automated headless `@grpc/grpc-js@1.13.6` Decrediton
-`release-v2.1.7` M7 acceptance (`P6`), the dedicated quiet `machine d1`
-ADR-0014 Phase 12 `grpc.*` run of record achieving 36/36 metrics strictly
+*Status: **closed** (2026-12-09, decided, project owner, Phase 13 OQ6 (a)): all
+implementation slices (`P0–P5`), automated headless `@grpc/grpc-js@1.13.6`
+Decrediton `release-v2.1.7` M7 acceptance (`P6`), the dedicated quiet `machine
+d1` ADR-0014 Phase 12 `grpc.*` run of record achieving 36/36 metrics strictly
 faster than Go (`0.006×`–`0.898×`, `P7`), desktop ASan libFuzzer soak on
-`grpc_proto`, and documentation (`P8`) are complete. `purse-walletrpc` and
-`purse-grpc` remain `ported` until formal owner Phase 12 / Milestone M7
-closure.*
+`grpc_proto`, documentation (`P8`), and 16/16 4-platform GitHub Actions CI run
+`48410344731` at `3d46220` (`Constant time` run `48410344637` green) are
+complete. `purse-walletrpc` and `purse-grpc` are promoted to `pinned` in
+[PARITY.md](PARITY.md) and [README.md](../README.md).*
 
 Parity pin: `dcrwallet 54b85b33` (`54b85b336077587eaf20112dc695355ce06fc76e`).
 `dcroxide` revision: `1587ca1` (`1587ca1917c120f18e9be40917b1ebc6f3b197fa`).
@@ -226,16 +226,20 @@ on 2026-12-09 as recommended `(a)` ([PHASE12-QUESTIONS.md](PHASE12-QUESTIONS.md)
 | `grpc.c1.nextaddress` | `165.65 µs` / `319.32 µs` (**0.519×**) | `226.99 µs` / `571.11 µs` (**0.397×**) | `168.72 µs` / `338.70 µs` (**0.498×**) |
 | `grpc.c8.nextaddress` | `987.62 µs` / `1.52 ms` (**0.650×**) | `1.10 ms` / `2.41 ms` (**0.457×**) | `124.99 µs` / `197.98 µs` (**0.631×**) |
 
-## 7. Owner sign-off checklist (for formal Phase 12 / Milestone M7 closure)
+## 7. Owner sign-off checklist (completed 2026-12-09, Phase 13 OQ6 (a))
 
-On explicit owner approval (after optional live Decrediton GUI check and
-passing 15/15 4-platform CI run):
+Verified on **16/16 4-platform GitHub Actions CI run `48410344731` at `3d46220`**
+(`ubuntu-latest`, `ubuntu-26.04-arm`, `macos-latest`, `windows-latest`,
+`overflow checks off`, 20-target `fuzz smoke`, `FLINT`, `mixsolver speed gate`,
+`cargo-deny`, `benchmark ratios`, `no-cc`, `constant time` disassembly,
+`clippy`, `doc`, `tools/oracle`, `tools/pinmove`; plus `Constant time` timing
+run `48410344637` green):
 
-1. Promote `purse-walletrpc` and `purse-grpc` from `ported` to `pinned` in
-   [PARITY.md](PARITY.md) and [README.md](../README.md).
-2. Mark Phase 12 (Milestone M7) formally **closed** in `PHASE12-EXIT.md`,
-   `PARITY.md`, and `README.md`, citing the passing 15/15 4-platform CI run ID
-   and commit hash.
+1. **Done:** Promoted `purse-walletrpc` and `purse-grpc` from `ported` to
+   `pinned` in [PARITY.md](PARITY.md) and [README.md](../README.md).
+2. **Done:** Marked Phase 12 (Milestone M7) formally **closed** in
+   `PHASE12-EXIT.md`, `PARITY.md`, and `README.md`, citing 16/16 4-platform CI
+   run `48410344731` at `3d46220`.
 
 ## 8. Carried to Phase 13 (Hardening & 1.0)
 

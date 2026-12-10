@@ -35,14 +35,17 @@ covers:
    follow-ups (`Counted` Rust I/O bytes/writes/syncs, active `PruneUnmined`,
    and 8 concurrent reader threads `>4`).
 
-*Status: **engineering slices P1–P7 complete — ready for operational pre-1.0
-soak, optional external audit, and `v2.2.0` release** (2026-12-09). All six
-Phase 13 open questions (`OQ1–OQ6`) were decided by the project owner on
-2026-12-09 as recommended `(a)` ([PHASE13-QUESTIONS.md](PHASE13-QUESTIONS.md)).
-Operational 1.0 gates that run over calendar time (multi-month paired mainnet
-soak via `tools/soak-mainnet/`, optional external security audit, upstream
-`dcrwallet v2.2.0` final tag pin, and final `OQ6` Phase 11/12 formal closure
-once 4-platform CI completes 15/15 green) are listed in §7 below.*
+*Status: **Phases 0–12 formally closed and all Phase 13 engineering slices
+(P1–P8) complete — ready for operational pre-1.0 soak, optional external audit,
+and `v2.2.0` release** (2026-12-09). All six Phase 13 open questions
+(`OQ1–OQ6`) were decided by the project owner on 2026-12-09 as recommended
+`(a)` ([PHASE13-QUESTIONS.md](PHASE13-QUESTIONS.md)) and executed in full,
+including 16/16 4-platform CI green (`48410344731` at `3d46220`), `release.yml`
+reproducibility dry-run (`48262421532`, 3/3 green), and formal `OQ6 (a)`
+closure of Phase 11 (M6) and Phase 12 (M7). Operational 1.0 gates that run over
+calendar time (multi-month paired mainnet soak via `tools/soak-mainnet/`,
+optional external security audit, and upstream `dcrwallet v2.2.0` final tag
+pin) are listed in §7 below.*
 
 Parity pin: `dcrwallet 54b85b33` (`54b85b336077587eaf20112dc695355ce06fc76e`).
 `dcroxide` revision: `1587ca1` (`1587ca1917c120f18e9be40917b1ebc6f3b197fa`).
@@ -94,7 +97,13 @@ CXX=/bin/false`).
 - **Pure-Rust reproducible builds (`[profile.dist]`, `tools/repro-build.sh`,
   `.github/workflows/release.yml`, CI `no-cc` job):**
   - CI `pure-Rust build check (no C compiler, dcroxide ADR-0014)` passed on
-    GitHub Actions (run `48257714768` at `d055a41`, `1m32s`).
+    GitHub Actions (run `48257714768` at `d055a41` and 16/16 run `48410344731`
+    at `3d46220`, `36 s`).
+  - GitHub Actions `release.yml` `workflow_dispatch` dry-run (`48262421532` at
+    `e26feb5`, `tag=dryrun`, non-`v*`) passed **3/3 GREEN** (`dist build A`,
+    `dist build B`, and `verify reproducibility` confirming bit-for-bit
+    byte-identical `.tar.gz` archives across two separate runners and checkout
+    paths with `CC=/bin/false CXX=/bin/false`).
   - Local two-path double-build of `tools/repro-build.sh` across two distinct
     checkout paths and two distinct `CARGO_TARGET_DIR`s produced bit-for-bit
     identical `.tar.gz` SHA-256 digests (`7906e170...a7979a7`) with `0`
@@ -156,25 +165,34 @@ Executed on quiet dedicated `machine d1` (`taskset -c 8-15`) at `d055a41`
   **`31,166.2 ops/s`** (`51.34 ms` wall for 1,600 balance/range/ticket queries,
   100% snapshot-consistent).
 
-## 7. Remaining Pre-1.0 Operational Gates
+## 7. Completed CI Closure & Remaining Pre-1.0 Operational Gates
 
 All implementation, differential, fuzzing, security-audit-prep, release
-engineering, and dedicated-machine benchmark work for Phases 0–13 is complete.
+engineering, 4-platform CI closure, and dedicated-machine benchmark work for
+Phases 0–13 is complete.
+
+- **Completed — Formal `OQ6 (a)` Phase 11 (M6) & Phase 12 (M7) closure
+  (2026-12-09):** 4-platform GitHub Actions CI run `48410344731` at `3d46220`
+  passed **16/16 GREEN** (`ubuntu-latest`, `ubuntu-26.04-arm`, `macos-latest`,
+  `windows-latest`, `overflow checks off`, 20-target `fuzz smoke`, `FLINT`,
+  `mixsolver speed gate`, `cargo-deny`, `benchmark ratios`, `no-cc`, `constant
+  time` disassembly, `clippy`, `doc`, `tools/oracle`, `tools/pinmove`, plus
+  `Constant time` timing run `48410344637` green). Promoted `sntrup4591761`,
+  `purse-mixsolver`, `purse-mixclient`, `purse-walletrpc`, and `purse-grpc`
+  from `ported` to `pinned` in [PARITY.md](PARITY.md) and
+  [README.md](../README.md), and marked [PHASE11-EXIT.md](PHASE11-EXIT.md) and
+  [PHASE12-EXIT.md](PHASE12-EXIT.md) formally closed.
+
 The remaining calendar-time / external gates before tagging `1.0.0` are:
 
-1. **Formal `OQ6 (a)` Phase 11 (M6) & Phase 12 (M7) closure:** promote
-   `sntrup4591761`, `purse-mixsolver`, `purse-mixclient`, `purse-walletrpc`,
-   and `purse-grpc` from `ported` to `pinned` once 4-platform CI completes
-   15/15 green (`48251330189` is at 13/15 green with Linux x86-64, Linux
-   arm64, and macOS already passed; `48257714768` on `d055a41` is running).
-2. **Paired mainnet soak (brief §6 Phase 13 Exit):** run Go `dcrwallet` and
+1. **Paired mainnet soak (brief §6 Phase 13 Exit):** run Go `dcrwallet` and
    `dcr-purse` side-by-side on mainnet via `tools/soak-mainnet/compare_soak.sh`
    over a multi-month period covering real sends, receives, ticket purchases,
    votes, revocations, StakeShuffle mixing, and reorgs with zero divergence.
-3. **Optional external security audit** scoped by
+2. **Optional external security audit** scoped by
    [docs/SECURITY-AUDIT-PREP.md](SECURITY-AUDIT-PREP.md) and **optional live
    funded `testnet3` 4-peer coinjoin broadcast** (once `tDCR` faucet coins
    are available).
-4. **Final upstream `dcrwallet v2.2.0` tag pin & first signed release** via
+3. **Final upstream `dcrwallet v2.2.0` tag pin & first signed release** via
    `git tag -s` + `.github/workflows/release.yml` + offline `SHA256SUMS.asc`
    signature (`SECURITY.md`).

@@ -15,10 +15,17 @@ use purse_udb::txstore::TxRecord;
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(rec) = TxRecord::new(data, 0) {
-        assert_eq!(rec.serialized(), data, "the record keeps the caller's bytes");
+        assert_eq!(
+            rec.serialized(),
+            data,
+            "the record keeps the caller's bytes"
+        );
         assert_eq!(&rec.hash().0, rec.msg_tx().tx_hash().as_bytes());
         let again = rec.msg_tx().serialize();
-        assert!(data.starts_with(&again), "the decoded transaction is a prefix");
+        assert!(
+            data.starts_with(&again),
+            "the decoded transaction is a prefix"
+        );
         let _ = rec.tx_type();
     }
 });

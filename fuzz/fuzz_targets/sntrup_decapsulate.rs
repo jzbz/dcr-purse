@@ -46,9 +46,9 @@ fn padded<const N: usize>(data: &[u8]) -> [u8; N] {
 
 /// An endless stream expanded from `seed` by SplitMix64.
 fn expander(seed: &[u8]) -> impl FnMut(&mut [u8]) -> Result<(), ()> {
-    let mut state = seed
-        .iter()
-        .fold(0x9e37_79b9_7f4a_7c15_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
+    let mut state = seed.iter().fold(0x9e37_79b9_7f4a_7c15_u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
     move |buf: &mut [u8]| {
         for chunk in buf.chunks_mut(8) {
             state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -103,7 +103,10 @@ fuzz_target!(|data: &[u8]| {
             assert!(bool::from(k.ct_eq(&k2)));
 
             let (at, delta) = match rest {
-                [a, b, d, ..] => (usize::from(u16::from_le_bytes([*a, *b])) % CIPHERTEXT_SIZE, *d),
+                [a, b, d, ..] => (
+                    usize::from(u16::from_le_bytes([*a, *b])) % CIPHERTEXT_SIZE,
+                    *d,
+                ),
                 _ => return,
             };
             if delta == 0 {

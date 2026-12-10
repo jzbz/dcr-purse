@@ -37,7 +37,13 @@ fn check_key(key: &ExtendedKey, net: &HdVersions, index: u32) {
 
     let soft = index & !HARDENED_KEY_START;
     for std in [false, true] {
-        let derive = |k: &ExtendedKey| if std { k.child_bip32_std(soft) } else { k.child(soft) };
+        let derive = |k: &ExtendedKey| {
+            if std {
+                k.child_bip32_std(soft)
+            } else {
+                k.child(soft)
+            }
+        };
         match (derive(key), derive(&public)) {
             (Ok(a), Ok(b)) => assert_eq!(*a.neuter().string(), *b.string()),
             (Err(_), Err(_)) => {}

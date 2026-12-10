@@ -13,6 +13,10 @@ use purse_udb::addrmgr::AccountKeys;
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(keys) = AccountKeys::decode(data) {
-        assert_eq!(keys.encode(), data, "a decoded value re-encodes to its bytes");
+        assert_eq!(
+            keys.encode(),
+            data,
+            "a decoded value re-encodes to its bytes"
+        );
     }
 });

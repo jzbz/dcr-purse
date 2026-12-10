@@ -107,7 +107,11 @@ fuzz_target!(|data: &[u8]| {
     };
     if mode & 1 == 0 {
         if let Ok(r) = BackupRecord::decode(rest) {
-            assert_eq!(r.encode(), rest, "a backup record decoded from a non-canonical encoding");
+            assert_eq!(
+                r.encode(),
+                rest,
+                "a backup record decoded from a non-canonical encoding"
+            );
         }
         return;
     }
@@ -129,6 +133,10 @@ fuzz_target!(|data: &[u8]| {
         p = &p[4 + len..];
     }
     if let Ok(v) = verify_backup_on_backend(Image(Arc::new(Mutex::new(image))), Some("simnet")) {
-        assert_eq!(v.record.as_ref(), Some(record), "a damaged backup verified as another");
+        assert_eq!(
+            v.record.as_ref(),
+            Some(record),
+            "a damaged backup verified as another"
+        );
     }
 });

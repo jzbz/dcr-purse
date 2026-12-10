@@ -122,7 +122,9 @@ fn exercise(bytes: Vec<u8>) {
     let _ = tx.vsp_tickets_with_fee_status(0);
     if let Ok(Some(tip)) = tx.tip() {
         let _ = tx.header(&tip.hash);
-        let _ = tx.cfilters_in(tip.height.saturating_sub(3)..).map(|i| i.take(4).count());
+        let _ = tx
+            .cfilters_in(tip.height.saturating_sub(3)..)
+            .map(|i| i.take(4).count());
     }
     drop(tx);
     let _ = store.update(|w| w.put_raw(TableId::Tickets, &[1; 32], b""));

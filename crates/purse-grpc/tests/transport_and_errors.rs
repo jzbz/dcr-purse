@@ -557,3 +557,190 @@ fn oracle_grpc_go_mtls_parity_and_io_interop() {
     assert!(resp2["status"].is_null(), "P-256/P-521: {resp2}");
     server2.shutdown();
 }
+
+#[test]
+fn grpc_timeout_enforced_across_stream_and_handler_semaphore() {
+    use std::convert::Infallible;
+    use std::future::Future;
+    use std::net::SocketAddr;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use bytes::Bytes;
+    use futures_core::Stream;
+    use http::{Method, Request, Response, header};
+    use http_body::Frame;
+    use http_body_util::{BodyExt, StreamBody};
+    use tokio::sync::{Notify, mpsc};
+    use tonic::body::Body as TonicBody;
+    use tower_service::Service;
+
+    struct GuardedFrameStream {
+        inner: bridge::GuardedStream<Bytes>,
+    }
+
+    impl Stream for GuardedFrameStream {
+        type Item = Result<Frame<Bytes>, Status>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
+                Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    type StreamTx = mpsc::Sender<Result<Bytes, Status>>;
+
+    #[derive(Clone)]
+    struct MockService {
+        stream_ctx: Arc<std::sync::Mutex<Option<Ctx>>>,
+        stream_tx: Arc<std::sync::Mutex<Option<StreamTx>>>,
+        unary_entered: Arc<Notify>,
+        unary_release: Arc<Notify>,
+    }
+
+    impl Service<Request<TonicBody>> for MockService {
+        type Response = Response<TonicBody>;
+        type Error = Infallible;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: Request<TonicBody>) -> Self::Future {
+            let path = req.uri().path().to_string();
+            let stream_ctx = Arc::clone(&self.stream_ctx);
+            let stream_tx = Arc::clone(&self.stream_tx);
+            let unary_entered = Arc::clone(&self.unary_entered);
+            let unary_release = Arc::clone(&self.unary_release);
+
+            Box::pin(async move {
+                if path.ends_with("/TransactionNotifications") {
+                    let parent = Ctx::background();
+                    let (rpc_ctx, guard) = bridge::CancelOnDrop::child_of(&parent);
+                    let (tx, rx) = mpsc::channel(4);
+                    *stream_ctx.lock().unwrap() = Some(rpc_ctx);
+                    *stream_tx.lock().unwrap() = Some(tx);
+                    let guarded = bridge::guarded_stream_from_parts(rx, guard);
+                    let body =
+                        TonicBody::new(StreamBody::new(GuardedFrameStream { inner: guarded }));
+                    Ok(Response::new(body))
+                } else {
+                    unary_entered.notify_one();
+                    unary_release.notified().await;
+                    Ok(Response::new(TonicBody::empty()))
+                }
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let readiness: Arc<dyn ServiceReadiness> = Arc::new(ToggleReadiness(AtomicBool::new(true)));
+        let mock = MockService {
+            stream_ctx: Arc::new(std::sync::Mutex::new(None)),
+            stream_tx: Arc::new(std::sync::Mutex::new(None)),
+            unary_entered: Arc::new(Notify::new()),
+            unary_release: Arc::new(Notify::new()),
+        };
+
+        // 1. Streaming RPC with grpc-timeout must cancel the producer Ctx and
+        //    emit grpc-status: 4 (DeadlineExceeded) trailers when the deadline elapses.
+        let mut svc = purse_grpc::GrpcParityService::new(
+            mock.clone(),
+            SocketAddr::from(([127, 0, 0, 1], 12345)),
+            Arc::clone(&readiness),
+            4,
+            None,
+        );
+        let stream_req = Request::builder()
+            .method(Method::POST)
+            .uri("/walletrpc.WalletService/TransactionNotifications")
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .header("grpc-timeout", "50m")
+            .body(TonicBody::empty())
+            .unwrap();
+        let resp = svc.call(stream_req).await.unwrap();
+        let mut body = resp.into_body();
+        let frame = tokio::time::timeout(Duration::from_millis(500), body.frame())
+            .await
+            .expect("streaming RPC body must terminate when grpc-timeout expires")
+            .expect("expected DeadlineExceeded trailers frame, got None")
+            .expect("expected trailers frame, got error");
+        let trailers = frame
+            .into_trailers()
+            .expect("expected trailers frame on deadline expiry");
+        assert_eq!(trailers.get("grpc-status").unwrap(), "4");
+        assert_eq!(
+            purse_grpc::parity::percent_decode_grpc_msg(
+                trailers.get("grpc-message").unwrap().to_str().unwrap()
+            ),
+            "context deadline exceeded"
+        );
+        assert!(
+            mock.stream_ctx
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("stream ctx recorded")
+                .is_done(),
+            "stream producer Ctx must be cancelled on deadline expiry"
+        );
+        assert!(body.frame().await.is_none(), "body must end after trailers");
+
+        // 2. Queued unary RPC waiting on handler_sem must count wait time
+        //    against its grpc-timeout budget and fail with DeadlineExceeded.
+        let mut cap1_svc = purse_grpc::GrpcParityService::new(
+            mock.clone(),
+            SocketAddr::from(([127, 0, 0, 1], 12345)),
+            readiness,
+            1,
+            None,
+        );
+        let first_req = Request::builder()
+            .method(Method::POST)
+            .uri("/walletrpc.VersionService/Version")
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .body(TonicBody::empty())
+            .unwrap();
+        let first_fut = cap1_svc.call(first_req);
+        let first_task = tokio::spawn(first_fut);
+        mock.unary_entered.notified().await;
+
+        let queued_req = Request::builder()
+            .method(Method::POST)
+            .uri("/walletrpc.VersionService/Version")
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .header("grpc-timeout", "50m")
+            .body(TonicBody::empty())
+            .unwrap();
+        let queued_resp =
+            tokio::time::timeout(Duration::from_millis(500), cap1_svc.call(queued_req))
+                .await
+                .expect("queued unary RPC must time out while waiting on handler_sem")
+                .unwrap();
+        assert_eq!(queued_resp.headers().get("grpc-status").unwrap(), "4");
+        assert_eq!(
+            purse_grpc::parity::percent_decode_grpc_msg(
+                queued_resp
+                    .headers()
+                    .get("grpc-message")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+            ),
+            "context deadline exceeded"
+        );
+
+        mock.unary_release.notify_one();
+        let _ = first_task.await.unwrap().unwrap();
+    });
+}

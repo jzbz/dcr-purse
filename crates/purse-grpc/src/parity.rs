@@ -295,9 +295,11 @@ impl<S> GrpcParityService<S> {
 }
 
 /// Response body that rewrites tonic's oversize `OutOfRange` status to
-/// grpc-go's `ResourceExhausted` and logs completed stream errors.
+/// grpc-go's `ResourceExhausted`, enforces `grpc-timeout` across streaming
+/// response lifetimes, and logs completed stream errors.
 pub struct ParityBody {
     inner: TonicBody,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     logger: Option<SubsystemLogger>,
     full_method: String,
     peer_addr: SocketAddr,
@@ -312,12 +314,31 @@ impl ParityBody {
             .insert(header::CONTENT_TYPE, content_type);
         resp.map(|body| Self {
             inner: body,
+            deadline: None,
             logger: None,
             full_method: String::new(),
             peer_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             streaming: false,
             logged_error: true,
         })
+    }
+
+    fn deadline_exceeded_response(
+        logger: Option<&SubsystemLogger>,
+        streaming: bool,
+        full_method: &str,
+        peer_addr: SocketAddr,
+        content_type: HeaderValue,
+    ) -> Response<Self> {
+        let status = Status::deadline_exceeded("context deadline exceeded");
+        if let Some(log) = logger {
+            let kind = if streaming { "Streaming" } else { "Unary" };
+            log.error(&format!(
+                "{kind} method {full_method} invoked by {peer_addr} errored: {}",
+                format_grpc_status(&status)
+            ));
+        }
+        Self::from_status(status, content_type)
     }
 
     fn rewrite_trailers(&mut self, trailers: &mut HeaderMap) {
@@ -391,12 +412,36 @@ impl Body for ParityBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if let Some(sleep) = self.deadline.as_mut()
+            && sleep.as_mut().poll(cx).is_ready()
+        {
+            self.deadline = None;
+            // Drop the inner body immediately so `GuardedStream`'s `CancelOnDrop`
+            // cancels the streaming producer's `Ctx`.
+            self.inner = TonicBody::empty();
+            let mut trailers = HeaderMap::new();
+            trailers.insert("grpc-status", HeaderValue::from_static("4"));
+            trailers.insert(
+                "grpc-message",
+                HeaderValue::from_static("context deadline exceeded"),
+            );
+            self.rewrite_trailers(&mut trailers);
+            return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
+        }
+
         match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+            Poll::Ready(None) => {
+                self.deadline = None;
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(err))) => {
+                self.deadline = None;
+                Poll::Ready(Some(Err(err)))
+            }
             Poll::Ready(Some(Ok(mut frame))) => {
                 if let Some(trailers) = frame.trailers_mut() {
+                    self.deadline = None;
                     self.rewrite_trailers(trailers);
                 }
                 Poll::Ready(Some(Ok(frame)))
@@ -441,6 +486,7 @@ where
             if req.method() != Method::POST {
                 let mut resp = Response::new(ParityBody {
                     inner: TonicBody::empty(),
+                    deadline: None,
                     logger: None,
                     full_method: String::new(),
                     peer_addr,
@@ -463,6 +509,7 @@ where
             if !valid_ct {
                 let mut resp = Response::new(ParityBody {
                     inner: TonicBody::empty(),
+                    deadline: None,
                     logger: None,
                     full_method: String::new(),
                     peer_addr,
@@ -475,7 +522,8 @@ where
             let echo_ct = HeaderValue::from_str(req_ct)
                 .unwrap_or_else(|_| HeaderValue::from_static("application/grpc"));
 
-            // Parse optional grpc-timeout header.
+            // Parse optional grpc-timeout header and anchor an absolute deadline
+            // across permit acquisition, call dispatch, and stream lifetime.
             let timeout = if let Some(val) = req.headers().get("grpc-timeout") {
                 match val.to_str().ok().and_then(|s| parse_grpc_timeout(s).ok()) {
                     Some(dur) => Some(dur),
@@ -489,6 +537,7 @@ where
             } else {
                 None
             };
+            let deadline = timeout.and_then(|dur| tokio::time::Instant::now().checked_add(dur));
 
             // Reject unsupported grpc-encoding before dispatch (spec 19 §4.1).
             if let Some(enc_val) = req.headers().get("grpc-encoding") {
@@ -555,8 +604,25 @@ where
                 return Ok(ParityBody::from_status(service_not_ready(service), echo_ct));
             }
 
-            // Per-connection in-flight handler cap (ADR-0004).
-            let Ok(_permit) = handler_sem.acquire_owned().await else {
+            // Per-connection in-flight handler cap (ADR-0004), bounded by the
+            // RPC's grpc-timeout deadline so queued calls do not bypass it.
+            let permit_res = if let Some(dl) = deadline {
+                match tokio::time::timeout_at(dl, handler_sem.acquire_owned()).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        return Ok(ParityBody::deadline_exceeded_response(
+                            logger.as_ref(),
+                            streaming,
+                            &full_method,
+                            peer_addr,
+                            echo_ct,
+                        ));
+                    }
+                }
+            } else {
+                handler_sem.acquire_owned().await
+            };
+            let Ok(_permit) = permit_res else {
                 return Ok(ParityBody::from_status(
                     Status::unavailable("connection closing"),
                     echo_ct,
@@ -583,19 +649,17 @@ where
                 }
             };
 
-            let mut resp = if let Some(dur) = timeout {
-                match tokio::time::timeout(dur, call_fut).await {
+            let mut resp = if let Some(dl) = deadline {
+                match tokio::time::timeout_at(dl, call_fut).await {
                     Ok(r) => r,
                     Err(_) => {
-                        let status = Status::deadline_exceeded("context deadline exceeded");
-                        if let Some(ref log) = logger {
-                            let kind = if streaming { "Streaming" } else { "Unary" };
-                            log.error(&format!(
-                                "{kind} method {full_method} invoked by {peer_addr} errored: {}",
-                                format_grpc_status(&status)
-                            ));
-                        }
-                        return Ok(ParityBody::from_status(status, echo_ct));
+                        return Ok(ParityBody::deadline_exceeded_response(
+                            logger.as_ref(),
+                            streaming,
+                            &full_method,
+                            peer_addr,
+                            echo_ct,
+                        ));
                     }
                 }
             } else {
@@ -661,8 +725,16 @@ where
                 }
             }
 
+            let stream_deadline =
+                if resp.headers().contains_key("grpc-status") || resp.body().is_end_stream() {
+                    None
+                } else {
+                    deadline.map(|dl| Box::pin(tokio::time::sleep_until(dl)))
+                };
+
             Ok(resp.map(|body| ParityBody {
                 inner: body,
+                deadline: stream_deadline,
                 logger,
                 full_method,
                 peer_addr,

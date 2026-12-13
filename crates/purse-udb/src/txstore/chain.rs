@@ -288,7 +288,18 @@ impl TxStore {
         hash: &Hash32,
     ) -> Result<(), AnyError> {
         let mut prev = self.processed_txs_block_marker(tx)?;
+        let mut visited: Option<std::collections::HashSet<Hash32>> = None;
         while !self.block_in_main_chain(tx, &prev)?.0 {
+            if !visited
+                .get_or_insert_with(std::collections::HashSet::new)
+                .insert(prev)
+            {
+                return Err(e!(
+                    Kind::Io,
+                    format!("cycle in detached headers at {}", display(&prev))
+                )
+                .into());
+            }
             prev = header_of(tx, &prev)?.ok_or_else(no_header)?.prev_block();
         }
         let prev_header = header_of(tx, &prev)?.ok_or_else(no_header)?;

@@ -7261,3 +7261,99 @@ fn cyclic_unmined_inputs_rejected_by_verify_backup_and_remove_unconfirmed() {
         .expect("update2");
     store2.close().expect("close2");
 }
+
+#[test]
+fn cyclic_headers_detached_rejected_by_verify_backup_and_marker_update() {
+    let info = purse_store::BackupInfo {
+        network: "testnet3",
+        version: "test",
+        time: 0,
+    };
+
+    fn make_detached_hdr(prev_block: Hash32, height: u32) -> purse_store::HeaderBytes {
+        let mut raw = [0u8; 180];
+        raw[4..36].copy_from_slice(&prev_block.0);
+        raw[128..132].copy_from_slice(&height.to_le_bytes());
+        purse_store::HeaderBytes(raw)
+    }
+
+    // Case 1: 1-header self-loop D -> D in HeadersDetached + processed marker = D.
+    let (store1, ts1, _) = tx_store("testnet3");
+    let d_self = Hash32([0xA1; 32]);
+    store1
+        .update(|tx| {
+            tx.put::<purse_store::HeadersDetached>(&d_self, &make_detached_hdr(d_self, 1))?;
+            tx.set_processed_marker(&d_self)?;
+            Ok::<_, purse_store::Error>(())
+        })
+        .expect("write detached self-loop");
+
+    // Put verify_backup_on_backend FIRST so unfixed code fails cleanly without
+    // spinning forever inside update_processed_txs_block_marker.
+    let img1 = Image::default();
+    store1
+        .backup_to_backend(img1.clone(), &info)
+        .expect("backup1");
+    let err1 = purse_udb::txstore::verify_backup_on_backend(img1, Some("testnet3"))
+        .expect_err("self-loop headers_detached must be rejected by verify_backup");
+    assert!(
+        err1.inconsistency()
+            .is_some_and(|w| w.contains("cycle in headers_detached")),
+        "expected cycle inconsistency error, got: {err1}"
+    );
+
+    store1
+        .update(|tx| {
+            let (gen_hash, _) = ts1.main_chain_tip(tx).expect("tip");
+            let err = ts1
+                .update_processed_txs_block_marker(tx, &gen_hash)
+                .expect_err("update_processed_txs_block_marker must reject self-loop");
+            assert!(
+                err.is_kind(Kind::Io),
+                "expected Kind::Io on self-loop detached header, got: {err}"
+            );
+            Ok::<_, purse_store::Error>(())
+        })
+        .expect("update1");
+    store1.close().expect("close1");
+
+    // Case 2: 2-header cycle D1 <-> D2 in HeadersDetached + processed marker = D1.
+    let (store2, ts2, _) = tx_store("testnet3");
+    let d1 = Hash32([0xA2; 32]);
+    let d2 = Hash32([0xA3; 32]);
+    store2
+        .update(|tx| {
+            tx.put::<purse_store::HeadersDetached>(&d1, &make_detached_hdr(d2, 1))?;
+            tx.put::<purse_store::HeadersDetached>(&d2, &make_detached_hdr(d1, 2))?;
+            tx.set_processed_marker(&d1)?;
+            Ok::<_, purse_store::Error>(())
+        })
+        .expect("write detached 2-cycle");
+
+    let img2 = Image::default();
+    store2
+        .backup_to_backend(img2.clone(), &info)
+        .expect("backup2");
+    let err2 = purse_udb::txstore::verify_backup_on_backend(img2, Some("testnet3"))
+        .expect_err("2-header cycle in headers_detached must be rejected by verify_backup");
+    assert!(
+        err2.inconsistency()
+            .is_some_and(|w| w.contains("cycle in headers_detached")),
+        "expected cycle inconsistency error, got: {err2}"
+    );
+
+    store2
+        .update(|tx| {
+            let (gen_hash, _) = ts2.main_chain_tip(tx).expect("tip");
+            let err = ts2
+                .update_processed_txs_block_marker(tx, &gen_hash)
+                .expect_err("update_processed_txs_block_marker must reject 2-header cycle");
+            assert!(
+                err.is_kind(Kind::Io),
+                "expected Kind::Io on 2-header cycle, got: {err}"
+            );
+            Ok::<_, purse_store::Error>(())
+        })
+        .expect("update2");
+    store2.close().expect("close2");
+}

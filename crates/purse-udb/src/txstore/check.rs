@@ -83,8 +83,8 @@ use dcroxide_stake::TxType;
 use dcroxide_wire::MsgTx;
 use purse_store::{
     Blocks, CreditKey, Credits, CreditsInvalidated, Debits, DebitsInvalidated, Error, Hash32,
-    Height, Outpoint, ReadTx, ScriptLoc, StorageBackend, Table, TableId, TxMined, TxRecKey,
-    TxUnmined, UnminedCredits, UnminedInputs, Unspent, Verified,
+    HeadersDetached, Height, Outpoint, ReadTx, ScriptLoc, StorageBackend, Table, TableId, TxMined,
+    TxRecKey, TxUnmined, UnminedCredits, UnminedInputs, Unspent, Verified,
 };
 
 use super::credit::script_loc_at;
@@ -164,10 +164,47 @@ fn decode(what: &str, hash: &Hash32, bytes: &[u8]) -> purse_store::Result<MsgTx>
 ///
 /// The first invariant that does not hold; the store's.
 pub fn check_decoded<R: TxRead + ?Sized>(r: &mut R) -> purse_store::Result<()> {
+    detached_headers(r)?;
     unmined_inputs(r)?;
     unspent_spenders(r)?;
     mined_records(r)?;
     unmined_records(r)
+}
+
+/// Checks that `headers_detached` contains no `prev_block` cycle so
+/// `update_processed_txs_block_marker` cannot spin on corrupt backups.
+fn detached_headers<R: TxRead + ?Sized>(r: &mut R) -> purse_store::Result<()> {
+    let mut detached_prev: HashMap<Hash32, Hash32> = HashMap::new();
+    each::<HeadersDetached, R, _>(r, |_, hash, hdr| {
+        detached_prev.insert(hash, hdr.prev_block());
+        Ok(())
+    })?;
+    let mut state: HashMap<Hash32, u8> = HashMap::with_capacity(detached_prev.len());
+    let mut path: Vec<Hash32> = Vec::new();
+    for &start in detached_prev.keys() {
+        if state.get(&start).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        path.clear();
+        let mut cur = start;
+        while let Some(&next) = detached_prev.get(&cur) {
+            match state.get(&cur).copied().unwrap_or(0) {
+                1 => {
+                    return bad(format!("cycle in headers_detached at {}", display(&cur)));
+                }
+                2 => break,
+                _ => {
+                    state.insert(cur, 1);
+                    path.push(cur);
+                    cur = next;
+                }
+            }
+        }
+        for h in path.drain(..) {
+            state.insert(h, 2);
+        }
+    }
+    Ok(())
 }
 
 /// Invariant 1 for one credit row, of output `index` of `m`, whose script

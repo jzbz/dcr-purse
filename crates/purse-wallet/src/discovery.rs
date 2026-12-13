@@ -933,10 +933,18 @@ impl Wallet {
                             highest_hit = Some(highest_hit.map_or(idx, |cur| cur.max(idx)));
                         }
                     }
-                    if let Some(hit_idx) = highest_hit {
-                        if *last_used_ref == u32::MAX || hit_idx > *last_used_ref {
-                            *last_used_ref = hit_idx;
-                        }
+                    if let Some(hit_idx) = highest_hit
+                        && (*last_used_ref == u32::MAX || hit_idx > *last_used_ref)
+                    {
+                        *last_used_ref = hit_idx;
+                    }
+                    // Match Go wallet/discovery.go:294-300: advance `lo` whenever
+                    // `last_used` lies in `[begin, begin + gap)`, whether it came
+                    // from a match in the current scan range or was already known
+                    // from blocks prior to `start_block`.
+                    let end = begin.saturating_add(gap);
+                    if *last_used_ref != u32::MAX && *last_used_ref >= begin && *last_used_ref < end
+                    {
                         *lo_ref = mid.saturating_add(1);
                         break;
                     }

@@ -881,3 +881,90 @@ fn validate_pre_dcp0005_cfilters_fetches_below_birthday_when_connected() {
         );
     }
 }
+
+#[test]
+fn incremental_cfilter_discovery_advances_past_prior_last_used_segment() {
+    let params = simnet_params();
+    let seed = [0x44u8; 32];
+    let mut cfg = support::basic_config();
+    cfg.gap_limit = 20;
+    cfg.disable_coin_type_upgrades = true;
+    let w = support::test_wallet(params.clone(), cfg, Some(&seed));
+    let ctx = Ctx::background();
+    w.unlock(b"private", None).expect("unlock");
+    w.upgrade_to_slip0044_coin_type().expect("upgrade");
+
+    let (_, slip0044) = purse_udb::addrmgr::coin_types(&ChainParams::from(&params));
+    let addr_ext5 = derive_addr_from_seed(&seed, slip0044, 0, EXTERNAL_BRANCH, 5);
+    let addr_ext25 = derive_addr_from_seed(&seed, slip0044, 0, EXTERNAL_BRANCH, 25);
+    let addr_ext35 = derive_addr_from_seed(&seed, slip0044, 0, EXTERNAL_BRANCH, 35);
+    let addr_ext45 = derive_addr_from_seed(&seed, slip0044, 0, EXTERNAL_BRANCH, 45);
+
+    let bits = params.pow_limit_bits;
+    let h1 = make_child_header(&params.genesis_block.header, bits, 1, 60);
+    let (blk1, cf1) = make_block_with_filter(h1, vec![pay_tx(&[(&addr_ext5, 100_000)], 1)]);
+    let h1 = blk1.header;
+
+    let h2 = make_child_header(&h1, bits, 2, 60);
+    let (blk2, cf2) = make_block_with_filter(
+        h2,
+        vec![pay_tx(&[(&addr_ext25, 100_000), (&addr_ext35, 200_000)], 2)],
+    );
+    let h2 = blk2.header;
+
+    let h3 = make_child_header(&h2, bits, 3, 60);
+    let (blk3, cf3) = make_block_with_filter(h3, vec![pay_tx(&[(&addr_ext45, 300_000)], 3)]);
+    let h3 = blk3.header;
+
+    let mut backend = MockDiscoveryBackend::new();
+    let (gen_blk, gen_cf) = make_block_with_filter(params.genesis_block.header, Vec::new());
+    backend.insert_block(gen_blk, gen_cf);
+    backend.insert_block(blk1, cf1.clone());
+    backend.insert_block(blk2, cf2.clone());
+    backend.insert_block(blk3, cf3.clone());
+
+    let mut forest = SidechainForest::new();
+    forest.add_block_node(BlockNode::new(h1, Some(cf1), Some(Vec::new())));
+    let best = w.evaluate_best_chain(&mut forest).expect("eval b1");
+    w.chain_switch(&ctx, &mut forest, &best).expect("attach b1");
+
+    // Initial discovery through block 1 finds external index 5 (ext_lo = 0).
+    w.discover_active_addresses(&ctx, &backend, &params.genesis_hash, false, 20)
+        .expect("initial discover through b1");
+    assert_eq!(
+        w.account_properties(DEFAULT_ACCOUNT_NUM)
+            .expect("props after b1")
+            .last_used_external_index,
+        5
+    );
+
+    // Case 1 (ext_lo = 0): attach block 2 (hits in segment 1: indices 25 & 35;
+    // nothing in segment 0) and run incremental discovery starting at block 2.
+    forest.add_block_node(BlockNode::new(h2, Some(cf2), Some(Vec::new())));
+    let best = w.evaluate_best_chain(&mut forest).expect("eval b2");
+    w.chain_switch(&ctx, &mut forest, &best).expect("attach b2");
+    w.discover_active_addresses(&ctx, &backend, &h2.block_hash(), false, 20)
+        .expect("incremental discover from b2");
+    assert_eq!(
+        w.account_properties(DEFAULT_ACCOUNT_NUM)
+            .expect("props after b2")
+            .last_used_external_index,
+        35,
+        "incremental discovery from block 2 must advance past segment 0 (prior last_used=5) into segment 1"
+    );
+
+    // Case 2 (ext_lo = 1): attach block 3 (hit in segment 2: index 45; nothing
+    // in segment 1) and run incremental discovery starting at block 3.
+    forest.add_block_node(BlockNode::new(h3, Some(cf3), Some(Vec::new())));
+    let best = w.evaluate_best_chain(&mut forest).expect("eval b3");
+    w.chain_switch(&ctx, &mut forest, &best).expect("attach b3");
+    w.discover_active_addresses(&ctx, &backend, &h3.block_hash(), false, 20)
+        .expect("incremental discover from b3");
+    assert_eq!(
+        w.account_properties(DEFAULT_ACCOUNT_NUM)
+            .expect("props after b3")
+            .last_used_external_index,
+        45,
+        "incremental discovery from block 3 must advance past segment 1 (prior last_used=35) into segment 2"
+    );
+}

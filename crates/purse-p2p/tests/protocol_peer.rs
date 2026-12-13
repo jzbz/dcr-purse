@@ -878,3 +878,187 @@ fn seeder_enforces_total_deadline_and_aborts_on_ctx_cancel() {
         "chunked seeder response must populate addr_book"
     );
 }
+
+#[test]
+fn blocks_cancel_releases_entry_rejects_duplicate_and_allows_retry() {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+
+    let params = simnet_params();
+    let net = params.net;
+    let blk = MsgBlock {
+        header: zero_header(params.genesis_hash, 1, 1_760_000_010),
+        transactions: Vec::new(),
+        stransactions: Vec::new(),
+    };
+    let blk_hash = blk.header.block_hash();
+
+    // Helper: spawn a minimal peer that completes handshake and runs `handler`.
+    let spawn_peer = |handler: Box<dyn FnOnce(TcpStream) + Send>| -> (std::net::SocketAddr, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_msg(&mut s, PVER, net);
+            write_msg(
+                &mut s,
+                &server_version(PVER as i32, ServiceFlag::NODE_NETWORK, 10),
+                PVER,
+                net,
+            );
+            let _ = read_msg(&mut s, PVER, net); // verack
+            write_msg(&mut s, &Message::VerAck, PVER, net);
+            let _ = read_msg(&mut s, PVER, net); // getaddr
+            write_msg(&mut s, &Message::Addr(Default::default()), PVER, net);
+            handler(s);
+        });
+        (addr, h)
+    };
+
+    // 1. Cancel before reply, then peer sends Block(h) twice -> second unsolicited
+    //    Block(h) must disconnect the peer with "received unrequested block".
+    let (got_gd_tx1, got_gd_rx1) = crossbeam_channel::bounded::<()>(1);
+    let (send_blocks_tx1, send_blocks_rx1) = crossbeam_channel::bounded::<()>(1);
+    let blk1 = blk.clone();
+    let (addr1, srv1) = spawn_peer(Box::new(move |mut s| {
+        let msg = read_msg(&mut s, PVER, net);
+        assert!(matches!(msg, Message::GetData(_)));
+        let _ = got_gd_tx1.send(());
+        let _ = send_blocks_rx1.recv();
+        write_msg(&mut s, &Message::Block(blk1.clone()), PVER, net);
+        if let Ok(b) = write_message(&Message::Block(blk1), PVER, net) {
+            let _ = s.write_all(&b);
+            let _ = s.flush();
+        }
+        thread::sleep(Duration::from_millis(300));
+    }));
+
+    let tmp1 = tempfile::tempdir().unwrap();
+    let book1 = Arc::new(AddrBook::new(tmp1.path(), None));
+    let lp1 = LocalPeer::with_config(&params, book1, None, fast_config());
+    let rp1 = lp1
+        .connect_outbound(
+            &Ctx::background(),
+            &addr1.to_string(),
+            ServiceFlag::NODE_NETWORK,
+        )
+        .unwrap();
+    let (c1, cancel1) = Ctx::background().with_cancel();
+    let rp1_bg = Arc::clone(&rp1);
+    let req1 = thread::spawn(move || rp1_bg.blocks(&c1, &[blk_hash]));
+    got_gd_rx1.recv_timeout(Duration::from_secs(2)).unwrap();
+    cancel1.cancel();
+    assert!(
+        req1.join().unwrap().is_err(),
+        "cancelled blocks() must fail"
+    );
+    let _ = send_blocks_tx1.send(());
+
+    let deadline1 = Instant::now() + Duration::from_secs(2);
+    while !rp1.is_disconnected() && Instant::now() < deadline1 {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        rp1.is_disconnected(),
+        "second unsolicited Block after cancel must disconnect peer"
+    );
+    let derr1 = rp1.disconnect_err().to_string();
+    assert!(
+        derr1.contains("received unrequested block"),
+        "expected 'received unrequested block', got: {derr1}"
+    );
+    rp1.disconnect_and_join(None);
+    srv1.join().unwrap();
+
+    // 2. Cancel before reply, peer sends Block(h) once, then caller calls blocks()
+    //    again -> must send a fresh getdata (count == 2) rather than returning stale entry.
+    let (got_gd_tx2, got_gd_rx2) = crossbeam_channel::bounded::<()>(1);
+    let (send_first_tx2, send_first_rx2) = crossbeam_channel::bounded::<()>(1);
+    let gd_count2 = Arc::new(AtomicUsize::new(0));
+    let gd_count2_srv = Arc::clone(&gd_count2);
+    let blk2 = blk.clone();
+    let (addr2, srv2) = spawn_peer(Box::new(move |mut s| {
+        let msg = read_msg(&mut s, PVER, net);
+        assert!(matches!(msg, Message::GetData(_)));
+        gd_count2_srv.fetch_add(1, Ordering::SeqCst);
+        let _ = got_gd_tx2.send(());
+        let _ = send_first_rx2.recv();
+        write_msg(&mut s, &Message::Block(blk2.clone()), PVER, net);
+
+        // Expect a fresh getdata on the second blocks() call.
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let msg2 = read_msg(&mut s, PVER, net);
+        assert!(matches!(msg2, Message::GetData(_)));
+        gd_count2_srv.fetch_add(1, Ordering::SeqCst);
+        write_msg(&mut s, &Message::Block(blk2), PVER, net);
+        thread::sleep(Duration::from_millis(100));
+    }));
+
+    let tmp2 = tempfile::tempdir().unwrap();
+    let book2 = Arc::new(AddrBook::new(tmp2.path(), None));
+    let lp2 = LocalPeer::with_config(&params, book2, None, fast_config());
+    let rp2 = lp2
+        .connect_outbound(
+            &Ctx::background(),
+            &addr2.to_string(),
+            ServiceFlag::NODE_NETWORK,
+        )
+        .unwrap();
+    let (c2, cancel2) = Ctx::background().with_cancel();
+    let rp2_bg = Arc::clone(&rp2);
+    let req2 = thread::spawn(move || rp2_bg.blocks(&c2, &[blk_hash]));
+    got_gd_rx2.recv_timeout(Duration::from_secs(2)).unwrap();
+    cancel2.cancel();
+    assert!(req2.join().unwrap().is_err());
+    let _ = send_first_tx2.send(());
+    thread::sleep(Duration::from_millis(80));
+    let got2 = rp2.blocks(&Ctx::background(), &[blk_hash]).unwrap();
+    assert_eq!(got2.len(), 1);
+    assert_eq!(
+        gd_count2.load(Ordering::SeqCst),
+        2,
+        "must issue fresh getdata"
+    );
+    rp2.disconnect_and_join(None);
+    srv2.join().unwrap();
+
+    // 3. Cancel before reply and peer NEVER replies to the first getdata;
+    //    subsequent blocks() call must send a fresh getdata and succeed.
+    let (got_gd_tx3, got_gd_rx3) = crossbeam_channel::bounded::<()>(1);
+    let blk3 = blk;
+    let (addr3, srv3) = spawn_peer(Box::new(move |mut s| {
+        let msg = read_msg(&mut s, PVER, net);
+        assert!(matches!(msg, Message::GetData(_)));
+        let _ = got_gd_tx3.send(());
+        // Drop first getdata; only reply to the second getdata.
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let msg2 = read_msg(&mut s, PVER, net);
+        assert!(matches!(msg2, Message::GetData(_)));
+        write_msg(&mut s, &Message::Block(blk3), PVER, net);
+        thread::sleep(Duration::from_millis(100));
+    }));
+
+    let tmp3 = tempfile::tempdir().unwrap();
+    let book3 = Arc::new(AddrBook::new(tmp3.path(), None));
+    let lp3 = LocalPeer::with_config(&params, book3, None, fast_config());
+    let rp3 = lp3
+        .connect_outbound(
+            &Ctx::background(),
+            &addr3.to_string(),
+            ServiceFlag::NODE_NETWORK,
+        )
+        .unwrap();
+    let (c3, cancel3) = Ctx::background().with_cancel();
+    let rp3_bg = Arc::clone(&rp3);
+    let req3 = thread::spawn(move || rp3_bg.blocks(&c3, &[blk_hash]));
+    got_gd_rx3.recv_timeout(Duration::from_secs(2)).unwrap();
+    cancel3.cancel();
+    assert!(req3.join().unwrap().is_err());
+
+    let got3 = rp3
+        .blocks(&Ctx::background(), &[blk_hash])
+        .expect("subsequent blocks() after abandoned getdata must send fresh getdata and succeed");
+    assert_eq!(got3.len(), 1);
+    rp3.disconnect_and_join(None);
+    srv3.join().unwrap();
+}

@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -161,14 +161,18 @@ struct OutMsg {
 /// Coalesced in-flight block request (`p2p/peering.go:71-76`).
 struct BlockRequest {
     hash: Hash,
+    deadline: Instant,
+    waiters: AtomicUsize,
     state: Mutex<Option<Result<MsgBlock, AnyError>>>,
     cv: Condvar,
 }
 
 impl BlockRequest {
-    fn new(hash: Hash) -> Arc<Self> {
+    fn new(hash: Hash, deadline: Instant) -> Arc<Self> {
         Arc::new(Self {
             hash,
+            deadline,
+            waiters: AtomicUsize::new(1),
             state: Mutex::new(None),
             cv: Condvar::new(),
         })
@@ -1323,8 +1327,7 @@ impl RemotePeer {
                     .requested_blocks
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .get(&hash)
-                    .cloned();
+                    .remove(&hash);
                 let Some(req) = req else {
                     return Err(err_op(
                         format!("remotepeer({}).receivedBlock({hash})", self.remote_addr),
@@ -1724,15 +1727,21 @@ impl RemotePeer {
         let mut all_reqs = Vec::with_capacity(hashes.len());
         let mut new_reqs = Vec::new();
         {
+            let now = Instant::now();
+            let req_deadline = now.checked_add(self.lp.cfg.stall_timeout).unwrap_or(now);
             let mut map = self
                 .requested_blocks
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            map.retain(|_, r| r.waiters.load(Ordering::Acquire) > 0 || now < r.deadline);
             for &h in hashes {
-                if let Some(existing) = map.get(&h) {
+                if let Some(existing) = map.get(&h)
+                    && existing.waiters.load(Ordering::Acquire) > 0
+                {
+                    existing.waiters.fetch_add(1, Ordering::AcqRel);
                     all_reqs.push(Arc::clone(existing));
                 } else {
-                    let req = BlockRequest::new(h);
+                    let req = BlockRequest::new(h, req_deadline);
                     map.insert(h, Arc::clone(&req));
                     all_reqs.push(Arc::clone(&req));
                     new_reqs.push(req);
@@ -1755,8 +1764,13 @@ impl RemotePeer {
                     .requested_blocks
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                for req in &all_reqs {
+                    req.waiters.fetch_sub(1, Ordering::AcqRel);
+                }
                 for req in &new_reqs {
-                    map.remove(&req.hash);
+                    if map.get(&req.hash).is_some_and(|cur| Arc::ptr_eq(cur, req)) {
+                        map.remove(&req.hash);
+                    }
                     req.resolve(Err(AnyError::new(err.to_string())));
                 }
                 return Err(AnyError::new(format!("{op}: {err}")));
@@ -1776,25 +1790,25 @@ impl RemotePeer {
                             break;
                         }
                         Err(err) => {
-                            self.cleanup_block_reqs(&new_reqs);
+                            self.cleanup_block_reqs(&all_reqs);
                             return Err(AnyError::new(format!("{op}: {err}")));
                         }
                     }
                 }
                 if self.is_disconnected() {
                     let err = self.disconnect_err();
-                    self.cleanup_block_reqs(&new_reqs);
+                    self.cleanup_block_reqs(&all_reqs);
                     return Err(AnyError::new(format!("{op}: {err}")));
                 }
                 if ctx.is_done() {
-                    self.cleanup_block_reqs(&new_reqs);
+                    self.cleanup_block_reqs(&all_reqs);
                     return Err(AnyError::new(format!("{op}: {}", ctx_err(ctx))));
                 }
                 let now = Instant::now();
                 if now >= deadline {
                     let err = err_kind(Kind::Io, "peer appears stalled");
                     self.disconnect(Some(AnyError::new(err.to_string())));
-                    self.cleanup_block_reqs(&new_reqs);
+                    self.cleanup_block_reqs(&all_reqs);
                     return Err(AnyError::new(format!("{op}: {err}")));
                 }
                 let slice = deadline
@@ -1804,7 +1818,7 @@ impl RemotePeer {
             }
         }
 
-        self.cleanup_block_reqs(&new_reqs);
+        self.cleanup_block_reqs(&all_reqs);
         self.record_latency(started.elapsed());
         Ok(out)
     }
@@ -1818,7 +1832,10 @@ impl RemotePeer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for r in reqs {
-            if r.is_resolved() || self.is_disconnected() {
+            r.waiters.fetch_sub(1, Ordering::AcqRel);
+            if (r.is_resolved() || self.is_disconnected())
+                && map.get(&r.hash).is_some_and(|cur| Arc::ptr_eq(cur, r))
+            {
                 map.remove(&r.hash);
             }
         }

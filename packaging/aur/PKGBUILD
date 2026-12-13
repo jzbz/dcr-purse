@@ -1,0 +1,48 @@
+# Maintainer: Jonathan Zeppettini <jz@jz.bz>
+
+pkgname=dcr-purse
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='From-scratch Rust implementation of the Decred wallet daemon'
+arch=('x86_64' 'aarch64')
+url='https://github.com/jzbz/dcr-purse'
+license=('ISC')
+depends=(
+  'gcc-libs'
+  'glibc'
+)
+makedepends=('cargo')
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/jzbz/dcr-purse/archive/refs/tags/v$pkgver.tar.gz")
+# Pre-release template: replace with the tag tarball hash (`updpkgsums`) once v0.1.0 is tagged.
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  export PURSE_RELEASE_BUILD=1
+  cargo build --frozen --profile dist -p dcr-purse -p purse-tools
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen -p dcr-purse -p purse-tools --lib
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  for bin in dcr-purse purse-backup treasurykey repaircfilters; do
+    install -Dm755 "target/dist/$bin" "$pkgdir/usr/bin/$bin"
+  done
+  install -Dm644 sample-dcr-purse.conf "$pkgdir/usr/share/doc/$pkgname/sample-dcr-purse.conf"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

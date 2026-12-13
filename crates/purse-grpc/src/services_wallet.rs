@@ -10,7 +10,7 @@ use std::sync::Arc;
 use dcroxide_chainhash::Hash;
 use purse_wallet::RecvError;
 use purse_walletrpc as pb;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::bridge::{
@@ -330,9 +330,15 @@ impl pb::wallet_service_server::WalletService for WalletServiceImpl {
                 .ntfn_server()
                 .confirmation_notifications(inner_ctx.clone()),
         );
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let stop_tx = Arc::new(stop_tx);
         {
             let c_done = Arc::clone(&client);
-            inner_ctx.after_func(move || c_done.done());
+            let stop_on_cancel = Arc::clone(&stop_tx);
+            inner_ctx.after_func(move || {
+                c_done.done();
+                let _ = stop_on_cancel.send(true);
+            });
         }
 
         let (out_tx, out_rx) = mpsc::channel::<Result<pb::ConfirmationNotificationsResponse, Status>>(
@@ -358,6 +364,7 @@ impl pb::wallet_service_server::WalletService for WalletServiceImpl {
         // Blocking response worker draining client.recv() -> out_tx.
         let c_resp = Arc::clone(&client);
         let resp_tx = out_tx.clone();
+        let stop_resp = stop_tx;
         std::thread::Builder::new()
             .name("grpc-conf-resp".to_string())
             .spawn(move || {
@@ -385,6 +392,7 @@ impl pb::wallet_service_server::WalletService for WalletServiceImpl {
                     }
                 }
                 c_resp.done();
+                let _ = stop_resp.send(true);
             })
             .map_err(|err| Status::internal(format!("failed to spawn conf resp worker: {err}")))?;
 
@@ -392,7 +400,12 @@ impl pb::wallet_service_server::WalletService for WalletServiceImpl {
         let req_ctx = inner_ctx.clone();
         tokio::spawn(async move {
             loop {
-                match in_stream.message().await {
+                let next = tokio::select! {
+                    biased;
+                    _ = stop_rx.wait_for(|&stopped| stopped) => break,
+                    msg = in_stream.message() => msg,
+                };
+                match next {
                     Ok(Some(req)) => {
                         let hashes = match decode_hashes(&req.tx_hashes) {
                             Ok(h) => h,
@@ -409,19 +422,24 @@ impl pb::wallet_service_server::WalletService for WalletServiceImpl {
                                 .await;
                             break;
                         }
-                        if watch_tx.send((hashes, req.stop_after)).await.is_err() {
+                        let sent = tokio::select! {
+                            biased;
+                            _ = stop_rx.wait_for(|&stopped| stopped) => false,
+                            res = watch_tx.send((hashes, req.stop_after)) => res.is_ok(),
+                        };
+                        if !sent {
                             break;
                         }
                     }
                     Ok(None) => {
                         // Spec 19 §5.6.25 & Q8: client half-close ends with Unknown / "EOF".
-                        if !req_ctx.is_done() {
+                        if !req_ctx.is_done() && !*stop_rx.borrow() {
                             let _ = out_tx.send(Err(Status::unknown("EOF"))).await;
                         }
                         break;
                     }
                     Err(st) => {
-                        if !req_ctx.is_done() {
+                        if !req_ctx.is_done() && !*stop_rx.borrow() {
                             let _ = out_tx.send(Err(st)).await;
                         }
                         break;
@@ -430,6 +448,7 @@ impl pb::wallet_service_server::WalletService for WalletServiceImpl {
             }
             drop(watch_tx);
             inner_cancel.cancel();
+            drop(out_tx);
         });
 
         Ok(Response::new(GuardedStream::new(out_rx, stream_guard)))

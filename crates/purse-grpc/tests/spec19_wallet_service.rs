@@ -1306,3 +1306,81 @@ async fn test_confirmation_notifications_does_not_block_tokio_worker_on_watch_ba
         "max Ping latency during watch backpressure was {max_ping:?}"
     );
 }
+
+#[tokio::test]
+async fn test_confirmation_notifications_closes_on_close_wallet_and_allows_reopen() {
+    let sim = simnet_params();
+    let h = TestHarness::start("p12-wsvc-conf-close", sim);
+    let ch = h.channel().await;
+
+    let mut loader = pb::wallet_loader_service_client::WalletLoaderServiceClient::new(ch.clone());
+    let mut wallet = pb::wallet_service_client::WalletServiceClient::new(ch);
+
+    loader
+        .create_wallet(pb::CreateWalletRequest {
+            public_passphrase: Vec::new(),
+            private_passphrase: b"privpass".to_vec(),
+            seed: vec![0x33u8; 32],
+            ..Default::default()
+        })
+        .await
+        .expect("create wallet");
+
+    // Open ConfirmationNotifications and keep the client request sender alive
+    // (standard client usage: no half-close before CloseWallet).
+    let (tx, rx) = mpsc::channel(4);
+    let mut stream = wallet
+        .confirmation_notifications(ReceiverStream::new(rx))
+        .await
+        .expect("open conf stream")
+        .into_inner();
+
+    tx.send(pb::ConfirmationNotificationsRequest {
+        tx_hashes: vec![vec![0xAB; 32]],
+        stop_after: 1,
+    })
+    .await
+    .expect("send initial watch");
+    let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("initial response timed out")
+        .expect("stream yielded item")
+        .expect("initial response ok");
+    assert_eq!(first.confirmations.len(), 1);
+
+    // CloseWallet closes the notification server; the stream must receive clean
+    // EOF promptly and release its Store handle so OpenWallet succeeds.
+    loader
+        .close_wallet(pb::CloseWalletRequest {})
+        .await
+        .expect("close wallet");
+
+    let eof = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        .await
+        .expect("ConfirmationNotifications hung after CloseWallet instead of returning EOF");
+    assert!(
+        eof.is_none(),
+        "expected clean EOF after CloseWallet, got {eof:?}"
+    );
+
+    // Keep tx alive across OpenWallet to prove teardown does not wait for
+    // client disconnect. Allow a brief retry window only for the OS watch
+    // thread's final Arc<Store> drop after watch_tx closes.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match loader
+            .open_wallet(pb::OpenWalletRequest {
+                public_passphrase: Vec::new(),
+            })
+            .await
+        {
+            Ok(_) => break,
+            Err(err) if std::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = err;
+            }
+            Err(err) => panic!("OpenWallet failed after CloseWallet: {err}"),
+        }
+    }
+    drop(tx);
+}

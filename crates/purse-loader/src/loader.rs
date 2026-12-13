@@ -8,6 +8,7 @@
 
 use std::fs;
 use std::io;
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -19,8 +20,11 @@ use purse_logging::SubsystemLogger;
 use purse_snacl::Limits;
 use purse_store::{STORE_FILE_NAME, Store};
 use purse_wallet::{
-    Config as WalletConfig, NetworkBackend, ProcessRandom, Wallet, create, create_watch_only,
+    Config as WalletConfig, Ctx, NetworkBackend, ProcessRandom, Wallet, create, create_watch_only,
 };
+
+/// Custom TCP dialer callback (matches `purse_vsp::DialFn` / `purse_config`).
+pub type DialFn = Arc<dyn Fn(&Ctx, &str) -> io::Result<TcpStream> + Send + Sync>;
 
 /// Callback invoked once when the [`Loader`] creates or opens a wallet.
 type LoadedCallback = Box<dyn FnOnce(Arc<Wallet>) + Send>;
@@ -60,6 +64,10 @@ pub struct Loader {
     wallet_cfg: WalletConfig,
     limits: Limits,
     logger: Option<SubsystemLogger>,
+    dialer: Option<DialFn>,
+    wallet_logger: Option<SubsystemLogger>,
+    vsp_logger: Option<SubsystemLogger>,
+    mixc_logger: Option<SubsystemLogger>,
     state: Mutex<LoaderState>,
 }
 
@@ -73,6 +81,10 @@ impl Loader {
             wallet_cfg,
             limits: Limits::default(),
             logger: None,
+            dialer: None,
+            wallet_logger: None,
+            vsp_logger: None,
+            mixc_logger: None,
             state: Mutex::new(LoaderState {
                 callbacks: Vec::new(),
                 wallet: None,
@@ -95,6 +107,29 @@ impl Loader {
     #[must_use]
     pub fn with_logger(mut self, logger: SubsystemLogger) -> Self {
         self.logger = Some(logger);
+        self
+    }
+
+    /// Attaches a custom TCP dialer (e.g. `--proxy` SOCKS5/Tor) applied to
+    /// every wallet opened or created by this loader before it is published.
+    #[must_use]
+    pub fn with_dialer(mut self, dialer: DialFn) -> Self {
+        self.dialer = Some(dialer);
+        self
+    }
+
+    /// Attaches subsystem loggers (`WLLT`, `VSPC`, `MIXC`) applied to every
+    /// wallet opened or created by this loader before it is published.
+    #[must_use]
+    pub fn with_wallet_loggers(
+        mut self,
+        wallet: Option<SubsystemLogger>,
+        vsp: Option<SubsystemLogger>,
+        mixc: Option<SubsystemLogger>,
+    ) -> Self {
+        self.wallet_logger = wallet;
+        self.vsp_logger = vsp;
+        self.mixc_logger = mixc;
         self
     }
 
@@ -225,6 +260,7 @@ impl Loader {
             }
         };
 
+        self.configure_wallet(&wallet);
         let callbacks = Self::record_loaded(&mut guard, Arc::clone(&wallet), store);
         drop(guard);
         run_callbacks(callbacks, &wallet);
@@ -295,6 +331,7 @@ impl Loader {
             }
         };
 
+        self.configure_wallet(&wallet);
         let callbacks = Self::record_loaded(&mut guard, Arc::clone(&wallet), store);
         drop(guard);
         run_callbacks(callbacks, &wallet);
@@ -354,6 +391,7 @@ impl Loader {
             }
         };
 
+        self.configure_wallet(&wallet);
         let callbacks = Self::record_loaded(&mut guard, Arc::clone(&wallet), store);
         drop(guard);
         run_callbacks(callbacks, &wallet);
@@ -395,6 +433,21 @@ impl Loader {
                 .map_err(|err| AnyError::from(e!(OP, AnyError::from(err.to_purse_error()))))?;
         }
         Ok(())
+    }
+
+    fn configure_wallet(&self, wallet: &Wallet) {
+        if let Some(ref log) = self.wallet_logger {
+            wallet.set_wallet_logger(Some(log.clone()));
+        }
+        if let Some(ref log) = self.vsp_logger {
+            wallet.set_vsp_logger(Some(log.clone()));
+        }
+        if let Some(ref log) = self.mixc_logger {
+            wallet.set_mixc_logger(log.clone());
+        }
+        if let Some(ref dialer) = self.dialer {
+            wallet.set_dialer(Some(Arc::clone(dialer)));
+        }
     }
 
     fn record_loaded(

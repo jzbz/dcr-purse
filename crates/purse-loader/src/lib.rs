@@ -24,7 +24,7 @@
 mod loader;
 mod setup;
 
-pub use loader::{Loader, wallet_config_from_daemon_config};
+pub use loader::{DialFn, Loader, wallet_config_from_daemon_config};
 pub use setup::{
     check_create_dir, create_simulation_wallet, create_simulation_wallet_with, create_wallet,
     create_wallet_with, create_watching_only_wallet, create_watching_only_wallet_with,

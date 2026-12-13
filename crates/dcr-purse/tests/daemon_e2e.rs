@@ -1338,3 +1338,318 @@ fn pipe_ipc_grpc_only_decrediton_flow_and_shutdown() {
     let status = child.wait().expect("wait child");
     assert!(status.success(), "expected clean exit 0, got {status:?}");
 }
+
+#[test]
+fn proxy_dialer_persists_across_close_and_reopen_wallet() {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use dcroxide_chaincfg::simnet_params;
+    use dcroxide_chainhash::Hash;
+    use dcroxide_txscript::{OP_DATA_30, OP_RETURN, OP_SSTX, OP_SSTXCHANGE};
+    use dcroxide_wire::{MsgTx, OutPoint, TX_TREE_REGULAR, TxIn, TxOut};
+    use http::{Request, Response};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use purse_ctx::Ctx;
+    use purse_ipc::PipeMessage;
+    use purse_loader::Loader;
+    use purse_snacl::Limits;
+    use purse_wallet::{Config as WalletConfig, GapPolicy};
+    use purse_walletrpc as pb;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    use tokio::net::TcpStream;
+    use tokio_rustls::TlsConnector;
+    use tonic::body::Body as TonicBody;
+    use tower_service::Service;
+
+    #[derive(Clone)]
+    struct LocalGrpcChan {
+        sender: hyper::client::conn::http2::SendRequest<TonicBody>,
+        authority: String,
+    }
+
+    impl Service<Request<TonicBody>> for LocalGrpcChan {
+        type Response = Response<hyper::body::Incoming>;
+        type Error = hyper::Error;
+        type Future = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+        >;
+
+        fn poll_ready(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            self.sender.poll_ready(cx)
+        }
+
+        fn call(&mut self, mut req: Request<TonicBody>) -> Self::Future {
+            let path = req
+                .uri()
+                .path_and_query()
+                .map_or("/", http::uri::PathAndQuery::as_str);
+            let uri = format!("https://{}{}", self.authority, path)
+                .parse::<http::Uri>()
+                .expect("grpc uri");
+            *req.uri_mut() = uri;
+            let mut sender = self.sender.clone();
+            Box::pin(async move { sender.send_request(req).await })
+        }
+    }
+
+    // 1. Pre-create a simnet wallet with one unprocessed SSTx ticket so
+    //    ProcessUnmanagedTickets immediately attempts a VSP HTTP connection.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let net_dir = tmp.path().join("simnet");
+    let params = simnet_params();
+    let wcfg = WalletConfig {
+        gap_limit: 20,
+        ..WalletConfig::default()
+    };
+    let loader = Loader::new(params, net_dir, wcfg).with_limits(Limits::DEFAULT);
+    let w = loader
+        .create_new_wallet(b"public", b"priv", Some(&[0x33u8; 32]))
+        .expect("create wallet");
+    let ctx = Ctx::background();
+    let vote_addr = w
+        .new_external_address(&ctx, 0, GapPolicy::Ignore)
+        .expect("vote addr");
+    let (script_ver, p2pkh) = vote_addr.payment_script();
+    let genesis_hash = w.chain_params().genesis_hash;
+    let parent_tx = MsgTx {
+        version: 1,
+        tx_in: vec![TxIn {
+            previous_out_point: OutPoint {
+                hash: Hash([0x66; 32]),
+                index: 0,
+                tree: TX_TREE_REGULAR,
+            },
+            sequence: u32::MAX,
+            value_in: 300_000_000,
+            block_height: 0,
+            block_index: u32::MAX,
+            signature_script: Vec::new(),
+        }],
+        tx_out: vec![TxOut {
+            value: 250_000_000,
+            version: script_ver,
+            pk_script: p2pkh.clone(),
+        }],
+        ..MsgTx::default()
+    };
+    let parent_hash = parent_tx.tx_hash();
+    w.add_transaction_in_block(&ctx, &parent_tx, Some(&genesis_hash))
+        .expect("add parent tx");
+
+    let mut sstx_script = vec![OP_SSTX];
+    sstx_script.extend_from_slice(&p2pkh);
+    let mut commit_script = vec![OP_RETURN, OP_DATA_30];
+    commit_script.extend_from_slice(&p2pkh[3..23]);
+    commit_script.extend_from_slice(&200_000_000i64.to_le_bytes());
+    commit_script.extend_from_slice(&0u16.to_le_bytes());
+    let mut change_script = vec![OP_SSTXCHANGE];
+    change_script.extend_from_slice(&p2pkh);
+    let ticket_tx = MsgTx {
+        version: 1,
+        tx_in: vec![TxIn {
+            previous_out_point: OutPoint {
+                hash: parent_hash,
+                index: 0,
+                tree: TX_TREE_REGULAR,
+            },
+            sequence: u32::MAX,
+            value_in: 250_000_000,
+            block_height: 0,
+            block_index: u32::MAX,
+            signature_script: Vec::new(),
+        }],
+        tx_out: vec![
+            TxOut {
+                value: 200_000_000,
+                version: script_ver,
+                pk_script: sstx_script,
+            },
+            TxOut {
+                value: 0,
+                version: script_ver,
+                pk_script: commit_script,
+            },
+            TxOut {
+                value: 0,
+                version: script_ver,
+                pk_script: change_script,
+            },
+        ],
+        ..MsgTx::default()
+    };
+    w.add_transaction_in_block(&ctx, &ticket_tx, Some(&genesis_hash))
+        .expect("add mined ticket");
+    w.unlock(b"priv", None).expect("unlock");
+    assert_eq!(
+        w.unprocessed_tickets().expect("unprocessed").len(),
+        1,
+        "wallet must hold 1 unprocessed ticket"
+    );
+    drop(w);
+    loader.unload_wallet().expect("unload");
+
+    // 2. Bind a mock SOCKS5 proxy listener to verify the reopened wallet routes
+    //    non-loopback VSP traffic through --proxy instead of clearnet DNS.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock proxy");
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    proxy_listener.set_nonblocking(true).unwrap();
+    let proxy_hit = Arc::new(AtomicBool::new(false));
+    let proxy_hit_bg = Arc::clone(&proxy_hit);
+    let stop_proxy = Arc::new(AtomicBool::new(false));
+    let stop_proxy_bg = Arc::clone(&stop_proxy);
+    let proxy_thread = thread::spawn(move || {
+        while !stop_proxy_bg.load(Ordering::Acquire) {
+            if let Ok((s, _)) = proxy_listener.accept() {
+                proxy_hit_bg.store(true, Ordering::SeqCst);
+                drop(s);
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    // 3. Launch dcr-purse with --noinitialload and --proxy=<proxy_addr>.
+    let mut child = Command::new(bin_path())
+        .arg(format!("--appdata={}", tmp.path().display()))
+        .arg("--simnet")
+        .arg("--nofilelogging")
+        .arg("--debuglevel=off")
+        .arg("--noinitialload")
+        .arg("--nolegacyrpc")
+        .arg("--tlscurve=P-256")
+        .arg("--onetimetlskey")
+        .arg("--grpclisten=127.0.0.1:0")
+        .arg("--issueclientcert")
+        .arg("--rpclistenerevents")
+        .arg(format!("--proxy={proxy_addr}"))
+        .arg("--piperx=0")
+        .arg("--pipetx=1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dcr-purse");
+
+    let child_stdin = child.stdin.take().unwrap();
+    let mut child_stdout = child.stdout.take().unwrap();
+
+    let msg1 = PipeMessage::decode(&mut child_stdout)
+        .expect("decode msg1")
+        .expect("expected issuedclientcertificate");
+    let cert_payload = match msg1 {
+        PipeMessage::IssuedClientCertificate(bytes) => bytes,
+        other => panic!("expected IssuedClientCertificate, got {other:?}"),
+    };
+    let payload_str = String::from_utf8(cert_payload).expect("utf8 bundle");
+    let (client_key_pem, rest) = split_first_pem(&payload_str);
+    let (client_cert_pem, _ca_cert_pem) = split_first_pem(rest);
+    let msg2 = PipeMessage::decode(&mut child_stdout)
+        .expect("decode msg2")
+        .expect("expected grpclistener");
+    let grpc_addr = match msg2 {
+        PipeMessage::GrpcListener(addr) => addr,
+        other => panic!("expected GrpcListener, got {other:?}"),
+    };
+    let server_cert_pem = fs::read(tmp.path().join("rpc.cert")).expect("rpc.cert");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    rt.block_on(async {
+        let srv_certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(&server_cert_pem)
+                .collect::<Result<Vec<_>, _>>()
+                .expect("parse server cert");
+        let cli_certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(client_cert_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .expect("parse client cert");
+        let cli_key =
+            PrivateKeyDer::from_pem_slice(client_key_pem.as_bytes()).expect("parse client key");
+
+        let provider = Arc::new(dcroxide_tlscrypto::default_provider());
+        let verifier = Arc::new(PinnedSelfSignedVerifier {
+            expected_der: srv_certs[0].as_ref().to_vec(),
+            algs: provider.signature_verification_algorithms,
+        });
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(cli_certs, cli_key)
+            .expect("client auth");
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+
+        let tcp = TcpStream::connect(&grpc_addr).await.expect("tcp connect");
+        let tls = TlsConnector::from(Arc::new(cfg))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .expect("tls connect");
+        let (sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+                .await
+                .expect("h2 handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let ch = LocalGrpcChan {
+            sender,
+            authority: grpc_addr.clone(),
+        };
+
+        let mut ldr = pb::wallet_loader_service_client::WalletLoaderServiceClient::new(ch.clone());
+        let mut wsvc = pb::wallet_service_client::WalletServiceClient::new(ch);
+
+        // Open -> Close -> Reopen wallet.
+        ldr.open_wallet(pb::OpenWalletRequest {
+            public_passphrase: b"public".to_vec(),
+        })
+        .await
+        .expect("first open");
+        ldr.close_wallet(pb::CloseWalletRequest {})
+            .await
+            .expect("close");
+        ldr.open_wallet(pb::OpenWalletRequest {
+            public_passphrase: b"public".to_vec(),
+        })
+        .await
+        .expect("reopen");
+        wsvc.unlock_wallet(pb::UnlockWalletRequest {
+            passphrase: b"priv".to_vec(),
+        })
+        .await
+        .expect("unlock");
+
+        // Trigger a VSP HTTP attempt on the reopened wallet for a non-loopback
+        // hostname. With --proxy configured, the reopened wallet MUST dial the
+        // mock SOCKS5 proxy instead of attempting clearnet DNS.
+        let _ = wsvc
+            .process_unmanaged_tickets(pb::ProcessUnmanagedTicketsRequest {
+                vsp_host: "http://vsp-proxy-test.invalid:3000".to_string(),
+                vsp_pubkey: base64_encode(&[0x42u8; 32]),
+                fee_account: 0,
+                change_account: 0,
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    });
+
+    drop(child_stdin);
+    let status = child.wait().expect("wait child");
+    assert!(status.success(), "expected clean exit 0, got {status:?}");
+    stop_proxy.store(true, Ordering::Release);
+    proxy_thread.join().unwrap();
+
+    assert!(
+        proxy_hit.load(Ordering::SeqCst),
+        "reopened wallet dropped --proxy dialer and never contacted the configured SOCKS5 proxy!"
+    );
+}

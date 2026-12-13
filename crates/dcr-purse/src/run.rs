@@ -253,9 +253,28 @@ fn run_inner(
     }
 
     // Construct Loader + RAII UnloadWalletGuard (teardown step D2).
-    let loader = Arc::new(
-        Loader::from_daemon_config(&cfg, net_dir.clone()).with_logger(log_backend.logger("LODR")),
-    );
+    // Attach wallet subsystem loggers and optional SOCKS5/Tor dialer directly
+    // on Loader so every initial and reopened wallet (including across
+    // CloseWallet -> OpenWallet) inherits them before being published.
+    let mut loader_builder = Loader::from_daemon_config(&cfg, net_dir.clone())
+        .with_logger(log_backend.logger("LODR"))
+        .with_wallet_loggers(
+            Some(log_backend.logger("WLLT")),
+            Some(log_backend.logger("VSPC")),
+            Some(log_backend.logger("MIXC")),
+        );
+    if !cfg.proxy.is_empty() {
+        let circuit_limit = u32::try_from(cfg.circuit_limit.max(0)).unwrap_or(0);
+        let dial_fn = build_dial_fn(Some(SocksProxy {
+            addr: cfg.proxy.clone(),
+            username: cfg.proxy_user.clone(),
+            password: cfg.proxy_pass.clone(),
+            tor_isolation: cfg.tor_isolation,
+            circuit_limit,
+        }));
+        loader_builder = loader_builder.with_dialer(dial_fn);
+    }
+    let loader = Arc::new(loader_builder);
     let _unload_guard = UnloadWalletGuard {
         loader: Arc::clone(&loader),
         log: dcrw_log.clone(),
@@ -285,22 +304,6 @@ fn run_inner(
             Err(OpenOutcome::Canceled) => return 0,
             Err(OpenOutcome::Failed) => return 1,
         };
-
-        // Attach subsystem loggers and SOCKS proxy dialer for VSP HTTP calls.
-        w.set_wallet_logger(Some(log_backend.logger("WLLT")));
-        w.set_vsp_logger(Some(log_backend.logger("VSPC")));
-        w.set_mixc_logger(log_backend.logger("MIXC"));
-        if !cfg.proxy.is_empty() {
-            let circuit_limit = u32::try_from(cfg.circuit_limit.max(0)).unwrap_or(0);
-            let dial_fn = build_dial_fn(Some(SocksProxy {
-                addr: cfg.proxy.clone(),
-                username: cfg.proxy_user.clone(),
-                password: cfg.proxy_pass.clone(),
-                tor_isolation: cfg.tor_isolation,
-                circuit_limit,
-            }));
-            w.set_dialer(Some(dial_fn));
-        }
 
         if !cfg.pass.is_empty() {
             let priv_pass = Zeroizing::new(cfg.pass.as_bytes().to_vec());
@@ -386,33 +389,6 @@ fn run_inner(
 
     if ctx.is_done() {
         return 0;
-    }
-
-    // Register post-load hook for --noinitialload wallets (e.g. opened via gRPC).
-    if cfg.no_initial_load {
-        let wllt_log = log_backend.logger("WLLT");
-        let vspc_log = log_backend.logger("VSPC");
-        let mixc_log = log_backend.logger("MIXC");
-        let proxy_cfg = if !cfg.proxy.is_empty() {
-            let circuit_limit = u32::try_from(cfg.circuit_limit.max(0)).unwrap_or(0);
-            Some(SocksProxy {
-                addr: cfg.proxy.clone(),
-                username: cfg.proxy_user.clone(),
-                password: cfg.proxy_pass.clone(),
-                tor_isolation: cfg.tor_isolation,
-                circuit_limit,
-            })
-        } else {
-            None
-        };
-        loader.run_after_load(move |w| {
-            w.set_wallet_logger(Some(wllt_log));
-            w.set_vsp_logger(Some(vspc_log));
-            w.set_mixc_logger(mixc_log);
-            if let Some(p) = proxy_cfg {
-                w.set_dialer(Some(build_dial_fn(Some(p))));
-            }
-        });
     }
 
     // Start RPC servers + RAII shutdown guards (LIFO: JSON-RPC stops before gRPC, spec 19 §7.6).

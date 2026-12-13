@@ -401,3 +401,56 @@ fn wizard_create_simulation_wallet_writes_seed_and_opens() {
     drop(w);
     loader.unload_wallet().unwrap();
 }
+
+#[test]
+fn loader_attaches_dialer_on_every_load_and_before_callbacks() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = TempDir::new().unwrap();
+    let dialer: purse_loader::DialFn = Arc::new(|_ctx, _addr| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "test proxy dialer",
+        ))
+    });
+    let loader = Loader::new(
+        simnet_params(),
+        tmp.path().to_path_buf(),
+        WalletConfig::default(),
+    )
+    .with_limits(Limits::DEFAULT)
+    .with_dialer(dialer);
+
+    let saw_dialer_in_cb = Arc::new(AtomicBool::new(false));
+    let saw_bg = Arc::clone(&saw_dialer_in_cb);
+    loader.run_after_load(move |w| {
+        saw_bg.store(w.dialer().is_some(), Ordering::SeqCst);
+    });
+
+    // 1. create_new_wallet attaches dialer before run_after_load executes.
+    let w1 = loader
+        .create_new_wallet(b"pub", b"priv", Some(&[0x51u8; 32]))
+        .expect("create");
+    assert!(w1.dialer().is_some(), "created wallet must carry dialer");
+    assert!(
+        saw_dialer_in_cb.load(Ordering::SeqCst),
+        "dialer must be attached before run_after_load callbacks run"
+    );
+    drop(w1);
+    loader.unload_wallet().expect("unload 1");
+
+    // 2. Reopening via open_existing_wallet retains the dialer.
+    let w2 = loader.open_existing_wallet(b"pub").expect("reopen 1");
+    assert!(w2.dialer().is_some(), "reopened wallet must carry dialer");
+    drop(w2);
+    loader.unload_wallet().expect("unload 2");
+
+    let w3 = loader.open_existing_wallet(b"pub").expect("reopen 2");
+    assert!(
+        w3.dialer().is_some(),
+        "second reopened wallet must carry dialer"
+    );
+    drop(w3);
+    loader.unload_wallet().expect("unload 3");
+}

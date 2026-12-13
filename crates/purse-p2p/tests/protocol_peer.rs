@@ -742,3 +742,139 @@ fn handshake_enforces_total_deadline_command_check_and_ctx_cancel() {
         "cancelled handshake must abort promptly, took {elapsed3:?}"
     );
 }
+
+#[test]
+fn seeder_enforces_total_deadline_and_aborts_on_ctx_cancel() {
+    use std::time::Instant;
+
+    let params = simnet_params();
+
+    // 1. Stalled seeder after TCP accept: cancelling ctx after 120 ms must
+    //    abort the in-flight socket and return from seed_peers promptly instead
+    //    of blocking in h.join() until the server closes.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let srv = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut req_buf = [0u8; 512];
+        let _ = s.read(&mut req_buf);
+        let start = Instant::now();
+        while !stop_srv.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let book = Arc::new(AddrBook::new(tmp.path(), None));
+    let mut cfg = fast_config();
+    cfg.seeders_override = Some(vec![format!("http://{addr}")]);
+    let lp = LocalPeer::with_config(&params, book, None, cfg);
+    let (ctx, cancel) = Ctx::background().with_cancel();
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(120));
+        cancel.cancel();
+    });
+
+    let t0 = Instant::now();
+    lp.seed_peers(&ctx, ServiceFlag::NODE_NETWORK);
+    let elapsed = t0.elapsed();
+    let _ = canceller.join();
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "seed_peers must abort stalled socket on ctx cancel, took {elapsed:?}"
+    );
+
+    // 2. Slow-drip seeder omitting Content-Length and dripping 1 byte every
+    //    50 ms must fail at the total seeder_timeout (250 ms) rather than
+    //    resetting SO_RCVTIMEO on every byte.
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let stop2_srv = Arc::clone(&stop2);
+    let srv2 = thread::spawn(move || {
+        let (mut s, _) = listener2.accept().unwrap();
+        let mut req_buf = [0u8; 512];
+        let _ = s.read(&mut req_buf);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+        let _ = s.flush();
+        let drip = b"{\"host\":\"8.8.8.8:9108\",\"services\":1}\n";
+        for &b in drip {
+            if stop2_srv.load(Ordering::Acquire) {
+                break;
+            }
+            if s.write_all(&[b]).is_err() {
+                break;
+            }
+            let _ = s.flush();
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+
+    let tmp2 = tempfile::tempdir().unwrap();
+    let book2 = Arc::new(AddrBook::new(tmp2.path(), None));
+    let mut cfg2 = fast_config();
+    cfg2.seeders_override = Some(vec![format!("http://{addr2}")]);
+    cfg2.seeder_timeout = Duration::from_millis(250);
+    let lp2 = LocalPeer::with_config(&params, Arc::clone(&book2), None, cfg2);
+    let t1 = Instant::now();
+    lp2.seed_peers(&Ctx::background(), ServiceFlag::NODE_NETWORK);
+    let elapsed2 = t1.elapsed();
+    stop2.store(true, Ordering::Release);
+    let _ = srv2.join();
+    assert!(
+        elapsed2 < Duration::from_millis(900),
+        "slow-drip seeder must abort at total seeder_timeout, took {elapsed2:?}"
+    );
+    assert!(
+        book2.get_address().is_none(),
+        "timed-out slow-drip seeder must not populate addr_book"
+    );
+
+    // 3. Chunked response with terminating 0\r\n\r\n must complete immediately
+    //    even if the server keeps the connection open.
+    let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr3 = listener3.local_addr().unwrap();
+    let stop3 = Arc::new(AtomicBool::new(false));
+    let stop3_srv = Arc::clone(&stop3);
+    let srv3 = thread::spawn(move || {
+        let (mut s, _) = listener3.accept().unwrap();
+        let mut req_buf = [0u8; 512];
+        let _ = s.read(&mut req_buf);
+        let chunk = b"{\"host\":\"8.8.8.8:9108\",\"services\":1}\n";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            chunk.len(),
+            std::str::from_utf8(chunk).unwrap()
+        );
+        let _ = s.write_all(resp.as_bytes());
+        let _ = s.flush();
+        let start = Instant::now();
+        while !stop3_srv.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let tmp3 = tempfile::tempdir().unwrap();
+    let book3 = Arc::new(AddrBook::new(tmp3.path(), None));
+    let mut cfg3 = fast_config();
+    cfg3.seeders_override = Some(vec![format!("http://{addr3}")]);
+    cfg3.seeder_timeout = Duration::from_secs(3);
+    let lp3 = LocalPeer::with_config(&params, Arc::clone(&book3), None, cfg3);
+    let t2 = Instant::now();
+    lp3.seed_peers(&Ctx::background(), ServiceFlag::NODE_NETWORK);
+    let elapsed3 = t2.elapsed();
+    stop3.store(true, Ordering::Release);
+    let _ = srv3.join();
+    assert!(
+        elapsed3 < Duration::from_millis(800),
+        "chunked seeder response must stop at 0\\r\\n\\r\\n without waiting for EOF, took {elapsed3:?}"
+    );
+    assert!(
+        book3.get_address().is_some(),
+        "chunked seeder response must populate addr_book"
+    );
+}

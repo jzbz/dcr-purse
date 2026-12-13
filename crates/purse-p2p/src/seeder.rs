@@ -11,16 +11,17 @@
 //! `rustls` + `dcroxide-tlscrypto` + `webpki-roots` + `flate2`.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{bounded, never, select};
 use dcroxide_addrmgr::NetAddress;
 use dcroxide_wire::{CurrencyNet, ServiceFlag};
 use flate2::read::GzDecoder;
-use purse_ctx::Ctx;
+use purse_ctx::{Cancel, Ctx};
 use purse_logging::SubsystemLogger;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -50,7 +51,10 @@ pub const MAX_SEEDER_BODY_BYTES: usize = 4096;
 pub const MAX_SEEDER_ENTRIES: usize = 16;
 
 /// Per-seeder request timeout (1 minute, `p2p/peering.go:365`).
-const SEEDER_TIMEOUT: Duration = Duration::from_secs(60);
+pub const SEEDER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum socket timeout slice per I/O call while polling deadline / `Ctx`.
+const SEEDER_POLL_SLICE: Duration = Duration::from_millis(250);
 
 /// Returns the `chaincfg v3.3.0` seeder host list for `net`.
 #[must_use]
@@ -170,7 +174,32 @@ pub fn seed_peers(
     custom_ca_pem: Option<&[u8]>,
     log: Option<&SubsystemLogger>,
 ) {
-    if seeders.is_empty() {
+    seed_peers_with_timeout(
+        ctx,
+        dial,
+        seeders,
+        services,
+        addr_book,
+        custom_ca_pem,
+        log,
+        SEEDER_TIMEOUT,
+    );
+}
+
+/// Queries every seeder in `seeders` concurrently over HTTPS using `dial` with
+/// an explicit per-seeder total wall-clock `timeout`.
+#[allow(clippy::too_many_arguments)]
+pub fn seed_peers_with_timeout(
+    ctx: &Ctx,
+    dial: &DialFn,
+    seeders: &[String],
+    services: ServiceFlag,
+    addr_book: &AddrBook,
+    custom_ca_pem: Option<&[u8]>,
+    log: Option<&SubsystemLogger>,
+    timeout: Duration,
+) {
+    if seeders.is_empty() || ctx.is_done() {
         return;
     }
 
@@ -186,7 +215,7 @@ pub fn seed_peers(
 
     let (tx, rx) = bounded::<(String, Result<Vec<u8>, String>)>(seeders.len());
     let mut handles = Vec::with_capacity(seeders.len());
-    let (req_ctx, _cancel) = ctx.with_cancel();
+    let (req_ctx, cancel) = ctx.with_cancel();
 
     for seeder in seeders {
         let seeder_host = seeder.clone();
@@ -197,7 +226,8 @@ pub fn seed_peers(
         if let Ok(h) = thread::Builder::new()
             .name("p2p-seeder".to_string())
             .spawn(move || {
-                let res = fetch_seeder(&thread_ctx, &dial_fn, &tls, &seeder_host, services);
+                let res =
+                    fetch_seeder(&thread_ctx, &dial_fn, &tls, &seeder_host, services, timeout);
                 let _ = tx.send((seeder_host, res));
             })
         {
@@ -230,6 +260,9 @@ pub fn seed_peers(
         }
     }
 
+    // Cancel all in-flight seeder requests (shutting down their sockets) before
+    // joining worker threads so caller cancellation returns promptly.
+    cancel.cancel();
     for h in handles {
         let _ = h.join();
     }
@@ -328,13 +361,50 @@ fn b64_val(b: u8) -> Result<u8, &'static str> {
     }
 }
 
+struct SeederCancelGuard {
+    completed: Arc<AtomicBool>,
+    _cancel: Cancel,
+}
+
+impl SeederCancelGuard {
+    fn new(ctx: &Ctx, stream: &TcpStream) -> Self {
+        let (child_ctx, child_cancel) = ctx.with_cancel();
+        let completed = Arc::new(AtomicBool::new(false));
+        if let Ok(shutdown_stream) = stream.try_clone() {
+            let completed_cb = Arc::clone(&completed);
+            child_ctx.after_func(move || {
+                if !completed_cb.load(Ordering::Acquire) {
+                    let _ = shutdown_stream.shutdown(Shutdown::Both);
+                }
+            });
+        }
+        Self {
+            completed,
+            _cancel: child_cancel,
+        }
+    }
+
+    fn disarm(self) {
+        self.completed.store(true, Ordering::Release);
+        drop(self);
+    }
+}
+
 fn fetch_seeder(
     ctx: &Ctx,
     dial: &DialFn,
     tls_cfg: &Arc<ClientConfig>,
     seeder: &str,
     services: ServiceFlag,
+    timeout: Duration,
 ) -> Result<Vec<u8>, String> {
+    if ctx.is_done() {
+        return Err("context canceled".to_string());
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(Instant::now);
+
     // Allow `http://host:port` for local unit tests; production seeders are bare
     // hostnames dialed over HTTPS port 443.
     let (use_tls, host_header, dial_addr, sni_host) =
@@ -359,8 +429,10 @@ fn fetch_seeder(
         };
 
     let stream = dial(ctx, &dial_addr).map_err(|e| format!("dial {dial_addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(SEEDER_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SEEDER_TIMEOUT));
+    let socket_ctrl = stream
+        .try_clone()
+        .map_err(|e| format!("clone seeder socket: {e}"))?;
+    let cancel_guard = SeederCancelGuard::new(ctx, &socket_ctrl);
 
     let path = format!("/api/addrs?services={}", services.0);
     let req = format!(
@@ -371,38 +443,99 @@ fn fetch_seeder(
          Connection: close\r\n\r\n"
     );
 
-    if use_tls {
+    let res = if use_tls {
         let server_name = ServerName::try_from(sni_host.clone())
             .map_err(|e| format!("invalid seeder server name {sni_host}: {e}"))?;
         let conn = ClientConnection::new(Arc::clone(tls_cfg), server_name)
             .map_err(|e| format!("tls init: {e}"))?;
         let mut tls_stream = StreamOwned::new(conn, stream);
-        http_exchange(&mut tls_stream, &req)
+        http_exchange(&mut tls_stream, &socket_ctrl, ctx, deadline, &req)
     } else {
         let mut plain: TcpStream = stream;
-        http_exchange(&mut plain, &req)
-    }
+        http_exchange(&mut plain, &socket_ctrl, ctx, deadline, &req)
+    };
+    cancel_guard.disarm();
+    res
 }
 
-fn http_exchange<S: Read + Write>(stream: &mut S, req: &str) -> Result<Vec<u8>, String> {
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("write request: {e}"))?;
-    stream.flush().map_err(|e| format!("flush request: {e}"))?;
+fn apply_io_slice(socket: &TcpStream, ctx: &Ctx, deadline: Instant) -> Result<(), String> {
+    if ctx.is_done() {
+        return Err("context canceled".to_string());
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("seeder request deadline exceeded".to_string());
+    }
+    let slice = remaining.min(SEEDER_POLL_SLICE);
+    let _ = socket.set_read_timeout(Some(slice));
+    let _ = socket.set_write_timeout(Some(slice));
+    Ok(())
+}
+
+fn http_exchange<S: Read + Write>(
+    stream: &mut S,
+    socket: &TcpStream,
+    ctx: &Ctx,
+    deadline: Instant,
+    req: &str,
+) -> Result<Vec<u8>, String> {
+    let mut pending = req.as_bytes();
+    while !pending.is_empty() {
+        apply_io_slice(socket, ctx, deadline)?;
+        match stream.write(pending) {
+            Ok(0) => return Err("write request: unexpected zero-byte write".to_string()),
+            Ok(n) => pending = &pending[n..],
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(err) => return Err(format!("write request: {err}")),
+        }
+    }
+    loop {
+        apply_io_slice(socket, ctx, deadline)?;
+        match stream.flush() {
+            Ok(()) => break,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(err) => return Err(format!("flush request: {err}")),
+        }
+    }
 
     // Read headers first, then read only the declared Content-Length (or until
-    // EOF / 64 KiB cap) so servers that delay TCP FIN don't stall seeding.
+    // chunked terminator / EOF / 64 KiB cap) under the single total deadline.
     const MAX_RAW_HTTP: usize = 65_536;
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
     let mut header_end: Option<usize> = None;
     let mut content_len: Option<usize> = None;
+    let mut header_chunked = false;
 
     while raw.len() < MAX_RAW_HTTP {
+        apply_io_slice(socket, ctx, deadline)?;
         let to_read = MAX_RAW_HTTP.saturating_sub(raw.len()).min(buf.len());
-        let n = stream
-            .read(&mut buf[..to_read])
-            .map_err(|e| format!("read response: {e}"))?;
+        let n = match stream.read(&mut buf[..to_read]) {
+            Ok(n) => n,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(format!("read response: {err}")),
+        };
         if n == 0 {
             break;
         }
@@ -413,19 +546,30 @@ fn http_exchange<S: Read + Write>(stream: &mut S, req: &str) -> Result<Vec<u8>, 
             header_end = Some(pos);
             if let Ok(head_str) = std::str::from_utf8(&raw[..pos]) {
                 for line in head_str.split("\r\n").skip(1) {
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.eq_ignore_ascii_case("content-length")
-                        && let Ok(cl) = v.trim().parse::<usize>()
-                    {
-                        content_len = Some(cl);
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length")
+                            && let Ok(cl) = v.trim().parse::<usize>()
+                        {
+                            content_len = Some(cl);
+                        } else if k.eq_ignore_ascii_case("transfer-encoding")
+                            && v.to_ascii_lowercase().contains("chunked")
+                        {
+                            header_chunked = true;
+                        }
                     }
                 }
             }
         }
-        if let (Some(he), Some(cl)) = (header_end, content_len)
-            && raw.len() >= he.saturating_add(4).saturating_add(cl)
-        {
-            break;
+        if let Some(he) = header_end {
+            let body_start = he.saturating_add(4);
+            if let Some(cl) = content_len
+                && raw.len() >= body_start.saturating_add(cl)
+            {
+                break;
+            }
+            if header_chunked && chunked_body_complete(&raw[body_start..]) {
+                break;
+            }
         }
     }
 
@@ -477,6 +621,34 @@ fn http_exchange<S: Read + Write>(stream: &mut S, req: &str) -> Result<Vec<u8>, 
     } else {
         Ok(unchunked[..unchunked.len().min(MAX_SEEDER_BODY_BYTES)].to_vec())
     }
+}
+
+/// Returns `true` when `raw` holds a complete HTTP/1.1 chunked body through
+/// its terminating zero-length chunk and trailer CRLF.
+fn chunked_body_complete(raw: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < raw.len() {
+        let Some(rel) = raw[i..].windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let Ok(line) = std::str::from_utf8(&raw[i..i.saturating_add(rel)]) else {
+            return false;
+        };
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+            return false;
+        };
+        i = i.saturating_add(rel).saturating_add(2);
+        if size == 0 {
+            return raw[i..].starts_with(b"\r\n") || raw[i..].windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        let next = i.saturating_add(size).saturating_add(2);
+        if next > raw.len() {
+            return false;
+        }
+        i = next;
+    }
+    false
 }
 
 fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {

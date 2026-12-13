@@ -53,7 +53,7 @@ fn err_op(op: impl Into<String>, kind: Kind, msg: impl Into<String>) -> AnyError
 
 use crate::addrbook::{AddrBook, net_addr_from_ip_port};
 use crate::lru::LruCache;
-use crate::seeder::{seed_peers, seeders_for_net, split_host_port};
+use crate::seeder::{SEEDER_TIMEOUT, seed_peers_with_timeout, seeders_for_net, split_host_port};
 use crate::version::{
     BAN_THRESHOLD, INV_LRU_SIZE, MAX_INV_TRICKLE, MIN_INV_TRICKLE, MIN_PVER, MIX_PVER,
     PING_INTERVAL, PONG_TIMEOUT, PVER, STALL_TIMEOUT, build_version_msg, default_user_agent,
@@ -124,6 +124,8 @@ pub struct PeerConfig {
     pub handshake_read_timeout: Duration,
     /// Outbound dial timeout (default 10 s).
     pub dial_timeout: Duration,
+    /// Per-seeder total wall-clock timeout (default 60 s).
+    pub seeder_timeout: Duration,
     /// Advertised user agent (default `/dcrwire:1.0.0/dcr-purse:<semver>/`).
     pub user_agent: String,
     /// Optional seeder override list (production defaults to `seeders_for_net`).
@@ -142,6 +144,7 @@ impl Default for PeerConfig {
             max_inv_trickle: MAX_INV_TRICKLE,
             handshake_read_timeout: HANDSHAKE_READ_TIMEOUT,
             dial_timeout: DIAL_TIMEOUT,
+            seeder_timeout: SEEDER_TIMEOUT,
             user_agent: default_user_agent(),
             seeders_override: None,
             seeder_ca_pem: None,
@@ -445,7 +448,7 @@ impl LocalPeer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        seed_peers(
+        seed_peers_with_timeout(
             ctx,
             &dial,
             &seeders,
@@ -453,6 +456,7 @@ impl LocalPeer {
             &self.addr_book,
             self.cfg.seeder_ca_pem.as_deref(),
             self.log.as_ref(),
+            self.cfg.seeder_timeout,
         );
     }
 

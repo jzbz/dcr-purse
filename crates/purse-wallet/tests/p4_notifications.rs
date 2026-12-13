@@ -589,3 +589,20 @@ fn confirmation_notifications_watch_process_invalidated_qk0529_and_cancel() {
     let res = handle.join().expect("recv thread");
     assert_eq!(res.unwrap_err(), RecvError::Canceled);
 }
+
+#[test]
+fn confirmation_notifications_done_deregisters_after_func_callback() {
+    let w = support::test_wallet(simnet_params(), support::basic_config(), Some(&[0x78; 32]));
+    let (long_ctx, _cancel) = Ctx::background().with_cancel();
+
+    for _ in 0..50 {
+        let client = w.ntfn_server().confirmation_notifications(long_ctx.clone());
+        client.done();
+    }
+
+    let dbg = format!("{long_ctx:?}");
+    assert!(
+        dbg.contains("callbacks: 0"),
+        "done() must deregister after_func callbacks on long-lived ctx; got: {dbg}"
+    );
+}

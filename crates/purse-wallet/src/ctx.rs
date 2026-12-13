@@ -4,4 +4,4 @@
 
 //! Re-exports the shared cancellation context from [`purse_ctx`] (ADR-0008).
 
-pub use purse_ctx::{CANCELED, Cancel, Ctx};
+pub use purse_ctx::{AfterFuncStop, CANCELED, Cancel, Ctx};

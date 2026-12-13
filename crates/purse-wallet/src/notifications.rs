@@ -65,7 +65,7 @@ use purse_udb::Manager;
 use purse_udb::addrmgr::{AccountProperties as UdbAccountProperties, MAX_ACCOUNT_NUM, StoreRead};
 use purse_udb::txstore::{TxDetails, TxRead, TxStore};
 
-use crate::ctx::Ctx;
+use crate::ctx::{AfterFuncStop, Ctx};
 use crate::maturity::confirms;
 use crate::queries::{Block, TransactionSummary, make_tx_summary_with_parts};
 
@@ -535,6 +535,7 @@ struct ConfClientInner {
     watched: Mutex<BTreeMap<Hash, i32>>,
     queue: Arc<ClientQueue<ConfirmationBatch>>,
     ctx: Ctx,
+    stop_cb: Mutex<Option<AfterFuncStop>>,
 }
 
 struct TipClientEntry {
@@ -1086,6 +1087,7 @@ impl NotificationServer {
             watched: Mutex::new(BTreeMap::new()),
             queue: Arc::clone(&queue),
             ctx: ctx.clone(),
+            stop_cb: Mutex::new(None),
         });
         if ctx.is_done() {
             queue.mark_canceled();
@@ -1093,7 +1095,11 @@ impl NotificationServer {
             st.conf_clients.push(Arc::clone(&client));
             drop(st);
             let srv = Arc::clone(&self.inner);
-            ctx.after_func(move || srv.remove_conf_client_canceled(id));
+            let stop = ctx.after_func(move || srv.remove_conf_client_canceled(id));
+            *client
+                .stop_cb
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(stop);
         }
         ConfirmationNotificationsClient {
             inner: client,
@@ -1675,11 +1681,22 @@ impl ConfirmationNotificationsClient {
 
     /// Deregisters this client and drops any queued batches.
     pub fn done(&self) {
-        let mut st = self.server.lock();
-        if let Some(pos) = st.conf_clients.iter().position(|c| c.id == self.inner.id) {
-            st.conf_clients.swap_remove(pos);
+        {
+            let mut st = self.server.lock();
+            if let Some(pos) = st.conf_clients.iter().position(|c| c.id == self.inner.id) {
+                st.conf_clients.swap_remove(pos);
+            }
+            self.inner.queue.mark_closed();
         }
-        self.inner.queue.mark_closed();
+        if let Some(stop) = self
+            .inner
+            .stop_cb
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            stop.stop();
+        }
     }
 }
 

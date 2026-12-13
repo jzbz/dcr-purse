@@ -13,6 +13,7 @@
 //! [`Cancel::cancel`] returns, and a child made from a cancelled context is
 //! cancelled from the start. Dropping a [`Cancel`] cancels its context.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -37,6 +38,36 @@ pub struct Cancel {
     node: Option<Arc<Node>>,
 }
 
+/// Handle returned by [`Ctx::after_func`] to deregister a callback before the
+/// context cancels (Go's `context.AfterFunc` `stop func() bool`).
+#[derive(Debug)]
+pub struct AfterFuncStop {
+    node: Option<Weak<Node>>,
+    id: u64,
+}
+
+impl AfterFuncStop {
+    /// Deregisters the callback if it has not yet run or been stopped.
+    ///
+    /// Returns `true` if the callback was removed before execution (dropping
+    /// its closure and captured state immediately outside the context lock),
+    /// or `false` if the context had already been cancelled, was
+    /// [`Ctx::background()`], or the callback was already stopped.
+    pub fn stop(self) -> bool {
+        let Some(weak) = self.node else {
+            return false;
+        };
+        let Some(node) = weak.upgrade() else {
+            return false;
+        };
+        let removed = {
+            let mut st = node.lock();
+            st.callbacks.remove(&self.id)
+        };
+        removed.is_some()
+    }
+}
+
 #[derive(Debug)]
 struct Node {
     done_rx: Receiver<()>,
@@ -47,7 +78,8 @@ struct State {
     err: Option<AnyError>,
     done_tx: Option<Sender<()>>,
     children: Vec<Weak<Node>>,
-    callbacks: Vec<Box<dyn FnOnce() + Send>>,
+    next_cb_id: u64,
+    callbacks: BTreeMap<u64, Box<dyn FnOnce() + Send>>,
 }
 
 impl std::fmt::Debug for State {
@@ -69,7 +101,8 @@ impl Node {
                 err: None,
                 done_tx: Some(tx),
                 children: Vec::new(),
-                callbacks: Vec::new(),
+                next_cb_id: 1,
+                callbacks: BTreeMap::new(),
             }),
         })
     }
@@ -83,7 +116,8 @@ impl Node {
                 err: Some(err),
                 done_tx: None,
                 children: Vec::new(),
-                callbacks: Vec::new(),
+                next_cb_id: 1,
+                callbacks: BTreeMap::new(),
             }),
         })
     }
@@ -112,7 +146,7 @@ impl Node {
         for child in children.iter().filter_map(Weak::upgrade) {
             child.cancel(err);
         }
-        for cb in callbacks {
+        for cb in callbacks.into_values() {
             cb();
         }
     }
@@ -196,25 +230,35 @@ impl Ctx {
     }
 
     /// Registers `f` to run synchronously when this context is cancelled
-    /// (Go's `context.AfterFunc`, without spawning a thread). If the context
-    /// is already cancelled, `f` runs immediately before returning; for
-    /// [`Ctx::background()`], `f` is never called and dropped immediately.
-    pub fn after_func<F: FnOnce() + Send + 'static>(&self, f: F) {
+    /// (Go's `context.AfterFunc`, without spawning a thread) and returns an
+    /// [`AfterFuncStop`] handle that can deregister `f` before cancellation.
+    ///
+    /// If the context is already cancelled, `f` runs immediately before
+    /// returning and the returned handle's [`AfterFuncStop::stop`] returns
+    /// `false`; for [`Ctx::background()`], `f` is never called and dropped
+    /// immediately.
+    pub fn after_func<F: FnOnce() + Send + 'static>(&self, f: F) -> AfterFuncStop {
         let Some(node) = &self.node else {
-            return;
+            return AfterFuncStop { node: None, id: 0 };
         };
         let run_now = {
             let mut st = node.lock();
             if st.err.is_some() {
                 true
             } else {
-                st.callbacks.push(Box::new(f));
-                return;
+                let id = st.next_cb_id;
+                st.next_cb_id = st.next_cb_id.wrapping_add(1);
+                st.callbacks.insert(id, Box::new(f));
+                return AfterFuncStop {
+                    node: Some(Arc::downgrade(node)),
+                    id,
+                };
             }
         };
         if run_now {
             f();
         }
+        AfterFuncStop { node: None, id: 0 }
     }
 }
 
@@ -317,5 +361,46 @@ mod tests {
         c_already.cancel();
         let (child2, _cc2) = p3.with_cancel_on(&already);
         assert!(child2.is_done());
+    }
+
+    #[test]
+    fn after_func_stop_deregisters_and_drops_captured_arcs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        let token = Arc::new(());
+        let ran = Arc::new(AtomicUsize::new(0));
+
+        let t1 = Arc::clone(&token);
+        let r1 = Arc::clone(&ran);
+        let stop1 = ctx.after_func(move || {
+            let _keep = t1;
+            r1.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(Arc::strong_count(&token), 2);
+
+        // Deregistering before cancel returns true and drops captured state immediately.
+        assert!(stop1.stop());
+        assert_eq!(Arc::strong_count(&token), 1);
+
+        // A second callback that is NOT stopped still runs on cancel.
+        let r2 = Arc::clone(&ran);
+        let stop2 = ctx.after_func(move || {
+            r2.fetch_add(1, Ordering::SeqCst);
+        });
+        cancel.cancel();
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert!(!stop2.stop());
+
+        // Background and already-cancelled contexts return no-op handles.
+        let bg_stop = Ctx::background().after_func(|| {});
+        assert!(!bg_stop.stop());
+
+        let r3 = Arc::clone(&ran);
+        let done_stop = ctx.after_func(move || {
+            r3.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(ran.load(Ordering::SeqCst), 2);
+        assert!(!done_stop.stop());
     }
 }

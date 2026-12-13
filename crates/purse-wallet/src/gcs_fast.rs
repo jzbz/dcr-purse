@@ -27,6 +27,8 @@
 //!    non-`blockcf2` parameters.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use dcroxide_chainhash::Hash;
 use dcroxide_gcs::{FilterV2, KEY_SIZE, blockcf2};
@@ -263,29 +265,38 @@ pub fn match_cfilters_v2_into(
         .min(filters.len());
     let chunk_size = filters.len().div_ceil(workers);
     let prepared_ref = &prepared;
-    let partial: Vec<Vec<Hash>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(workers);
-        for chunk in filters.chunks(chunk_size) {
-            handles.push(s.spawn(move || {
-                let mut local = Vec::new();
-                for cf in chunk {
-                    if cf.filter.n() > 0
-                        && skip_cache.is_none_or(|c| !c.contains_key(&cf.block_hash))
-                        && prepared_ref.matches_v2(&cf.filter, cf.key)
-                    {
-                        local.push(cf.block_hash);
-                    }
+    let chunks: Vec<&[MainChainFilter]> = filters.chunks(chunk_size).collect();
+    let results: Vec<Mutex<Vec<Hash>>> =
+        (0..chunks.len()).map(|_| Mutex::new(Vec::new())).collect();
+    let next_idx = AtomicUsize::new(0);
+    let work = || {
+        loop {
+            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+            let Some(&chunk) = chunks.get(idx) else {
+                break;
+            };
+            let mut local = Vec::new();
+            for cf in chunk {
+                if cf.filter.n() > 0
+                    && skip_cache.is_none_or(|c| !c.contains_key(&cf.block_hash))
+                    && prepared_ref.matches_v2(&cf.filter, cf.key)
+                {
+                    local.push(cf.block_hash);
                 }
-                local
-            }));
+            }
+            *results[idx].lock().unwrap_or_else(PoisonError::into_inner) = local;
         }
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
+    };
+    std::thread::scope(|s| {
+        for _ in 1..workers.min(chunks.len()) {
+            let _ = std::thread::Builder::new()
+                .name("wallet-gcs-match".into())
+                .spawn_scoped(s, work);
+        }
+        work();
     });
-    for local in partial {
-        out.extend(local);
+    for slot in results {
+        out.extend(slot.into_inner().unwrap_or_else(PoisonError::into_inner));
     }
 }
 

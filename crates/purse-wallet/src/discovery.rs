@@ -35,6 +35,10 @@
 //!   `wallet/discovery.go:895-938`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+type DerivedAddrs = Result<Vec<Address>, AnyError>;
 
 use dcroxide_chainhash::Hash;
 use dcroxide_stake::TxType;
@@ -491,36 +495,43 @@ impl Wallet {
                     ));
                 }
             } else {
-                let mut chunks_out: Vec<Vec<Result<Vec<Address>, AnyError>>> =
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = tasks
-                            .chunks(chunk_size)
-                            .map(|chunk| {
-                                scope.spawn(move || {
-                                    let mut local = Vec::with_capacity(chunk.len());
-                                    for &(_, account) in chunk {
-                                        if let Some(err) = ctx.err() {
-                                            local.push(Err(err));
-                                            break;
-                                        }
-                                        local.push(derive_account_gap_addrs(
-                                            coin_type_xpriv,
-                                            account,
-                                            gap_limit,
-                                            params,
-                                        ));
-                                    }
-                                    local
-                                })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| h.join().expect("account discovery worker panicked"))
-                            .collect()
-                    });
-                for chunk in chunks_out.drain(..) {
-                    derived_per_task.extend(chunk);
+                let chunks: Vec<&[(usize, u32)]> = tasks.chunks(chunk_size).collect();
+                let results: Vec<Mutex<Vec<DerivedAddrs>>> =
+                    (0..chunks.len()).map(|_| Mutex::new(Vec::new())).collect();
+                let next_idx = AtomicUsize::new(0);
+                let work = || {
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(&chunk) = chunks.get(idx) else {
+                            break;
+                        };
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for &(_, account) in chunk {
+                            if let Some(err) = ctx.err() {
+                                local.push(Err(err));
+                                break;
+                            }
+                            local.push(derive_account_gap_addrs(
+                                coin_type_xpriv,
+                                account,
+                                gap_limit,
+                                params,
+                            ));
+                        }
+                        *results[idx].lock().unwrap_or_else(PoisonError::into_inner) = local;
+                    }
+                };
+                std::thread::scope(|scope| {
+                    for _ in 1..workers.min(chunks.len()) {
+                        let _ = std::thread::Builder::new()
+                            .name("wallet-discover-accts".into())
+                            .spawn_scoped(scope, work);
+                    }
+                    work();
+                });
+                for slot in results {
+                    derived_per_task
+                        .extend(slot.into_inner().unwrap_or_else(PoisonError::into_inner));
                 }
             }
 
@@ -691,41 +702,48 @@ impl Wallet {
                     );
                 }
             } else {
-                let mut chunks_out: Vec<Vec<Result<Vec<Address>, AnyError>>> =
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = tasks
-                            .chunks(chunk_size)
-                            .map(|chunk| {
-                                scope.spawn(move || {
-                                    let mut local = Vec::with_capacity(chunk.len());
-                                    for &(_, _, st_idx, mid) in chunk {
-                                        if let Some(err) = ctx.err() {
-                                            local.push(Err(err));
-                                            break;
-                                        }
-                                        let st = &states_ref[st_idx];
-                                        let xpub = if st.is_ext {
-                                            &usage_ref[st.usage_idx].ext_key
-                                        } else {
-                                            &usage_ref[st.usage_idx].int_key
-                                        };
-                                        let begin = mid.saturating_mul(gap);
-                                        local.push(
-                                            derive_child_addresses(xpub, begin, gap, params)
-                                                .map_err(AnyError::foreign),
-                                        );
-                                    }
-                                    local
-                                })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| h.join().expect("address discovery worker panicked"))
-                            .collect()
-                    });
-                for chunk in chunks_out.drain(..) {
-                    derived_per_task.extend(chunk);
+                let chunks: Vec<&[(usize, usize, usize, u32)]> = tasks.chunks(chunk_size).collect();
+                let results: Vec<Mutex<Vec<DerivedAddrs>>> =
+                    (0..chunks.len()).map(|_| Mutex::new(Vec::new())).collect();
+                let next_idx = AtomicUsize::new(0);
+                let work = || {
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(&chunk) = chunks.get(idx) else {
+                            break;
+                        };
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for &(_, _, st_idx, mid) in chunk {
+                            if let Some(err) = ctx.err() {
+                                local.push(Err(err));
+                                break;
+                            }
+                            let st = &states_ref[st_idx];
+                            let xpub = if st.is_ext {
+                                &usage_ref[st.usage_idx].ext_key
+                            } else {
+                                &usage_ref[st.usage_idx].int_key
+                            };
+                            let begin = mid.saturating_mul(gap);
+                            local.push(
+                                derive_child_addresses(xpub, begin, gap, params)
+                                    .map_err(AnyError::foreign),
+                            );
+                        }
+                        *results[idx].lock().unwrap_or_else(PoisonError::into_inner) = local;
+                    }
+                };
+                std::thread::scope(|scope| {
+                    for _ in 1..workers.min(chunks.len()) {
+                        let _ = std::thread::Builder::new()
+                            .name("wallet-discover-addrs".into())
+                            .spawn_scoped(scope, work);
+                    }
+                    work();
+                });
+                for slot in results {
+                    derived_per_task
+                        .extend(slot.into_inner().unwrap_or_else(PoisonError::into_inner));
                 }
             }
 

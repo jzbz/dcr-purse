@@ -182,3 +182,110 @@ fn live_backup_verify_restore_and_overwrite_refusal() {
         .unwrap();
     assert_eq!(v_corrupt.status.code(), Some(1));
 }
+
+#[test]
+fn default_verify_uses_unique_private_scratch_ignoring_planted_tmp_entry() {
+    let tmp = TempDir::new().unwrap();
+    let live_net_dir = tmp.path().join("live").join("simnet");
+    let backups_dir = live_net_dir.join("backups");
+
+    let wcfg = WalletConfig {
+        gap_limit: 20,
+        ..WalletConfig::default()
+    };
+    let loader = Loader::new(simnet_params(), live_net_dir, wcfg);
+    let seed = [0x6bu8; 32];
+    let w = loader
+        .create_new_wallet(b"public", b"secret", Some(&seed))
+        .unwrap();
+    let backup = w
+        .store()
+        .backup(
+            &backups_dir,
+            "snap.redb",
+            &BackupInfo {
+                network: "simnet",
+                version: "0.1.0",
+                time: 1_780_000_000_000_000_000,
+            },
+        )
+        .expect("backup");
+    let backup_file = backup.path;
+
+    let fake_tmp = tmp.path().join("fake-tmp");
+    fs::create_dir_all(&fake_tmp).unwrap();
+
+    // Plant a regular file at the legacy fixed path `<tmp>/purse-backup-verify`.
+    let planted = fake_tmp.join("purse-backup-verify");
+    fs::write(&planted, b"planted").unwrap();
+
+    let v = Command::new(bin_path())
+        .arg("verify")
+        .arg("--network=simnet")
+        .arg(&backup_file)
+        .env("TMPDIR", &fake_tmp)
+        .env("TEMP", &fake_tmp)
+        .env("TMP", &fake_tmp)
+        .output()
+        .unwrap();
+    let v_out = String::from_utf8_lossy(&v.stdout);
+    let v_err = String::from_utf8_lossy(&v.stderr);
+    assert!(
+        v.status.success(),
+        "default verify must ignore planted fixed tmp entry; stdout:\n{v_out}\nstderr:\n{v_err}"
+    );
+    assert_eq!(fs::read(&planted).unwrap(), b"planted");
+
+    // Unique per-invocation scratch directory must be removed on exit.
+    let leftover: Vec<String> = fs::read_dir(&fake_tmp)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("purse-backup-verify-"))
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "per-invocation scratch dir leaked: {leftover:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        fs::remove_file(&planted).unwrap();
+        let canary_dir = tmp.path().join("canary-target");
+        fs::create_dir_all(&canary_dir).unwrap();
+        let canary = canary_dir.join(".verify-canary");
+        fs::write(&canary, b"keep").unwrap();
+        std::os::unix::fs::symlink(&canary_dir, &planted).unwrap();
+
+        let v2 = Command::new(bin_path())
+            .arg("verify")
+            .arg("--network=simnet")
+            .arg(&backup_file)
+            .env("TMPDIR", &fake_tmp)
+            .env("TEMP", &fake_tmp)
+            .env("TMP", &fake_tmp)
+            .output()
+            .unwrap();
+        assert!(
+            v2.status.success(),
+            "default verify failed with planted symlink: {}",
+            String::from_utf8_lossy(&v2.stderr)
+        );
+        assert!(canary.exists(), "planted symlink target was swept");
+
+        // Explicit --scratch pointing to a symlink must be refused.
+        let v_link = Command::new(bin_path())
+            .arg("verify")
+            .arg("--network=simnet")
+            .arg("--scratch")
+            .arg(&planted)
+            .arg(&backup_file)
+            .output()
+            .unwrap();
+        assert_eq!(v_link.status.code(), Some(1));
+        assert!(canary.exists(), "explicit --scratch symlink was swept");
+    }
+
+    drop(w);
+    loader.unload_wallet().unwrap();
+}

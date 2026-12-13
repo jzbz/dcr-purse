@@ -18,7 +18,50 @@ use std::path::{Path, PathBuf};
 
 use purse_config::gostd::app_data_dir;
 use purse_config::version;
+use purse_snacl::{OsRandom, RandomSource};
 use purse_store::{STORE_FILE_NAME, Verified};
+
+struct TempScratchDir(PathBuf);
+
+impl Drop for TempScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_unique_scratch_dir() -> Result<TempScratchDir, String> {
+    let base = std::env::temp_dir();
+    let mut rng = OsRandom;
+    for _ in 0..64 {
+        let mut rnd = [0u8; 16];
+        rng.fill(&mut rnd)
+            .map_err(|e| format!("cannot draw randomness for scratch directory: {e}"))?;
+        let mut hex = String::with_capacity(32);
+        for b in rnd {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let candidate = base.join(format!("purse-backup-verify-{hex}"));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(TempScratchDir(candidate)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot create temporary scratch directory {}: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err("cannot allocate unique temporary scratch directory after 64 attempts".to_string())
+}
 
 /// Runs the `purse-backup` CLI (`verify <file>` / `restore <file>`) against
 /// `args` (excluding `argv[0]`), writing output to `stdout` and errors to
@@ -115,7 +158,19 @@ fn run_verify(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -
         return 1;
     };
 
-    let scratch_dir = scratch.unwrap_or_else(|| std::env::temp_dir().join("purse-backup-verify"));
+    let (scratch_dir, _temp_scratch) = match scratch {
+        Some(dir) => (dir, None),
+        None => match create_unique_scratch_dir() {
+            Ok(temp) => {
+                let p = temp.0.clone();
+                (p, Some(temp))
+            }
+            Err(msg) => {
+                let _ = writeln!(stderr, "purse-backup verify: {msg}");
+                return 1;
+            }
+        },
+    };
 
     match purse_udb::txstore::verify_backup(&file, &scratch_dir, network.as_deref()) {
         Ok(verified) => {

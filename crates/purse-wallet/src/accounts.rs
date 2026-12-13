@@ -468,7 +468,10 @@ impl Wallet {
     /// Wrapped in `wallet.NextAccount`.
     pub fn next_account(&self, ctx: &Ctx, name: &[u8]) -> Result<u32, AnyError> {
         const OP: Op = Op::new("wallet.NextAccount");
-        let max_empty_accounts = u32::try_from(self.account_gap_limit()).unwrap_or(0);
+        // Match Go's `maxEmptyAccounts := uint32(w.accountGapLimit)`
+        // (`wallet/wallet.go:2141`, QK-0147): negative values wrap to u32 so
+        // empty account creation is permitted rather than clamped to 0.
+        let max_empty_accounts = self.account_gap_limit() as u32;
 
         let (account, props, xpub) = self
             .store()

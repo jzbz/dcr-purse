@@ -840,3 +840,38 @@ fn open_does_not_rollback_invalid_checkpoint_before_pub_pass_check() {
     assert_eq!(post_height, 962_927);
     assert_eq!(Hash32(post_hash.0), hash927);
 }
+
+#[test]
+fn next_account_honors_negative_account_gap_limit_like_go() {
+    let params = simnet_params();
+    let ctx = Ctx::background();
+
+    // 1. Negative account_gap_limit (-1) wraps to u32::MAX (Go uint32(-1)),
+    //    permitting creating multiple empty accounts sequentially.
+    let mut cfg_neg = support::basic_config();
+    cfg_neg.account_gap_limit = -1;
+    let w_neg = support::test_wallet(params.clone(), cfg_neg, None);
+    w_neg.unlock(support::PRIV_PASS, None).expect("unlock");
+    let a1 = w_neg
+        .next_account(&ctx, b"acct1")
+        .expect("negative account_gap_limit must permit creating account 1");
+    let a2 = w_neg
+        .next_account(&ctx, b"acct2")
+        .expect("negative account_gap_limit must permit creating account 2");
+    assert_eq!(a1, 1);
+    assert_eq!(a2, 2);
+
+    // 2. account_gap_limit == 0 still refuses account creation with Go's exact error.
+    let mut cfg_zero = support::basic_config();
+    cfg_zero.account_gap_limit = 0;
+    let w_zero = support::test_wallet(params, cfg_zero, None);
+    w_zero.unlock(support::PRIV_PASS, None).expect("unlock");
+    let err = w_zero
+        .next_account(&ctx, b"blocked")
+        .expect_err("account_gap_limit = 0 must refuse");
+    assert!(
+        err.to_string()
+            .contains("last 0 accounts have no transaction history"),
+        "unexpected error: {err}"
+    );
+}

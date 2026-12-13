@@ -1618,3 +1618,228 @@ fn purchaseticket_preserves_64bit_numtickets_without_i32_truncation() {
 
     srv.stop();
 }
+
+#[test]
+fn settreasurypolicy_and_settspendpolicy_forward_verbatim_to_vsp() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    use dcroxide_tlscrypto::sign::KEY_PROVIDER;
+    use purse_udb::vsp::{VspTicket, set_vsp_ticket};
+    use purse_wallet::{VspClientConfig, VspPolicy};
+    use rustls::SignatureScheme;
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    fn b64_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = if chunk.len() > 1 {
+                u32::from(chunk[1])
+            } else {
+                0
+            };
+            let b2 = if chunk.len() > 2 {
+                u32::from(chunk[2])
+            } else {
+                0
+            };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(n & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    // Build deterministic Ed25519 keypair for mock VSP response signing.
+    const PKCS8_PREFIX: [u8; 16] = [
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    let mut der = Vec::with_capacity(48);
+    der.extend_from_slice(&PKCS8_PREFIX);
+    der.extend_from_slice(&[0x19u8; 32]);
+    let signing_key = KEY_PROVIDER
+        .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)))
+        .expect("load Ed25519 key");
+    let spki = signing_key.public_key().expect("SPKI");
+    let pub_key_b64 = b64_encode(&spki.as_ref()[spki.as_ref().len() - 32..]);
+
+    let captured_setvotechoices: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_bg = Arc::clone(&captured_setvotechoices);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    let vsp_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock VSP");
+    let vsp_addr = vsp_listener.local_addr().unwrap();
+    vsp_listener.set_nonblocking(true).unwrap();
+
+    let vsp_handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            let Ok((mut s, _)) = vsp_listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = s.set_nonblocking(false);
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                continue;
+            }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            let _ = reader.read_exact(&mut body);
+
+            let resp_body = match path.as_str() {
+                "/api/v3/vspinfo" => r#"{"apiversions":[3],"timestamp":1700000000,"feepercentage":2.5,"network":"simnet"}"#.to_string(),
+                "/api/v3/ticketstatus" => format!(
+                    r#"{{"timestamp":1700000001,"ticketconfirmed":true,"feetxstatus":"confirmed","feetxhash":"","votechoices":{{}},"tspendpolicy":{{}},"treasurypolicy":{{}},"request":"{}"}}"#,
+                    b64_encode(&body)
+                ),
+                "/api/v3/setvotechoices" => {
+                    let parsed: Value = serde_json::from_slice(&body).unwrap();
+                    captured_bg.lock().unwrap().push(parsed);
+                    format!(
+                        r#"{{"timestamp":1700000002,"request":"{}"}}"#,
+                        b64_encode(&body)
+                    )
+                }
+                _ => r#"{"code":1,"message":"not found"}"#.to_string(),
+            };
+            let signer = signing_key
+                .choose_scheme(&[SignatureScheme::ED25519])
+                .expect("ed25519 signer");
+            let sig = b64_encode(&signer.sign(resp_body.as_bytes()).expect("sign"));
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nVSP-Server-Signature: {sig}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = s.write_all(http_resp.as_bytes());
+            let _ = s.flush();
+        }
+    });
+
+    let dir = temp_test_dir("vsp_policy_verbatim");
+    let w = simnet_test_wallet(&dir, 0x68);
+    let backend = Arc::new(RecordingBackend::new());
+    w.set_network_backend(Some(Arc::clone(&backend) as Arc<dyn NetworkBackend>));
+    w.unlock(PRIV_PASS, None).expect("unlock");
+
+    // Seed a real ticket via purchaseticket so w.new_vsp_ticket(ticket_hash) succeeds.
+    let src: Arc<dyn WalletSource> = Arc::new(StaticWalletSource::new(Some(Arc::clone(&w))));
+    let srv = Server::start(
+        Ctx::background(),
+        ServerConfig::new(simnet_params()),
+        src,
+        vec![bind_ephemeral()],
+    )
+    .expect("start server");
+    let addr = srv.listen_addrs()[0];
+
+    let a0 = ok_result(addr, "getnewaddress", "[]")
+        .as_str()
+        .unwrap()
+        .to_string();
+    let decoded = decode_address(&a0, &simnet_params()).unwrap();
+    seed_confirmed_funding_tx(&w, vec![(decoded, 10_000_000_000)]);
+
+    let ticket_hash_hex = ok_result(addr, "purchaseticket", r#"["default", 1, 1]"#)[0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ticket_hash: Hash = ticket_hash_hex.parse().expect("parse ticket hash");
+    let vsp_url = format!("http://{vsp_addr}");
+
+    // Register VSP client on wallet and associate the ticket with this VSP host.
+    let _vsp = w
+        .vsp(VspClientConfig {
+            url: vsp_url.clone(),
+            pub_key: pub_key_b64,
+            policy: VspPolicy {
+                max_fee: Amount(20_000_000),
+                fee_acct: 0,
+                change_acct: 0,
+            },
+        })
+        .expect("register vsp");
+    w.store()
+        .update(|dbtx| -> Result<(), purse_errors::AnyError> {
+            set_vsp_ticket(
+                dbtx,
+                &Hash32(ticket_hash.0),
+                &VspTicket {
+                    fee_hash: Hash32([0u8; 32]),
+                    fee_tx_status: 3, // confirmed
+                    vsp_host_id: 0,
+                    host: vsp_url.as_bytes().to_vec(),
+                    pub_key: Vec::new(),
+                },
+            )?;
+            Ok(())
+        })
+        .expect("store vsp ticket");
+
+    let upper_key = format!("02{}", "AB".repeat(32));
+    let upper_tspend = "CD".repeat(32);
+
+    ok_result(
+        addr,
+        "settreasurypolicy",
+        &format!(r#"["{upper_key}", "", "{ticket_hash_hex}"]"#),
+    );
+    ok_result(
+        addr,
+        "settspendpolicy",
+        &format!(r#"["{upper_tspend}", "invalid", "{ticket_hash_hex}"]"#),
+    );
+
+    srv.stop();
+    stop.store(true, Ordering::Release);
+    vsp_handle.join().unwrap();
+
+    let calls = captured_setvotechoices.lock().unwrap();
+    assert_eq!(
+        calls.len(),
+        2,
+        "expected 2 setvotechoices VSP calls, got {calls:?}"
+    );
+    assert_eq!(
+        calls[0]["treasurypolicy"][&upper_key],
+        Value::from(""),
+        "settreasurypolicy must forward uppercase key and empty policy verbatim; got {}",
+        calls[0]
+    );
+    assert_eq!(
+        calls[1]["tspendpolicy"][&upper_tspend],
+        Value::from("invalid"),
+        "settspendpolicy must forward uppercase hash and 'invalid' policy verbatim; got {}",
+        calls[1]
+    );
+}

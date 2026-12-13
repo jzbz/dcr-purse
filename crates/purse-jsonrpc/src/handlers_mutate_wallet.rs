@@ -550,10 +550,7 @@ pub(crate) fn handle_set_treasury_policy(
         .map_err(|err| convert_any_error(&err))?;
 
     let mut treasury_policy = BTreeMap::new();
-    treasury_policy.insert(
-        key_hex.to_ascii_lowercase(),
-        treasury_policy_str(policy).to_string(),
-    );
+    treasury_policy.insert(key_hex.to_string(), policy_str.to_string());
     update_vsp_vote_choices(
         &w,
         ctx,
@@ -608,7 +605,7 @@ pub(crate) fn handle_set_tspend_policy(
         .map_err(|err| convert_any_error(&err))?;
 
     let mut tspend_policy = BTreeMap::new();
-    tspend_policy.insert(hash.to_string(), treasury_policy_str(policy).to_string());
+    tspend_policy.insert(hash_str.to_string(), policy_str.to_string());
     update_vsp_vote_choices(
         &w,
         ctx,
@@ -743,14 +740,6 @@ fn account_number_or_not_found(w: &Wallet, name: &str) -> Result<u32, RPCError> 
             convert_any_error(&err)
         }
     })
-}
-
-fn treasury_policy_str(policy: u8) -> &'static str {
-    match policy {
-        dcroxide_stake::TREASURY_VOTE_YES => "yes",
-        dcroxide_stake::TREASURY_VOTE_NO => "no",
-        _ => "abstain",
-    }
 }
 
 /// Mirrors Go's `updateVSPVoteChoices` (`methods.go:4810-4864`, spec 11 §5.10):

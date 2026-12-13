@@ -875,3 +875,58 @@ fn next_account_honors_negative_account_gap_limit_like_go() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn timeout_after_fires_cancels_and_handles_i64_max_duration() {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use purse_wallet::{LockEvent, Timeout};
+
+    let w = support::simnet_wallet();
+    let events: Arc<Mutex<Vec<LockEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev_hook = Arc::clone(&events);
+    w.set_lock_log(Some(Arc::new(move |ev| {
+        ev_hook.lock().unwrap().push(ev);
+    })));
+
+    // 1. Short Timeout::after fires and emits LockedTimeout.
+    w.unlock(
+        support::PRIV_PASS,
+        Some(Timeout::after(Duration::from_millis(60))),
+    )
+    .expect("short timed unlock");
+    assert!(w.unlocked());
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !w.locked() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(w.locked(), "short Timeout::after must lock wallet");
+    assert!(
+        events.lock().unwrap().contains(&LockEvent::LockedTimeout),
+        "expected LockedTimeout event"
+    );
+
+    // 2. Maximum i64::MAX second duration does not overflow timespec and wakes cleanly on lock().
+    #[cfg(target_os = "linux")]
+    let before_threads = std::fs::read_dir("/proc/self/task").unwrap().count();
+    for _ in 0..15 {
+        w.unlock(
+            support::PRIV_PASS,
+            Some(Timeout::after(Duration::from_secs(i64::MAX as u64))),
+        )
+        .expect("max timed unlock");
+        assert!(w.unlocked());
+        w.lock();
+        assert!(w.locked());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::thread::sleep(Duration::from_millis(100));
+        let after_threads = std::fs::read_dir("/proc/self/task").unwrap().count();
+        assert!(
+            after_threads.saturating_sub(before_threads) < 3,
+            "cancelled i64::MAX Timeout::after threads leaked: before={before_threads}, after={after_threads}"
+        );
+    }
+}

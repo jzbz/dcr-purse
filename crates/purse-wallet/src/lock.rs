@@ -11,18 +11,27 @@
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use purse_errors::{AnyError, Kind, Op, e};
 use purse_udb::Manager;
+
+enum TimeoutKind {
+    After(Duration),
+    Custom(Box<dyn FnOnce() + Send>),
+}
 
 /// An unlock timeout: what Go passes to `Unlock` as a `<-chan time.Time`.
 ///
 /// It fires when its wait returns. Go's timeout task receives one value
 /// from the channel and locks the wallet unless a later unlock cancelled
 /// it; a cancelled task still receives that one value, so that a caller's
-/// send never blocks forever. Here the task calls the wait once in either
-/// case, on a thread of its own, as Go's runs on a goroutine of its own.
+/// send never blocks forever. Here custom channel/closure waits run once
+/// in either case on a thread of their own, while duration timeouts
+/// created with [`Timeout::after`] wait on a cancellable condition
+/// variable so cancelling or locking wakes and exits the thread promptly
+/// (and an ignored duration timeout spawns no drain thread at all).
 ///
 /// [`Timeout::channel`] gives the shape Go's tests use, an unbuffered
 /// channel whose send returns once the task has taken the value;
@@ -31,7 +40,7 @@ use purse_udb::Manager;
 /// channel does; [`Timeout::from_fn`] takes any blocking wait, such as a
 /// clock's timer, so that tests can drive time without sleeping (ADR-0008).
 pub struct Timeout {
-    wait: Box<dyn FnOnce() + Send>,
+    kind: TimeoutKind,
 }
 
 impl std::fmt::Debug for Timeout {
@@ -41,10 +50,18 @@ impl std::fmt::Debug for Timeout {
 }
 
 impl Timeout {
+    /// A cancellation-aware timeout that fires after `dur` elapses, waking
+    /// and exiting immediately if cancelled by a subsequent lock or unlock.
+    pub fn after(dur: Duration) -> Timeout {
+        Timeout {
+            kind: TimeoutKind::After(dur),
+        }
+    }
+
     /// A timeout that fires when `wait` returns.
     pub fn from_fn(wait: impl FnOnce() + Send + 'static) -> Timeout {
         Timeout {
-            wait: Box::new(wait),
+            kind: TimeoutKind::Custom(Box::new(wait)),
         }
     }
 
@@ -63,9 +80,52 @@ impl Timeout {
         let (tx, rx) = sync_channel(0);
         (tx, Timeout::from_receiver(rx))
     }
+}
 
-    fn wait(self) {
-        (self.wait)();
+/// Cancellation handle shared between `LockState` and an armed timeout task.
+struct TimeoutCancel {
+    cancelled: AtomicBool,
+    mu: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl TimeoutCancel {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            mu: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let mut guard = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = true;
+        self.cv.notify_all();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Waits for `dur` to elapse or until [`Self::cancel`] is called.
+    /// Slices long waits into 24-hour chunks so durations up to
+    /// `Duration::from_secs(i64::MAX as u64)` never overflow OS `timespec`.
+    fn wait_duration(&self, dur: Duration) {
+        const MAX_SLICE: Duration = Duration::from_secs(86_400);
+        let mut remaining = dur;
+        let mut guard = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*guard && !remaining.is_zero() {
+            let slice = remaining.min(MAX_SLICE);
+            let t0 = Instant::now();
+            let (g, _) = self
+                .cv
+                .wait_timeout(guard, slice)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = g;
+            remaining = remaining.saturating_sub(t0.elapsed());
+        }
     }
 }
 
@@ -114,8 +174,8 @@ pub(crate) struct LockState {
     /// Go's `passphraseUsedMu`: read by `Unlock`, written by `Lock`.
     passphrase_used: RwLock<()>,
     /// Go's `passphraseTimeoutCancel` under `passphraseTimeoutMu`: the
-    /// armed timeout task's cancel flag, `None` when none is armed.
-    timeout_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// armed timeout task's cancel handle, `None` when none is armed.
+    timeout_cancel: Mutex<Option<Arc<TimeoutCancel>>>,
     log: RwLock<Option<LockLog>>,
 }
 
@@ -129,7 +189,7 @@ impl LockState {
         }
     }
 
-    fn cancel_slot(&self) -> MutexGuard<'_, Option<Arc<AtomicBool>>> {
+    fn cancel_slot(&self) -> MutexGuard<'_, Option<Arc<TimeoutCancel>>> {
         self.timeout_cancel
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -177,7 +237,7 @@ impl LockState {
         // which Go's Wallet.Lock discards too.
         let _ = self.manager.lock();
         if let Some(old) = slot.take() {
-            old.store(true, Ordering::SeqCst);
+            old.cancel();
         }
     }
 
@@ -259,21 +319,21 @@ impl LockState {
         let arming = new_timeout.is_some();
         match new_timeout {
             Some(t) if !was_locked && !had_timeout => {
-                // Already unlocked without a limit: the timeout is ignored
-                // and drained. A refused thread drops it instead, so a
-                // sender fails rather than blocks; no state depends on it.
-                let _ = std::thread::Builder::new()
-                    .name("wallet-timeout-drain".into())
-                    .spawn(move || t.wait());
+                // Already unlocked without a limit: duration timeouts need no
+                // drain thread at all; custom channel/callback timeouts are
+                // drained so senders never block (a refused thread drops it).
+                if let TimeoutKind::Custom(wait) = t.kind {
+                    let _ = std::thread::Builder::new()
+                        .name("wallet-timeout-drain".into())
+                        .spawn(wait);
+                }
             }
             new_timeout => {
                 let old = slot.take();
-                let new_cancel = new_timeout
-                    .as_ref()
-                    .map(|_| Arc::new(AtomicBool::new(false)));
+                let new_cancel = new_timeout.as_ref().map(|_| Arc::new(TimeoutCancel::new()));
                 slot.clone_from(&new_cancel);
                 if let Some(old) = old {
-                    old.store(true, Ordering::SeqCst);
+                    old.cancel();
                 }
                 if let (Some(t), Some(cancel)) = (new_timeout, new_cancel) {
                     let state = Arc::clone(self);
@@ -283,8 +343,11 @@ impl LockState {
                     let spawned = std::thread::Builder::new()
                         .name("wallet-unlock-timeout".into())
                         .spawn(move || {
-                            t.wait();
-                            if !cancel.load(Ordering::SeqCst) {
+                            match t.kind {
+                                TimeoutKind::After(dur) => cancel.wait_duration(dur),
+                                TimeoutKind::Custom(wait) => wait(),
+                            }
+                            if !cancel.is_cancelled() {
                                 state.lock();
                                 state.emit(LockEvent::LockedTimeout);
                             }

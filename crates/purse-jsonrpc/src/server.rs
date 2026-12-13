@@ -1836,7 +1836,7 @@ fn handle_wallet_passphrase(srv: &ServerInner, cmd: &CmdInstance) -> Result<Stri
         Some(Timeout::from_fn(|| {}))
     } else {
         let dur = Duration::from_secs(timeout_secs as u64);
-        Some(Timeout::from_fn(move || thread::sleep(dur)))
+        Some(Timeout::after(dur))
     };
 
     w.unlock(passphrase, timeout)

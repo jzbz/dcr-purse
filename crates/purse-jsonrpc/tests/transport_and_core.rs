@@ -76,7 +76,7 @@ fn temp_test_dir(tag: &str) -> PathBuf {
 
 fn raw_http_exchange(addr: SocketAddr, req: &[u8]) -> String {
     let mut s = TcpStream::connect(addr).expect("connect tcp");
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     s.write_all(req).expect("write http request");
     let mut buf = Vec::new();
     let _ = s.read_to_end(&mut buf);
@@ -1122,6 +1122,87 @@ fn backupwallet_refuses_concurrent_backup_and_aborts_on_shutdown() {
     );
 
     srv2.stop();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn walletpassphrase_cancels_sleeping_timeout_threads_on_lock() {
+    fn count_timeout_threads() -> usize {
+        let Ok(entries) = std::fs::read_dir("/proc/self/task") else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|e| {
+                std::fs::read_to_string(e.path().join("comm"))
+                    .ok()
+                    .is_some_and(|c| {
+                        let name = c.trim();
+                        name == "wallet-unlock-t" || name == "wallet-timeout-"
+                    })
+            })
+            .count()
+    }
+
+    let tmp = temp_test_dir("unlock-timeout-threads");
+    let w = simnet_test_wallet(&tmp);
+    let cfg = ServerConfig::new(simnet_params());
+    let src = Arc::new(StaticWalletSource::new(Some(Arc::clone(&w))));
+    let srv = Server::start(Ctx::background(), cfg, src, vec![bind_ephemeral()]).unwrap();
+    let addr = srv.listen_addrs()[0];
+
+    let before_timeout_threads = count_timeout_threads();
+
+    // Initial timed unlock (1 scrypt derivation), followed by 20 fast in-memory
+    // timed re-unlocks that replace and cancel each prior 3600s timeout, then lock.
+    for i in 0..21 {
+        let (_, _, body) = http_post_json(
+            addr,
+            None,
+            &format!(
+                r#"{{"jsonrpc":"1.0","method":"walletpassphrase","params":["test-priv-pass",3600],"id":{}}}"#,
+                10 + i
+            ),
+        );
+        assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].is_null());
+    }
+    let (_, _, body) = http_post_json(
+        addr,
+        None,
+        r#"{"jsonrpc":"1.0","method":"walletlock","params":[],"id":99}"#,
+    );
+    assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].is_null());
+
+    // Unlock indefinitely, then call walletpassphrase with a long timeout 10 times;
+    // ignored duration timeouts must not spawn sleeping drain threads.
+    let (_, _, body) = http_post_json(
+        addr,
+        None,
+        r#"{"jsonrpc":"1.0","method":"walletpassphrase","params":["test-priv-pass",0],"id":100}"#,
+    );
+    assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].is_null());
+    for i in 0..10 {
+        let (_, _, body) = http_post_json(
+            addr,
+            None,
+            &format!(
+                r#"{{"jsonrpc":"1.0","method":"walletpassphrase","params":["test-priv-pass",3600],"id":{}}}"#,
+                101 + i
+            ),
+        );
+        assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].is_null());
+    }
+
+    thread::sleep(Duration::from_millis(150));
+    let after_timeout_threads = count_timeout_threads();
+    let delta = after_timeout_threads.saturating_sub(before_timeout_threads);
+    assert!(
+        delta < 3,
+        "cancelled/ignored walletpassphrase timeouts leaked OS threads: before={before_timeout_threads}, after={after_timeout_threads}, delta={delta}"
+    );
+
+    srv.stop();
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

@@ -1180,7 +1180,11 @@ impl RemotePeer {
                     break;
                 }
             };
-            let write_res = stream.write_all(&encoded).and_then(|()| stream.flush());
+            let write_deadline = Instant::now()
+                .checked_add(self.lp.cfg.stall_timeout)
+                .unwrap_or_else(Instant::now);
+            let write_res =
+                write_all_peer_deadline(&mut stream, &encoded, &self.disconnected, write_deadline);
             if let Some(ack) = next.ack {
                 let _ = ack.send(write_res.as_ref().copied().map_err(ToString::to_string));
             }
@@ -1253,7 +1257,10 @@ impl RemotePeer {
             };
             select! {
                 recv(self.done_rx) -> _ => break,
-                recv(deadline) -> _ => continue,
+                recv(deadline) -> _ => {
+                    self.disconnect(Some(err_kind(Kind::Io, "ping timeout")));
+                    break;
+                }
                 send(self.out_prio_tx, out) -> res => {
                     if res.is_err() {
                         break;
@@ -1621,7 +1628,11 @@ impl RemotePeer {
         select! {
             recv(self.done_rx) -> _ => Err(self.disconnect_err()),
             recv(cd) -> _ => Err(ctx_err(ctx)),
-            recv(deadline) -> _ => Err(err_kind(Kind::Io, "peer appears stalled")),
+            recv(deadline) -> _ => {
+                let err = err_kind(Kind::Io, "peer appears stalled");
+                self.disconnect(Some(AnyError::new(err.to_string())));
+                Err(err)
+            }
             send(self.out_tx, out) -> res => {
                 res.map_err(|_| self.disconnect_err())
             }
@@ -2771,6 +2782,47 @@ fn write_all_deadline(
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "handshake write deadline exceeded",
+            ));
+        }
+        let _ = stream.set_write_timeout(Some(remaining.min(READ_POLL_SLICE)));
+        match stream.write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => {
+                buf = &buf[n..];
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    stream.flush()
+}
+
+fn write_all_peer_deadline(
+    stream: &mut TcpStream,
+    mut buf: &[u8],
+    disconnected: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        if disconnected.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, ERR_DISCONNECTED));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "peer write deadline exceeded",
             ));
         }
         let _ = stream.set_write_timeout(Some(remaining.min(READ_POLL_SLICE)));

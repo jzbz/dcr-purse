@@ -1160,3 +1160,89 @@ fn cfilters_v2_unregisters_remaining_hashes_on_gcs_decode_error() {
     rp.disconnect_and_join(None);
     srv.join().unwrap();
 }
+
+#[test]
+fn send_message_stall_and_write_deadline_disconnect_peer() {
+    use std::time::Instant;
+
+    let params = simnet_params();
+    let net = params.net;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let srv = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let _ = read_msg(&mut s, PVER, net);
+        write_msg(
+            &mut s,
+            &server_version(PVER as i32, ServiceFlag::NODE_NETWORK, 10),
+            PVER,
+            net,
+        );
+        let _ = read_msg(&mut s, PVER, net); // verack
+        write_msg(&mut s, &Message::VerAck, PVER, net);
+        let _ = read_msg(&mut s, PVER, net); // getaddr
+        write_msg(&mut s, &Message::Addr(Default::default()), PVER, net);
+
+        // Drain only 1 byte every 40 ms so kernel TCP send buffer fills and
+        // stays full while per-syscall SO_SNDTIMEO (250 ms) would keep resetting.
+        let mut one = [0u8; 1];
+        let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+        let start = Instant::now();
+        while !stop_srv.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(5) {
+            match s.read(&mut one) {
+                Ok(0) => break,
+                Ok(_) => thread::sleep(Duration::from_millis(40)),
+                Err(_) => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let book = Arc::new(AddrBook::new(tmp.path(), None));
+    let mut cfg = fast_config();
+    cfg.stall_timeout = Duration::from_millis(250);
+    cfg.ping_interval = Duration::from_secs(60);
+    cfg.pong_timeout = Duration::from_millis(150);
+    let lp = LocalPeer::with_config(&params, book, None, cfg);
+    let ctx = Ctx::background();
+    let rp = lp
+        .connect_outbound(&ctx, &addr.to_string(), ServiceFlag::NODE_NETWORK)
+        .unwrap();
+
+    // Fill kernel TCP send buffer + 64-slot out_tx channel with large Inv frames
+    // until send_message stalls (or write_loop times out on wall-clock deadline).
+    let big_inv = Message::Inv(MsgInv {
+        inv_list: (0..2000u32)
+            .map(|i| {
+                let mut h = [0u8; 32];
+                h[0..4].copy_from_slice(&i.to_le_bytes());
+                InvVect {
+                    inv_type: InvType::TX,
+                    hash: Hash(h),
+                }
+            })
+            .collect(),
+    });
+    let mut saw_err = false;
+    for _ in 0..512 {
+        if rp.send_message(&ctx, big_inv.clone()).is_err() {
+            saw_err = true;
+            break;
+        }
+    }
+    assert!(
+        saw_err,
+        "send_message must eventually fail against slow-draining peer"
+    );
+    assert!(
+        rp.is_disconnected(),
+        "stalled send_message / slow-draining write must disconnect the peer"
+    );
+
+    stop.store(true, Ordering::Release);
+    rp.disconnect_and_join(None);
+    srv.join().unwrap();
+}

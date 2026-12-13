@@ -289,10 +289,7 @@ pub(crate) fn execute_http(
 
     for hop in 0..=MAX_REDIRECTS {
         if ctx.is_done() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "context canceled",
-            ));
+            return Err(io::Error::other("context canceled"));
         }
         let resp = execute_single_hop(ctx, &cur_url, cur_method, cur_body, cur_sig, opts)?;
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308)
@@ -410,10 +407,7 @@ fn dial_tcp(
         .max(Duration::from_secs(1));
     for sock in addrs {
         if ctx.is_done() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "context canceled",
-            ));
+            return Err(io::Error::other("context canceled"));
         }
         match TcpStream::connect_timeout(&sock, per_addr) {
             Ok(s) => return Ok(s),
@@ -423,6 +417,12 @@ fn dial_tcp(
     Err(last_err.unwrap_or_else(|| io::Error::other("connect failed")))
 }
 
+/// Wrapper around a stream whose `Read` impl checks `ctx` cancellation and
+/// `deadline` between short socket read slices.
+///
+/// Cancellation MUST NOT return `io::ErrorKind::Interrupted` because std's
+/// `BufRead::read_line`, `Read::read_exact`, and `Read::read_to_end` ignore
+/// `Interrupted` and retry indefinitely.
 struct CancellableReader<'a, R: Read> {
     inner: &'a mut R,
     ctx: &'a Ctx,
@@ -433,10 +433,7 @@ impl<R: Read> Read for CancellableReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             if self.ctx.is_done() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "context canceled",
-                ));
+                return Err(io::Error::other("context canceled"));
             }
             if Instant::now() >= self.deadline {
                 return Err(io::Error::new(
@@ -563,10 +560,7 @@ fn write_all_cancellable<W: Write>(
 ) -> Result<(), io::Error> {
     while !buf.is_empty() {
         if ctx.is_done() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "context canceled",
-            ));
+            return Err(io::Error::other("context canceled"));
         }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
@@ -683,5 +677,67 @@ mod tests {
         assert_eq!(u.dial_addr(), "[::1]:8443");
         let r = u.resolve_redirect("/api/v3/vspinfo").unwrap();
         assert_eq!(r.canonical_string(), "https://[::1]:8443/api/v3/vspinfo");
+    }
+
+    #[test]
+    fn execute_http_cancel_during_response_returns_promptly_without_spinning() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let lis = TcpListener::bind("127.0.0.1:0").expect("bind mock vsp");
+        let addr = lis.local_addr().expect("local addr");
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let server_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = lis.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                // Hold the connection open without sending any response bytes.
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        let tls_config = build_tls_client_config(None).expect("tls config");
+        let base_url = format!("http://{addr}");
+        let full_url = format!("{base_url}/api/v3/vspinfo");
+        let (res_tx, res_rx) = mpsc::channel();
+        let client_handle = std::thread::spawn(move || {
+            let opts = HttpRequestOptions {
+                base_url_for_log: &base_url,
+                method: "GET",
+                full_url: &full_url,
+                body: None,
+                client_signature_b64: None,
+                dialer: None,
+                tls_config,
+                connect_timeout: Duration::from_secs(5),
+                io_timeout: Duration::from_secs(10),
+                log: None,
+            };
+            let _ = res_tx.send(execute_http(&ctx, &opts));
+        });
+
+        std::thread::sleep(Duration::from_millis(150));
+        cancel.cancel();
+
+        let res = res_rx.recv_timeout(Duration::from_secs(2));
+        let _ = done_tx.send(());
+        let _ = server_handle.join();
+
+        let outcome = res.expect(
+            "execute_http must return promptly after ctx cancellation instead of spinning on ErrorKind::Interrupted",
+        );
+        let _ = client_handle.join();
+        let err = outcome.expect_err("canceled request must return error");
+        assert!(
+            err.to_string().contains("context canceled"),
+            "expected 'context canceled' error, got: {err:?}"
+        );
+        assert_ne!(
+            err.kind(),
+            io::ErrorKind::Interrupted,
+            "cancellation error must not use ErrorKind::Interrupted"
+        );
     }
 }

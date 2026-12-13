@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -567,6 +567,7 @@ struct FeePaymentState {
     fee_addr: Option<Address>,
     fee_hash: Hash,
     fee_tx: Option<MsgTx>,
+    fee_submitted: bool,
     state: VspFeeState,
     err: Option<String>,
     stopped: bool,
@@ -577,11 +578,53 @@ struct VspFeePayment {
     ticket: Arc<VspTicket>,
     policy: VspPolicy,
     state: Mutex<FeePaymentState>,
+    /// Serializes `VspClient::process` and background `reconcile_payment`
+    /// passes on this ticket so concurrent executions cannot race across
+    /// `make_fee_tx` and author duplicate fee transactions.
+    exec_busy: Mutex<bool>,
+    exec_cv: Condvar,
     timer_tx: Mutex<Option<Sender<TimerCmd>>>,
     worker_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
+struct FeeExecGuard<'a> {
+    fp: &'a VspFeePayment,
+}
+
+impl Drop for FeeExecGuard<'_> {
+    fn drop(&mut self) {
+        let mut busy = self
+            .fp
+            .exec_busy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *busy = false;
+        self.fp.exec_cv.notify_one();
+    }
+}
+
 impl VspFeePayment {
+    fn acquire_exec(&self, ctx: &Ctx) -> Result<FeeExecGuard<'_>, AnyError> {
+        let mut busy = self
+            .exec_busy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while *busy {
+            if let Some(err) = ctx.err() {
+                return Err(err);
+            }
+            let (guard, _) = self
+                .exec_cv
+                .wait_timeout(busy, Duration::from_millis(25))
+                .unwrap_or_else(PoisonError::into_inner);
+            busy = guard;
+        }
+        if let Some(err) = ctx.err() {
+            return Err(err);
+        }
+        *busy = true;
+        Ok(FeeExecGuard { fp: self })
+    }
     fn next_delay(&self, client: &VspClient, wallet: &Wallet) -> Duration {
         if let Some(override_dur) = *client
             .jitter_override
@@ -962,6 +1005,17 @@ impl VspFeePayment {
             .upgrade()
             .ok_or_else(|| AnyError::new(ERR_FEE_PROCESSING_STOPPED))?;
 
+        let exec_guard = self.acquire_exec(ctx)?;
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .fee_submitted
+        {
+            drop(exec_guard);
+            return self.confirm_payment(ctx);
+        }
+
         let needs_make = {
             let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             st.fee_tx.as_ref().is_none_or(|tx| tx.tx_out.is_empty())
@@ -989,6 +1043,10 @@ impl VspFeePayment {
 
         match submit_res {
             Ok(()) => {
+                self.state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .fee_submitted = true;
                 if fee_hash != Hash::default() {
                     if let Err(err) = wallet.set_published(&fee_hash, true) {
                         self.schedule(Some(JobTask::ReconcilePayment));
@@ -1002,12 +1060,17 @@ impl VspFeePayment {
                         return Err(err);
                     }
                 }
+                drop(exec_guard);
                 self.confirm_payment(ctx)
             }
             Err(VspSubmitError::Api {
                 code: ErrorCode::FEE_ALREADY_RECEIVED,
                 ..
             }) => {
+                self.state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .fee_submitted = true;
                 if fee_hash != Hash::default() {
                     if let Err(err) = wallet.set_published(&fee_hash, true) {
                         self.schedule(Some(JobTask::ReconcilePayment));
@@ -1021,6 +1084,7 @@ impl VspFeePayment {
                         return Err(err);
                     }
                 }
+                drop(exec_guard);
                 self.confirm_payment(ctx)
             }
             Err(VspSubmitError::Api {
@@ -1360,6 +1424,7 @@ impl VspClient {
             fee_addr: None,
             fee_hash: Hash::default(),
             fee_tx: None,
+            fee_submitted: false,
             state: VspFeeState::Unknown,
             err: None,
             stopped: false,
@@ -1392,6 +1457,8 @@ impl VspClient {
             ticket,
             policy: self.policy,
             state: Mutex::new(init_state),
+            exec_busy: Mutex::new(false),
+            exec_cv: Condvar::new(),
             timer_tx: Mutex::new(None),
             worker_handle: Mutex::new(None),
         });
@@ -1445,6 +1512,18 @@ impl VspClient {
                 // race with reconcile_payment and send duplicate feeaddress /
                 // payfee requests.
                 let fp = self.fee_payment(Arc::clone(&ticket), false, None);
+                let _exec_guard = fp.acquire_exec(ctx)?;
+                // Another concurrent `process` or background `reconcile_payment`
+                // pass on this job may have already submitted the fee while we
+                // waited for the per-job execution lock.
+                if fp
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .fee_submitted
+                {
+                    return Ok(());
+                }
                 if let Some(tx) = fee_tx.clone() {
                     let mut st = fp.state.lock().unwrap_or_else(PoisonError::into_inner);
                     if st.fee_tx.is_none() {
@@ -1472,15 +1551,19 @@ impl VspClient {
                     return ticket.update_fee_errored(self.url(), self.pub_key());
                 }
                 match fp.submit_payment(ctx) {
-                    Ok(()) => {
+                    Ok(())
+                    | Err(VspSubmitError::Api {
+                        code: ErrorCode::FEE_ALREADY_RECEIVED,
+                        ..
+                    }) => {
                         // Phase 9 OQ3 (a): mark fee tx published and advance
                         // directly to confirm_payment instead of sending a
                         // duplicate payfee on the next timer tick.
-                        let fee_hash = fp
-                            .state
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .fee_hash;
+                        let fee_hash = {
+                            let mut st = fp.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            st.fee_submitted = true;
+                            st.fee_hash
+                        };
                         if fee_hash != Hash::default()
                             && let Some(w) = self.wallet.upgrade()
                         {

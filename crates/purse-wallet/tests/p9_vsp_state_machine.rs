@@ -1083,3 +1083,139 @@ fn vsp_managed_restart_recovery_set_vote_choice_and_ticket_cannot_vote() {
     w.stop_vsp_clients();
     assert!(stop_start.elapsed() < Duration::from_secs(2));
 }
+
+#[test]
+fn concurrent_process_calls_serialize_and_create_single_fee_tx() {
+    use std::sync::Barrier;
+
+    let sdiff = 200_000_000;
+    // Fund with 3 confirmed UTXOs: 1 for solo ticket purchase, 2 remaining so a
+    // concurrent race in make_fee_tx can author two distinct fee transactions.
+    let (w, backend) =
+        setup_funded_simnet_wallet(150, sdiff, &[500_000_000, 500_000_000, 500_000_000], false);
+    let ctx = Ctx::background();
+
+    let mut req = PurchaseTicketsRequest {
+        count: 1,
+        min_conf: 1,
+        ..PurchaseTicketsRequest::default()
+    };
+    let resp = w.purchase_tickets(&ctx, &*backend, &mut req).unwrap();
+    let ticket = w.new_vsp_ticket(resp.ticket_hashes[0]).unwrap();
+    let unmined_before: usize = w
+        .store()
+        .view(|mut r| w.tx_store().unmined_tx_hashes(&mut r))
+        .unwrap()
+        .len();
+
+    let fee_addr = Address::PubKeyHashEcdsaSecp256k1V0 {
+        net_id: w.chain_params().pub_key_hash_addr_id,
+        hash: [0xde; 20],
+    }
+    .encode();
+    let fee_addr_bg = fee_addr.clone();
+    let payfee_txs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let payfee_txs_bg = Arc::clone(&payfee_txs);
+
+    let server = MockVspServer::start([11; 32], move |req| match req.path.as_str() {
+        "/api/v3/vspinfo" => MockResponse::ok_signed(
+            json!({
+                "apiversions": [3],
+                "timestamp": 1_700_000_000,
+                "feepercentage": 2.5,
+                "network": "simnet",
+            })
+            .to_string(),
+        ),
+        "/api/v3/feeaddress" => {
+            std::thread::sleep(Duration::from_millis(60));
+            MockResponse::ok_signed(
+                json!({
+                    "timestamp": 1_700_000_001,
+                    "feeaddress": fee_addr_bg,
+                    "feeamount": 100_000,
+                    "expiration": 1_700_003_600,
+                    "request": base64_std_encode(&req.body),
+                })
+                .to_string(),
+            )
+        }
+        "/api/v3/payfee" => {
+            let parsed: Value = serde_json::from_slice(&req.body).unwrap();
+            let fee_hex = parsed["feetx"].as_str().unwrap_or("").to_string();
+            payfee_txs_bg.lock().unwrap().push(fee_hex);
+            MockResponse::ok_signed(
+                json!({
+                    "timestamp": 1_700_000_002,
+                    "request": base64_std_encode(&req.body),
+                })
+                .to_string(),
+            )
+        }
+        "/api/v3/ticketstatus" => MockResponse::ok_signed(
+            json!({
+                "timestamp": 1_700_000_003,
+                "ticketconfirmed": true,
+                "feetxstatus": "confirmed",
+                "feetxhash": "",
+                "votechoices": {},
+                "tspendpolicy": {},
+                "treasurypolicy": {},
+                "request": base64_std_encode(&req.body),
+            })
+            .to_string(),
+        ),
+        _ => MockResponse::status(404, b"not found"),
+    });
+
+    let client = w
+        .vsp(VspClientConfig {
+            url: server.url(),
+            pub_key: server.pub_key_base64(),
+            policy: VspPolicy {
+                max_fee: Amount(1_000_000),
+                change_acct: 0,
+                fee_acct: 0,
+            },
+        })
+        .unwrap();
+    client.set_jitter_override(Some(Duration::from_secs(60)));
+
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let b = Arc::clone(&barrier);
+        let c = Arc::clone(&client);
+        let t = Arc::clone(&ticket);
+        let ctx_c = ctx.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            c.process(&ctx_c, t, None)
+        }));
+    }
+    for h in handles {
+        h.join()
+            .expect("worker thread must not panic")
+            .expect("concurrent process must succeed");
+    }
+
+    let unmined_after: usize = w
+        .store()
+        .view(|mut r| w.tx_store().unmined_tx_hashes(&mut r))
+        .unwrap()
+        .len();
+    let new_unmined = unmined_after.saturating_sub(unmined_before);
+    assert_eq!(
+        new_unmined, 1,
+        "concurrent VspClient::process calls must create exactly 1 fee transaction, not {new_unmined}"
+    );
+    let submitted = payfee_txs.lock().unwrap().clone();
+    assert_eq!(
+        submitted.len(),
+        1,
+        "serialized VspClient::process calls must submit /api/v3/payfee once, got {}",
+        submitted.len()
+    );
+
+    w.stop_vsp_clients();
+}

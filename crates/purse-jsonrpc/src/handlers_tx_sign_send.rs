@@ -1249,8 +1249,8 @@ pub(crate) fn handle_purchase_ticket(
         return Err(rpc_error(codes::INVALID_PARAMETER, "negative minconf"));
     }
 
-    let num_tickets = match opt_i32(fields, 2) {
-        Some(n) if n > 1 => i64::from(n),
+    let num_tickets = match opt_i64(fields, 2) {
+        Some(n) if n > 1 => n,
         _ => 1,
     };
     let expiry = opt_i32(fields, 3).unwrap_or(0);

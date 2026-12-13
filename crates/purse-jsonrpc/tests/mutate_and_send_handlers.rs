@@ -1576,3 +1576,45 @@ fn test_mixing_jsonrpc_live_mixaccount_mixoutput_and_getcoinjoins() {
 
     srv.stop();
 }
+
+#[test]
+fn purchaseticket_preserves_64bit_numtickets_without_i32_truncation() {
+    let dir = temp_test_dir("purchaseticket_i64");
+    let w = simnet_test_wallet(&dir, 0x67);
+    let backend = Arc::new(RecordingBackend::new());
+    w.set_network_backend(Some(Arc::clone(&backend) as Arc<dyn NetworkBackend>));
+    let src: Arc<dyn WalletSource> = Arc::new(StaticWalletSource::new(Some(Arc::clone(&w))));
+    let srv = Server::start(
+        Ctx::background(),
+        ServerConfig::new(simnet_params()),
+        src,
+        vec![bind_ephemeral()],
+    )
+    .expect("start server");
+    let addr = srv.listen_addrs()[0];
+
+    let a0 = ok_result(addr, "getnewaddress", "[]")
+        .as_str()
+        .unwrap()
+        .to_string();
+    let decoded = decode_address(&a0, &simnet_params()).unwrap();
+    seed_confirmed_funding_tx(&w, vec![(decoded, 10_000_000_000)]);
+
+    // -4294967294 == -(2^32) + 2: truncating via `as i32` wraps it to +2,
+    // whereas Go keeps 64-bit int and clamps any numtickets <= 1 to 1.
+    let unsigned = ok_result(
+        addr,
+        "purchaseticket",
+        r#"["default", 1, -4294967294, 0, null, true]"#,
+    );
+    let tickets = unsigned["unsignedtickets"]
+        .as_array()
+        .expect("unsignedtickets array");
+    assert_eq!(
+        tickets.len(),
+        1,
+        "negative 64-bit numtickets (-4294967294) must clamp to 1 instead of wrapping to 2"
+    );
+
+    srv.stop();
+}

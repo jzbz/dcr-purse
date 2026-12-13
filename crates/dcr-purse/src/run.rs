@@ -70,6 +70,41 @@ impl Drop for LogRotatorGuard {
     }
 }
 
+/// RAII guard stopping VSP background clients before wallet unload on every exit path.
+struct StopVspGuard {
+    loader: Arc<Loader>,
+}
+
+impl Drop for StopVspGuard {
+    fn drop(&mut self) {
+        if let Some(w) = self.loader.loaded_wallet() {
+            w.stop_vsp_clients();
+        }
+    }
+}
+
+/// RAII guard cancelling and joining background sync/ticketbuyer threads on
+/// every exit path before RPC shutdown and wallet unload.
+struct BackgroundTasksGuard {
+    cancel: Option<purse_ctx::Cancel>,
+    tb_handle: Option<thread::JoinHandle<()>>,
+    sync_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for BackgroundTasksGuard {
+    fn drop(&mut self) {
+        if let Some(c) = self.cancel.take() {
+            c.cancel();
+        }
+        if let Some(h) = self.tb_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.sync_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// RAII guard for step D2 (`loader.UnloadWallet`) in reverse teardown order.
 struct UnloadWalletGuard {
     loader: Arc<Loader>,
@@ -279,11 +314,15 @@ fn run_inner(
         loader: Arc::clone(&loader),
         log: dcrw_log.clone(),
     };
+    let _vsp_guard = StopVspGuard {
+        loader: Arc::clone(&loader),
+    };
 
     // Open wallet on startup unless --noinitialload is set.
     let mut loaded_wallet: Option<Arc<Wallet>> = None;
     let mut captured_pass: Option<Zeroizing<Vec<u8>>> = None;
     let mut vsp_client: Option<Arc<VspClient>> = None;
+    let mut tb_cfg_opt: Option<TicketBuyerConfig> = None;
     if !cfg.no_initial_load {
         let wallet_pass = if cfg.prompt_public_pass {
             match prompt_pass_cancellable(&ctx, "Enter public wallet passphrase", false) {
@@ -381,6 +420,82 @@ fn run_inner(
             vsp_client = Some(client);
         }
 
+        // Validate ticketbuyer accounts and mixing constraints BEFORE binding
+        // RPC listeners, emitting --pipetx events, or spawning chain sync
+        // (`dcrwallet.go:289-366`).
+        if cfg.enable_ticket_buyer || cfg.mix_change {
+            let mut purchase_acct = 0u32;
+            let mut voting_acct = 0u32;
+            let mut mixed_acct = 0u32;
+            let mut change_acct = 0u32;
+            let mut ticket_split_acct = 0u32;
+
+            let mut lookup_err: Option<(&'static str, String)> = None;
+            let mut lookup = |flag: &'static str, name: &str| -> u32 {
+                if lookup_err.is_some() {
+                    return 0;
+                }
+                match w.account_number(name.as_bytes()) {
+                    Ok(n) => n,
+                    Err(_) => {
+                        lookup_err = Some((flag, name.to_string()));
+                        0
+                    }
+                }
+            };
+
+            if cfg.enable_ticket_buyer {
+                let purchase_name = if cfg.purchase_account.is_empty() {
+                    "default"
+                } else {
+                    cfg.purchase_account.as_str()
+                };
+                purchase_acct = lookup("purchaseaccount", purchase_name);
+
+                if cfg.mixing_enabled && cfg.tb_opts.voting_account.is_empty() {
+                    dcrw_log.error("cannot run mixed ticketbuyer without --votingaccount");
+                    return 1;
+                }
+                if !cfg.tb_opts.voting_account.is_empty() {
+                    voting_acct = lookup("ticketbuyer.votingaccount", &cfg.tb_opts.voting_account);
+                } else {
+                    voting_acct = purchase_acct;
+                }
+                if !cfg.change_account.is_empty() {
+                    change_acct = lookup("changeaccount", &cfg.change_account);
+                } else {
+                    change_acct = purchase_acct;
+                }
+            }
+            if (cfg.enable_ticket_buyer && cfg.mixing_enabled) || cfg.mix_change {
+                mixed_acct = lookup("mixedaccount", &cfg.mixed_account_name);
+                change_acct = lookup("changeaccount", &cfg.change_account);
+            }
+            if cfg.enable_ticket_buyer && cfg.mixing_enabled {
+                ticket_split_acct = lookup("ticketsplitaccount", &cfg.ticket_split_account);
+            }
+
+            if let Some((flag, name)) = lookup_err {
+                dcrw_log.error(&format!("{flag}: account \"{name}\" does not exist"));
+                return 1;
+            }
+
+            tb_cfg_opt = Some(TicketBuyerConfig {
+                buy_tickets: cfg.enable_ticket_buyer,
+                account: purchase_acct,
+                voting_account: voting_acct,
+                maintain: Amount(cfg.tb_opts.balance_to_maintain_absolute),
+                limit: i64::try_from(cfg.tb_opts.limit).unwrap_or(i64::MAX),
+                mixing: cfg.mixing_enabled,
+                mixed_account: mixed_acct,
+                mixed_account_branch: cfg.mixed_branch,
+                ticket_split_account: ticket_split_acct,
+                change_account: change_acct,
+                mix_change: cfg.mix_change,
+                vsp: vsp_client.clone(),
+            });
+        }
+
         loaded_wallet = Some(w);
     }
 
@@ -417,11 +532,14 @@ fn run_inner(
 
     // Start chain synchronization or attach OfflineNetworkBackend when loaded,
     // and start the automatic ticket buyer if enabled (`dcrwallet.go:289-366`).
-    let mut sync_handle = None;
-    let mut tb_handle = None;
+    let (bg_ctx, bg_cancel) = ctx.with_cancel();
+    let mut bg_guard = BackgroundTasksGuard {
+        cancel: Some(bg_cancel),
+        tb_handle: None,
+        sync_handle: None,
+    };
     if let Some(w) = loaded_wallet.take() {
         if ctx.is_done() {
-            w.stop_vsp_clients();
             drop(w);
             return 0;
         }
@@ -432,7 +550,7 @@ fn run_inner(
             drop(w);
         } else if cfg.spv {
             match spawn_spv_sync_loop(
-                ctx.clone(),
+                bg_ctx.clone(),
                 cfg.clone(),
                 net_dir.clone(),
                 w,
@@ -441,106 +559,32 @@ fn run_inner(
                 log_backend.logger("SYNC"),
                 log_backend.logger("AMGR"),
             ) {
-                Ok(h) => sync_handle = Some(h),
+                Ok(h) => bg_guard.sync_handle = Some(h),
                 Err(err) => {
                     dcrw_log.error(&err);
-                    w_for_tb.stop_vsp_clients();
                     return 1;
                 }
             }
         } else {
             match spawn_rpc_sync_loop(
-                ctx.clone(),
+                bg_ctx.clone(),
                 cfg.clone(),
                 w,
                 Arc::clone(&wallet_source),
                 dcrw_log.clone(),
                 log_backend.logger("SYNC"),
             ) {
-                Ok(h) => sync_handle = Some(h),
+                Ok(h) => bg_guard.sync_handle = Some(h),
                 Err(err) => {
                     dcrw_log.error(&err);
-                    w_for_tb.stop_vsp_clients();
                     return 1;
                 }
             }
         }
 
-        if cfg.enable_ticket_buyer || cfg.mix_change {
-            let mut purchase_acct = 0u32;
-            let mut voting_acct = 0u32;
-            let mut mixed_acct = 0u32;
-            let mut change_acct = 0u32;
-            let mut ticket_split_acct = 0u32;
-
-            let mut lookup_err: Option<(&'static str, String)> = None;
-            let mut lookup = |flag: &'static str, name: &str| -> u32 {
-                if lookup_err.is_some() {
-                    return 0;
-                }
-                match w_for_tb.account_number(name.as_bytes()) {
-                    Ok(n) => n,
-                    Err(_) => {
-                        lookup_err = Some((flag, name.to_string()));
-                        0
-                    }
-                }
-            };
-
-            if cfg.enable_ticket_buyer {
-                let purchase_name = if cfg.purchase_account.is_empty() {
-                    "default"
-                } else {
-                    cfg.purchase_account.as_str()
-                };
-                purchase_acct = lookup("purchaseaccount", purchase_name);
-
-                if cfg.mixing_enabled && cfg.tb_opts.voting_account.is_empty() {
-                    dcrw_log.error("cannot run mixed ticketbuyer without --votingaccount");
-                    w_for_tb.stop_vsp_clients();
-                    return 1;
-                }
-                if !cfg.tb_opts.voting_account.is_empty() {
-                    voting_acct = lookup("ticketbuyer.votingaccount", &cfg.tb_opts.voting_account);
-                } else {
-                    voting_acct = purchase_acct;
-                }
-                if !cfg.change_account.is_empty() {
-                    change_acct = lookup("changeaccount", &cfg.change_account);
-                } else {
-                    change_acct = purchase_acct;
-                }
-            }
-            if (cfg.enable_ticket_buyer && cfg.mixing_enabled) || cfg.mix_change {
-                mixed_acct = lookup("mixedaccount", &cfg.mixed_account_name);
-                change_acct = lookup("changeaccount", &cfg.change_account);
-            }
-            if cfg.enable_ticket_buyer && cfg.mixing_enabled {
-                ticket_split_acct = lookup("ticketsplitaccount", &cfg.ticket_split_account);
-            }
-
-            if let Some((flag, name)) = lookup_err {
-                dcrw_log.error(&format!("{flag}: account \"{name}\" does not exist"));
-                w_for_tb.stop_vsp_clients();
-                return 1;
-            }
-
-            let tb_cfg = TicketBuyerConfig {
-                buy_tickets: cfg.enable_ticket_buyer,
-                account: purchase_acct,
-                voting_account: voting_acct,
-                maintain: Amount(cfg.tb_opts.balance_to_maintain_absolute),
-                limit: i64::try_from(cfg.tb_opts.limit).unwrap_or(i64::MAX),
-                mixing: cfg.mixing_enabled,
-                mixed_account: mixed_acct,
-                mixed_account_branch: cfg.mixed_branch,
-                ticket_split_account: ticket_split_acct,
-                change_account: change_acct,
-                mix_change: cfg.mix_change,
-                vsp: vsp_client.clone(),
-            };
+        if let Some(tb_cfg) = tb_cfg_opt.take() {
             let tb = TB::new(w_for_tb, tb_cfg).with_logger(Some(log_backend.logger("TKBY")));
-            let tb_ctx = ctx.clone();
+            let tb_ctx = bg_ctx.clone();
             let tb_pass = captured_pass.take().unwrap_or_default();
             let tb_dcrw_log = dcrw_log.clone();
             dcrw_log.info("Starting auto transaction creator");
@@ -553,7 +597,7 @@ fn run_inner(
                         tb_dcrw_log.error(&format!("Transaction creator ended: {err}"));
                     }
                 }) {
-                Ok(h) => tb_handle = Some(h),
+                Ok(h) => bg_guard.tb_handle = Some(h),
                 Err(err) => {
                     dcrw_log.error(&format!("failed to spawn ticketbuyer thread: {err}"));
                     return 1;
@@ -567,22 +611,15 @@ fn run_inner(
     let done = ctx.done_rx().unwrap_or_else(crossbeam_channel::never);
     let _ = done.recv();
 
-    // Reverse teardown order:
-    // 1. Wait for ticket buyer and chain sync loop to stop and drop their Arc<Wallet>.
-    if let Some(h) = tb_handle {
-        let _ = h.join();
-    }
-    if let Some(h) = sync_handle {
-        let _ = h.join();
-    }
-    // 2. Stop any active VSP fee-payment background workers before unloading.
-    if let Some(w) = loader.loaded_wallet() {
-        w.stop_vsp_clients();
-    }
+    // Reverse teardown order via RAII guards:
+    // 1. Drop `bg_guard` -> cancels `bg_ctx`, joins ticket buyer and sync loop.
+    // 2. Drop `_rpc_guard` -> stops JSON-RPC server & waits for active calls.
+    // 3. Drop `_grpc_guard` -> stops gRPC server.
+    // 4. Drop `_vsp_guard` -> stops active VSP fee-payment background workers.
+    // 5. Drop `_unload_guard` -> calls `loader.unload_wallet()` & closes store.
+    // 6. Drop `rotator_guard` -> flushes and closes gzip log rotator.
+    drop(bg_guard);
     drop(vsp_client);
-    // 3. Drop `_rpc_guard` -> stops JSON-RPC server & waits for active calls.
-    // 4. Drop `_unload_guard` -> calls `loader.unload_wallet()` & closes store.
-    // 5. Drop `rotator_guard` -> flushes and closes gzip log rotator.
     let _ = &rotator_guard;
     if shutdown.is_requested() || ctx.is_done() {
         0

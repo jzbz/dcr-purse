@@ -1741,3 +1741,118 @@ fn mixing_with_vsp_url_requires_changeaccount() {
         "control daemon without --mixing must start and exit cleanly: {status:?}"
     );
 }
+
+#[test]
+fn ticketbuyer_validation_fails_before_rpc_bind_and_listener_events() {
+    use dcroxide_chaincfg::simnet_params;
+    use purse_ipc::PipeMessage;
+    use purse_loader::Loader;
+    use purse_snacl::Limits;
+    use purse_wallet::Config as WalletConfig;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let net_dir = tmp.path().join("simnet");
+    let loader =
+        Loader::new(simnet_params(), net_dir, WalletConfig::default()).with_limits(Limits::DEFAULT);
+    let w = loader
+        .create_new_wallet(b"public", b"priv", Some(&[0x57u8; 32]))
+        .expect("create wallet");
+    drop(w);
+    loader.unload_wallet().expect("unload");
+
+    // 1. --enableticketbuyer --purchaseaccount=doesnotexist with --rpclistenerevents
+    //    must exit 1 WITHOUT emitting any GrpcListener / JsonRpcListener frames.
+    let out1 = Command::new(bin_path())
+        .arg(format!("--appdata={}", tmp.path().display()))
+        .arg("--simnet")
+        .arg("--spv")
+        .arg("--nofilelogging")
+        .arg("--debuglevel=off")
+        .arg("--pass=priv")
+        .arg("--nolegacyrpc")
+        .arg("--grpclisten=127.0.0.1:0")
+        .arg("--issueclientcert")
+        .arg("--rpclistenerevents")
+        .arg("--pipetx=1")
+        .arg("--enableticketbuyer")
+        .arg("--purchaseaccount=doesnotexist")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run case 1");
+    assert_eq!(out1.status.code(), Some(1), "case 1 must exit 1");
+    let mut cur1 = std::io::Cursor::new(&out1.stdout);
+    let mut frames1 = Vec::new();
+    while let Some(msg) = PipeMessage::decode(&mut cur1).expect("decode pipe 1") {
+        frames1.push(msg);
+    }
+    assert!(
+        frames1.is_empty(),
+        "case 1 must not bind RPC or emit --pipetx listener events before ticketbuyer validation fails; got {frames1:?}"
+    );
+
+    // 2. --enableticketbuyer --mixing without --ticketbuyer.votingaccount must
+    //    likewise fail before binding RPC or emitting --pipetx events.
+    let out2 = Command::new(bin_path())
+        .arg(format!("--appdata={}", tmp.path().display()))
+        .arg("--simnet")
+        .arg("--spv")
+        .arg("--nofilelogging")
+        .arg("--debuglevel=off")
+        .arg("--pass=priv")
+        .arg("--nolegacyrpc")
+        .arg("--grpclisten=127.0.0.1:0")
+        .arg("--issueclientcert")
+        .arg("--rpclistenerevents")
+        .arg("--pipetx=1")
+        .arg("--enableticketbuyer")
+        .arg("--mixing")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run case 2");
+    assert_eq!(out2.status.code(), Some(1), "case 2 must exit 1");
+    let mut cur2 = std::io::Cursor::new(&out2.stdout);
+    let mut frames2 = Vec::new();
+    while let Some(msg) = PipeMessage::decode(&mut cur2).expect("decode pipe 2") {
+        frames2.push(msg);
+    }
+    assert!(
+        frames2.is_empty(),
+        "case 2 must not bind RPC or emit --pipetx listener events before ticketbuyer validation fails; got {frames2:?}"
+    );
+
+    // 3. Verify clean error message and "Closed wallet" log without spawning SPV sync.
+    let out3 = Command::new(bin_path())
+        .arg(format!("--appdata={}", tmp.path().display()))
+        .arg("--simnet")
+        .arg("--spv")
+        .arg("--nofilelogging")
+        .arg("--pass=priv")
+        .arg("--nolegacyrpc")
+        .arg("--grpclisten=127.0.0.1:0")
+        .arg("--issueclientcert")
+        .arg("--enableticketbuyer")
+        .arg("--purchaseaccount=doesnotexist")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run case 3");
+    assert_eq!(out3.status.code(), Some(1), "case 3 must exit 1");
+    let logs3 = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out3.stdout),
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    assert!(
+        logs3.contains("purchaseaccount: account \"doesnotexist\" does not exist"),
+        "expected purchaseaccount error in logs: {logs3}"
+    );
+    assert!(
+        logs3.contains("Closed wallet"),
+        "expected clean wallet close in logs: {logs3}"
+    );
+}

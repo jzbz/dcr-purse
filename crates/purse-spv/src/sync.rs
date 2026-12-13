@@ -3061,6 +3061,7 @@ impl Syncer {
         };
 
         let mut missing_prs: Vec<Hash> = Vec::new();
+        let mut seen_missing_prs: HashSet<Hash> = HashSet::new();
         let mut missing_ids: HashSet<[u8; 33]> = HashSet::new();
 
         for (h, maybe_msg) in unseen.iter().zip(fetched) {
@@ -3078,7 +3079,9 @@ impl Syncer {
                     if let Some(id) = mix_msg_identity(&msg) {
                         missing_ids.insert(id);
                     }
-                    missing_prs.push(missing_pr);
+                    if seen_missing_prs.insert(missing_pr) {
+                        missing_prs.push(missing_pr);
+                    }
                 }
                 Err(SpvMixAcceptError::Other(err)) => {
                     if let Some(l) = &self.log {

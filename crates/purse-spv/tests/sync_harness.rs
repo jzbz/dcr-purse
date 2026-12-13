@@ -181,6 +181,7 @@ struct FakePeerState {
     chain: Vec<FakeBlock>,
     by_hash: HashMap<Hash, FakeBlock>,
     mempool_txs: HashMap<Hash, MsgTx>,
+    mix_msgs: HashMap<Hash, Message>,
     behavior: PeerBehavior,
     cfilter_requests: Vec<Hash>,
     received_invs: Vec<Hash>,
@@ -213,6 +214,7 @@ impl FakePeerHandle {
             chain,
             by_hash,
             mempool_txs: HashMap::new(),
+            mix_msgs: HashMap::new(),
             behavior,
             cfilter_requests: Vec::new(),
             received_invs: Vec::new(),
@@ -567,6 +569,20 @@ fn serve_fake_peer_conn(
                             .cloned();
                         if let Some(tx) = maybe_tx {
                             if !write_wire(&mut s, &Message::Tx(tx), net) {
+                                return;
+                            }
+                        } else {
+                            not_found.push(iv);
+                        }
+                    } else if iv.inv_type == InvType::MIX {
+                        let maybe_mix = state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .mix_msgs
+                            .get(&iv.hash)
+                            .cloned();
+                        if let Some(mix_msg) = maybe_mix {
+                            if !write_wire(&mut s, &mix_msg, net) {
                                 return;
                             }
                         } else {
@@ -1452,4 +1468,214 @@ fn steady_state_announcement_recovers_after_cfilter_stall_without_poisoning_side
     let _ = run_handle.join().unwrap();
     peer.shutdown();
     keepalive.shutdown();
+}
+
+#[test]
+fn handle_mix_invs_deduplicates_missing_prs() {
+    use dcroxide_wire::{MsgMixKeyExchange, MsgMixPairReq};
+    use purse_errors::AnyError;
+    use purse_spv::{SpvMixAcceptError, SpvMixingHook};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let seed = [0x44u8; 32];
+    let params = simnet_params();
+    let mut chain = Vec::new();
+    let mut prev = params.genesis_block.header;
+    for h in 1..=2u32 {
+        let blk = mine_simnet_block(&prev, 10, Vec::new(), h);
+        prev = blk.header;
+        chain.push(blk);
+    }
+
+    let id_a = [0x02u8; 33];
+    let id_b = [0x03u8; 33];
+    let pr1 = Message::MixPairReq(MsgMixPairReq {
+        signature: [0u8; 64],
+        identity: id_a,
+        expiry: 100,
+        mix_amount: 1 << 20,
+        script_class: "p2pkh-v0".to_string(),
+        tx_version: 1,
+        lock_time: 0,
+        message_count: 1,
+        input_value: 1 << 22,
+        utxos: Vec::new(),
+        change: None,
+        flags: 0,
+        pairing_flags: 0,
+    });
+    let pr2 = Message::MixPairReq(MsgMixPairReq {
+        signature: [0u8; 64],
+        identity: id_b,
+        expiry: 101,
+        mix_amount: 1 << 20,
+        script_class: "p2pkh-v0".to_string(),
+        tx_version: 1,
+        lock_time: 0,
+        message_count: 1,
+        input_value: 1 << 22,
+        utxos: Vec::new(),
+        change: None,
+        flags: 0,
+        pairing_flags: 0,
+    });
+    let pr1_hash = pr1.mix_hash().unwrap().unwrap();
+    let pr2_hash = pr2.mix_hash().unwrap().unwrap();
+
+    // Two distinct KEs referencing the SAME missing pr1_hash, plus one KE referencing pr2_hash.
+    let ke1 = Message::MixKeyExchange(Box::new(MsgMixKeyExchange {
+        signature: [0u8; 64],
+        identity: id_a,
+        session_id: [0x11; 32],
+        epoch: 1_760_000_000,
+        run: 0,
+        pos: 0,
+        ecdh: [0u8; 33],
+        pqpk: [0u8; 1218],
+        commitment: [0x01; 32],
+        seen_prs: vec![pr1_hash],
+    }));
+    let ke2 = Message::MixKeyExchange(Box::new(MsgMixKeyExchange {
+        signature: [0u8; 64],
+        identity: id_a,
+        session_id: [0x22; 32],
+        epoch: 1_760_000_000,
+        run: 0,
+        pos: 1,
+        ecdh: [0u8; 33],
+        pqpk: [0u8; 1218],
+        commitment: [0x02; 32],
+        seen_prs: vec![pr1_hash],
+    }));
+    let ke3 = Message::MixKeyExchange(Box::new(MsgMixKeyExchange {
+        signature: [0u8; 64],
+        identity: id_b,
+        session_id: [0x33; 32],
+        epoch: 1_760_000_000,
+        run: 0,
+        pos: 0,
+        ecdh: [0u8; 33],
+        pqpk: [0u8; 1218],
+        commitment: [0x03; 32],
+        seen_prs: vec![pr2_hash],
+    }));
+    let ke1_hash = ke1.mix_hash().unwrap().unwrap();
+    let ke2_hash = ke2.mix_hash().unwrap().unwrap();
+    let ke3_hash = ke3.mix_hash().unwrap().unwrap();
+
+    struct MockMixHook {
+        missing_by_ke: HashMap<Hash, Hash>,
+        accepted_prs: Arc<Mutex<Vec<Hash>>>,
+    }
+
+    impl SpvMixingHook for MockMixHook {
+        fn mixing_enabled(&self) -> bool {
+            true
+        }
+
+        fn mix_message(&self, _hash: &Hash) -> Result<Message, AnyError> {
+            Err(AnyError::new("not found"))
+        }
+
+        fn accept_mix_message_by_source(
+            &self,
+            msg: &Message,
+            _source_id: u64,
+        ) -> Result<(), SpvMixAcceptError> {
+            let h = msg.mix_hash().unwrap().unwrap();
+            if let Some(&missing_pr) = self.missing_by_ke.get(&h) {
+                return Err(SpvMixAcceptError::MissingOwnPr {
+                    missing_pr,
+                    err: AnyError::new("missing own pr"),
+                });
+            }
+            if matches!(msg, Message::MixPairReq(_)) {
+                self.accepted_prs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(h);
+            }
+            Ok(())
+        }
+    }
+
+    let accepted_prs = Arc::new(Mutex::new(Vec::new()));
+    let mut missing_by_ke = HashMap::new();
+    missing_by_ke.insert(ke1_hash, pr1_hash);
+    missing_by_ke.insert(ke2_hash, pr1_hash);
+    missing_by_ke.insert(ke3_hash, pr2_hash);
+
+    let mut peer = FakePeerHandle::spawn(chain, PeerBehavior::default());
+    {
+        let mut st = peer.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.mix_msgs.insert(ke1_hash, ke1);
+        st.mix_msgs.insert(ke2_hash, ke2);
+        st.mix_msgs.insert(ke3_hash, ke3);
+        st.mix_msgs.insert(pr1_hash, pr1);
+        st.mix_msgs.insert(pr2_hash, pr2);
+    }
+
+    let wallet = create_simnet_wallet(tmp.path(), seed, None);
+    let book = Arc::new(AddrBook::new(tmp.path(), None));
+    let lp = LocalPeer::with_config(
+        wallet.chain_params(),
+        book,
+        None,
+        PeerConfig {
+            stall_timeout: Duration::from_secs(2),
+            handshake_read_timeout: Duration::from_secs(3),
+            ping_interval: Duration::from_secs(60),
+            pong_timeout: Duration::from_secs(5),
+            ..PeerConfig::default()
+        },
+    );
+    let syncer = Syncer::with_config(Arc::clone(&wallet), lp, None, SyncerConfig::default());
+    syncer.set_mixing_hook(Some(Arc::new(MockMixHook {
+        missing_by_ke,
+        accepted_prs: Arc::clone(&accepted_prs),
+    })));
+    syncer.set_persistent_peers(vec![peer.addr_string()]);
+
+    let (ctx, cancel) = Ctx::background().with_cancel();
+    let s_bg = Arc::clone(&syncer);
+    let c_bg = ctx.clone();
+    let run_handle = thread::spawn(move || s_bg.run(&c_bg));
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            syncer.synced_status().0 && peer.sendheaders_seen()
+        }),
+        "syncer did not reach steady state"
+    );
+
+    // Announce [ke1, ke3, ke2]: ke1 and ke2 both report MissingOwnPr(pr1_hash).
+    peer.push(Message::Inv(MsgInv {
+        inv_list: vec![
+            InvVect {
+                inv_type: InvType::MIX,
+                hash: ke1_hash,
+            },
+            InvVect {
+                inv_type: InvType::MIX,
+                hash: ke3_hash,
+            },
+            InvVect {
+                inv_type: InvType::MIX,
+                hash: ke2_hash,
+            },
+        ],
+    }));
+
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            let got = accepted_prs.lock().unwrap_or_else(PoisonError::into_inner);
+            got.contains(&pr1_hash) && got.contains(&pr2_hash)
+        }),
+        "both missing PRs must be recovered despite duplicate MissingOwnPr hashes; accepted={:?}",
+        accepted_prs.lock().unwrap_or_else(PoisonError::into_inner)
+    );
+
+    cancel.cancel();
+    let _ = run_handle.join().unwrap();
+    peer.shutdown();
 }

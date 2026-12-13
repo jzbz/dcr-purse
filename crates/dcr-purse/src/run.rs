@@ -323,6 +323,21 @@ fn run_inner(
             } else {
                 cfg.purchase_account.as_str()
             };
+            let change_name = if cfg.change_account.is_empty() && !cfg.mixing_enabled {
+                dcrw_log.warn("No change account specified; using purchase account for VSP change");
+                purchase_name
+            } else {
+                cfg.change_account.as_str()
+            };
+            let change_acct = match w.account_number(change_name.as_bytes()) {
+                Ok(n) => n,
+                Err(err) => {
+                    dcrw_log.error(&format!(
+                        "Unable to resolve change account {change_name:?}: {err}"
+                    ));
+                    return 1;
+                }
+            };
             let purchase_acct = match w.account_number(purchase_name.as_bytes()) {
                 Ok(n) => n,
                 Err(err) => {
@@ -331,24 +346,6 @@ fn run_inner(
                     ));
                     return 1;
                 }
-            };
-            let change_acct = if !cfg.change_account.is_empty() {
-                match w.account_number(cfg.change_account.as_bytes()) {
-                    Ok(n) => n,
-                    Err(err) => {
-                        dcrw_log.error(&format!(
-                            "Unable to resolve change account {}: {err}",
-                            cfg.change_account
-                        ));
-                        return 1;
-                    }
-                }
-            } else {
-                if !cfg.mixing_enabled {
-                    dcrw_log
-                        .warn("No change account specified; using purchase account for VSP change");
-                }
-                purchase_acct
             };
 
             let vsp_cfg = VspClientConfig {

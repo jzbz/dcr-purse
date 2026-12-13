@@ -1653,3 +1653,91 @@ fn proxy_dialer_persists_across_close_and_reopen_wallet() {
         "reopened wallet dropped --proxy dialer and never contacted the configured SOCKS5 proxy!"
     );
 }
+
+#[test]
+fn mixing_with_vsp_url_requires_changeaccount() {
+    use dcroxide_chaincfg::simnet_params;
+    use purse_ipc::PipeMessage;
+    use purse_loader::Loader;
+    use purse_snacl::Limits;
+    use purse_wallet::Config as WalletConfig;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let net_dir = tmp.path().join("simnet");
+    let loader =
+        Loader::new(simnet_params(), net_dir, WalletConfig::default()).with_limits(Limits::DEFAULT);
+    let w = loader
+        .create_new_wallet(b"public", b"priv", Some(&[0x44u8; 32]))
+        .expect("create wallet");
+    drop(w);
+    loader.unload_wallet().expect("unload");
+
+    let vsp_pubkey = base64_encode(&[0x42u8; 32]);
+
+    // 1. --mixing + --vsp.url without --changeaccount must fail startup with exit code 1.
+    let out = Command::new(bin_path())
+        .arg(format!("--appdata={}", tmp.path().display()))
+        .arg("--simnet")
+        .arg("--offline")
+        .arg("--nofilelogging")
+        .arg("--nolegacyrpc")
+        .arg("--nogrpc")
+        .arg("--mixing")
+        .arg("--vsp.url=https://127.0.0.1:3000")
+        .arg(format!("--vsp.pubkey={vsp_pubkey}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run dcr-purse");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "--mixing + --vsp.url without --changeaccount must exit 1; stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("change account") || stdout.contains("change account"),
+        "expected change-account error message; stdout={stdout} stderr={stderr}"
+    );
+
+    // 2. Control: without --mixing, omitting --changeaccount falls back to
+    //    purchase_acct with a warning and starts cleanly.
+    let mut child = Command::new(bin_path())
+        .arg(format!("--appdata={}", tmp.path().display()))
+        .arg("--simnet")
+        .arg("--offline")
+        .arg("--nofilelogging")
+        .arg("--debuglevel=off")
+        .arg("--pass=priv")
+        .arg("--nolegacyrpc")
+        .arg("--grpclisten=127.0.0.1:0")
+        .arg("--issueclientcert")
+        .arg("--rpclistenerevents")
+        .arg("--piperx=0")
+        .arg("--pipetx=1")
+        .arg("--vsp.url=https://127.0.0.1:3000")
+        .arg(format!("--vsp.pubkey={vsp_pubkey}"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn control dcr-purse");
+    let child_stdin = child.stdin.take().unwrap();
+    let mut child_stdout = child.stdout.take().unwrap();
+    let msg1 = PipeMessage::decode(&mut child_stdout)
+        .expect("decode issuedcert")
+        .expect("expected issuedcert");
+    assert!(matches!(msg1, PipeMessage::IssuedClientCertificate(_)));
+    let msg2 = PipeMessage::decode(&mut child_stdout)
+        .expect("decode grpclistener")
+        .expect("expected grpclistener");
+    assert!(matches!(msg2, PipeMessage::GrpcListener(_)));
+    drop(child_stdin);
+    let status = child.wait().expect("wait control child");
+    assert!(
+        status.success(),
+        "control daemon without --mixing must start and exit cleanly: {status:?}"
+    );
+}

@@ -380,6 +380,16 @@ impl Wallet {
         let chain = ChainParams::from(&params);
         let tx_store = TxStore::new(&chain).map_err(wrap(OP))?;
 
+        // Open and authenticate the address manager (validating pub_pass and
+        // wallet metadata) before any checkpoint rollback write transaction
+        // can run, matching Go's `Open` sequence (`wallet/wallet.go:5421-5431`).
+        let manager = store
+            .view(|tx| -> Result<_, AnyError> {
+                let mut r = tx;
+                Ok(Manager::open(&mut r, &chain, pub_pass, rng, limits)?.with_num_cpu(num_cpu))
+            })
+            .map_err(wrap(OP))?;
+
         // Roll back invalid checkpoints on Open, matching Go's
         // `rollbackInvalidCheckpoints` (`wallet/checkpoints.go:46-69`). Check
         // in a read view first so normal opens on short or non-checkpointed
@@ -427,15 +437,13 @@ impl Wallet {
             }
         }
 
-        let (manager, buffers, stake_settings, initial_height) = store
+        let (buffers, stake_settings, initial_height) = store
             .view(|tx| -> Result<_, AnyError> {
                 let mut r = tx;
-                let manager =
-                    Manager::open(&mut r, &chain, pub_pass, rng, limits)?.with_num_cpu(num_cpu);
                 let buffers = load_buffers(&manager, &mut r)?;
                 let stake_settings = load_stake_settings(&params, &mut r)?;
                 let (_, height) = tx_store.main_chain_tip(&mut r)?;
-                Ok((manager, buffers, stake_settings, height))
+                Ok((buffers, stake_settings, height))
             })
             .map_err(wrap(OP))?;
         let manager = Arc::new(manager);

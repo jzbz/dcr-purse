@@ -740,3 +740,103 @@ fn agendas_vote_bits_and_treasury_policies() {
         TREASURY_VOTE_YES
     );
 }
+
+#[test]
+fn open_does_not_rollback_invalid_checkpoint_before_pub_pass_check() {
+    use purse_store::{BlockByHash, BlockRow, Blocks, Headers, Height, Tip};
+    use purse_udb::addrmgr::ChainParams;
+    use purse_udb::txstore::TxStore;
+
+    let store = Arc::new(support::memory_store());
+    let params = testnet3_params();
+    purse_wallet::create(
+        &store,
+        &params,
+        support::PUB_PASS,
+        support::PRIV_PASS,
+        Some(&[0x77; 32]),
+        &mut OsRandom,
+        &Limits::DEFAULT,
+    )
+    .expect("create testnet3 wallet");
+
+    // Seed blocks at TestNet3 checkpoint height 962_928 (with a wrong non-checkpoint hash)
+    // and its predecessor 962_927.
+    let mut h927 = zero_header();
+    h927.height = 962_927;
+    h927.nonce = 1;
+    let hash927 = Hash32(h927.block_hash().0);
+
+    let mut h928 = zero_header();
+    h928.height = 962_928;
+    h928.prev_block = h927.block_hash();
+    h928.nonce = 2;
+    let hash928 = Hash32(h928.block_hash().0);
+
+    store
+        .update(|tx| -> Result<(), AnyError> {
+            for (height, hdr, hash) in [(962_927u32, h927, hash927), (962_928u32, h928, hash928)] {
+                tx.put::<Blocks>(
+                    &Height(height),
+                    &BlockRow {
+                        hash,
+                        time: 1_700_000_000,
+                        vote_bits: 1,
+                        invalid: false,
+                        wallet_txs: 0,
+                    },
+                )
+                .map_err(|e| AnyError::new(e.to_string()))?;
+                tx.put::<BlockByHash>(&hash, &Height(height))
+                    .map_err(|e| AnyError::new(e.to_string()))?;
+                tx.put::<Headers>(&Height(height), &HeaderBytes(hdr.serialize()))
+                    .map_err(|e| AnyError::new(e.to_string()))?;
+            }
+            tx.set_tip(&Tip {
+                height: 962_928,
+                hash: hash928,
+            })
+            .map_err(|e| AnyError::new(e.to_string()))?;
+            Ok(())
+        })
+        .expect("seed non-checkpoint block at 962_928");
+
+    // 1. Opening with a WRONG public passphrase MUST fail AND must NOT mutate/roll back the DB.
+    let err = Wallet::open(
+        Arc::clone(&store),
+        params.clone(),
+        b"wrong-public-passphrase",
+        support::basic_config(),
+        Box::new(OsRandom),
+        Limits::DEFAULT,
+    )
+    .expect_err("wrong public passphrase must fail");
+    assert!(
+        err.is_kind(Kind::Passphrase),
+        "expected Passphrase error, got: {err}"
+    );
+
+    let tx_store = TxStore::new(&ChainParams::from(&params)).expect("tx_store");
+    let (tip_hash, tip_height) = store
+        .view(|mut r| tx_store.main_chain_tip(&mut r))
+        .expect("read tip after failed open");
+    assert_eq!(
+        tip_height, 962_928,
+        "failed Wallet::open with wrong pub_pass must NOT roll back blocks on disk"
+    );
+    assert_eq!(tip_hash, hash928);
+
+    // 2. Opening with the RIGHT public passphrase authenticates first, then rolls back 962_928.
+    let w = Wallet::open(
+        Arc::clone(&store),
+        params,
+        support::PUB_PASS,
+        support::basic_config(),
+        Box::new(OsRandom),
+        Limits::DEFAULT,
+    )
+    .expect("valid open must succeed");
+    let (post_hash, post_height) = w.main_chain_tip();
+    assert_eq!(post_height, 962_927);
+    assert_eq!(Hash32(post_hash.0), hash927);
+}

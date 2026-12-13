@@ -850,3 +850,64 @@ fn prefetch_birthday_block_filter_fetches_filterless_in_chain_parent_and_rejects
         "expected no missing main-chain cfilters after resolving birthday, got: {missing:?}"
     );
 }
+
+#[test]
+fn range_cfilters_v2_streams_without_preloading_entire_block_range() {
+    use purse_wallet::BlockIdentifier;
+
+    let params = simnet_params();
+    let w = support::simnet_wallet();
+    let ctx = Ctx::background();
+    let bits = params.pow_limit_bits;
+
+    let mut forest = SidechainForest::new();
+    let mut prev = params.genesis_block.header;
+    let mut hashes = vec![prev.block_hash()];
+    for n in 1u32..=5 {
+        let hdr = make_child_header(&prev, bits, n, 60);
+        hashes.push(hdr.block_hash());
+        forest.add_block_node(BlockNode::new(hdr, Some(empty_filter()), Some(Vec::new())));
+        prev = hdr;
+    }
+    let best = w.evaluate_best_chain(&mut forest).expect("eval");
+    w.chain_switch(&ctx, &mut forest, &best)
+        .expect("connect 5 blocks");
+
+    // Verify full forward and reverse streaming match exact block order.
+    let mut fwd = Vec::new();
+    w.range_cfilters_v2(None, None, |h, _, _| {
+        fwd.push(h);
+        Ok(false)
+    })
+    .expect("forward range");
+    assert_eq!(fwd, hashes);
+
+    let mut rev = Vec::new();
+    w.range_cfilters_v2(
+        Some(BlockIdentifier::from_height(5)),
+        Some(BlockIdentifier::from_height(0)),
+        |h, _, _| {
+            rev.push(h);
+            Ok(false)
+        },
+    )
+    .expect("reverse range");
+    let mut expected_rev = hashes.clone();
+    expected_rev.reverse();
+    assert_eq!(rev, expected_rev);
+
+    // Corrupt the raw `Blocks` row at height 4 (past walk's first page of 1).
+    // An early-stopping callback returning Ok(true) on block 0 must stop
+    // immediately without scanning the full chain up front.
+    w.store()
+        .update(|tx| tx.put_raw(purse_store::TableId::Blocks, &4u32.to_be_bytes(), &[0xFF]))
+        .expect("corrupt height 4 block row");
+
+    let mut visited = Vec::new();
+    w.range_cfilters_v2(None, None, |h, _, _| {
+        visited.push(h);
+        Ok(true)
+    })
+    .expect("range_cfilters_v2 must stream and stop at block 0 without preloading height 4");
+    assert_eq!(visited, vec![hashes[0]]);
+}

@@ -531,6 +531,34 @@ impl TxStore {
         Ok(())
     }
 
+    /// Streams each main-chain block's `(hash, key, filter)` from `begin` to
+    /// `end` in bounded cursor pages without buffering all hashes upfront; `f`
+    /// returns `true` to stop early.
+    ///
+    /// # Errors
+    ///
+    /// [`Self::cfilter_v2`]'s. `f`'s. The store's.
+    pub fn range_cfilters_v2(
+        &self,
+        r: &mut (impl TxRead + ?Sized),
+        begin: i32,
+        end: i32,
+        mut f: impl FnMut(&Hash32, [u8; 16], Vec<u8>) -> Result<bool, AnyError>,
+    ) -> Result<(), AnyError> {
+        let (lo, hi, rev) = Self::walk_bounds(begin, end);
+        walk::<Blocks, _, _>(
+            r,
+            Bound::Included(Height(lo)),
+            Bound::Included(Height(hi)),
+            rev,
+            |r, _, b| {
+                let (key, raw) = self.cfilter_v2(r, &b.hash)?;
+                f(&b.hash, key, raw)
+            },
+        )?;
+        Ok(())
+    }
+
     /// `OwnTicket`: whether `hash` is in the ticket set.
     ///
     /// # Errors

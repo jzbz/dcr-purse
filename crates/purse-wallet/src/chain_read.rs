@@ -271,20 +271,11 @@ impl Wallet {
             .view(|tx| -> Result<_, AnyError> {
                 let mut r = tx;
                 let (start, end) = self.block_range(&mut r, start_block, end_block)?;
-                // Collect block hashes in range first so we can borrow `r`
-                // for each `cfilter_v2` lookup (matching Go's RangeBlocks).
-                let mut blocks = Vec::new();
-                self.tx_store().range_blocks(&mut r, start, end, |b| {
-                    blocks.push(b.hash);
-                    Ok(false)
-                })?;
-                for bh in blocks {
-                    let (key, raw) = self.tx_store().cfilter_v2(&mut r, &bh)?;
-                    let filter = decode_filter(&raw)?;
-                    if f(Hash(bh.0), key, filter)? {
-                        break;
-                    }
-                }
+                self.tx_store()
+                    .range_cfilters_v2(&mut r, start, end, |bh, key, raw| {
+                        let filter = decode_filter(&raw)?;
+                        f(Hash(bh.0), key, filter)
+                    })?;
                 Ok(())
             })
             .map_err(wrap(OP))

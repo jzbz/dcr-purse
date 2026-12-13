@@ -594,8 +594,10 @@ impl Manager {
     }
 
     /// Lightweight metadata lookup for a recorded address returning
-    /// `(account, internal, normalized_address)` without deriving the child
-    /// public key for derived rows (imported rows fall back to [`Manager::address`]).
+    /// `(account, internal, address)` without deriving the child public key
+    /// for derived rows (derived rows return the wallet's P2PKH-ECDSA address
+    /// for `self.chain`, matching [`Manager::address`]; imported rows fall
+    /// back to [`Manager::address`]).
     ///
     /// # Errors
     ///
@@ -620,7 +622,7 @@ impl Manager {
             } => Ok((
                 account,
                 u32::from(branch) == INTERNAL_BRANCH,
-                norm.into_owned(),
+                p2pkh(&self.chain, id),
             )),
             AddrRow::Imported { .. } => {
                 let ma = self.address(tx, addr)?;
@@ -1296,4 +1298,108 @@ fn counters_row(tx: &mut WriteTx<'_>, account: u32) -> Result<purse_store::Accou
     tx.get::<purse_store::Accounts>(&purse_store::AccountKey(account))
         .map_err(store_err)?
         .ok_or_else(|| e!(Kind::Io, format!("no account {account}")).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use purse_snacl::{Limits, OsRandom};
+    use purse_store::OpenOptions;
+    use redb::backends::InMemoryBackend;
+
+    #[test]
+    fn addr_meta_returns_p2pkh_ecdsa_for_cross_type_and_foreign_network_lookups() {
+        let store = OpenOptions::new()
+            .create_on_backend(InMemoryBackend::new(), |_| Ok(()))
+            .expect("in-memory store");
+        let simnet = ChainParams::by_name("simnet").expect("simnet params");
+        let mainnet = ChainParams::by_name("mainnet").expect("mainnet params");
+        let seed = [0x42u8; 32];
+        let mut rng = OsRandom;
+        let limits = Limits::default();
+        crate::initialize(
+            &store, &simnet, &seed, b"public", b"private", &mut rng, &limits,
+        )
+        .expect("initialize wallet");
+
+        let mgr = store
+            .view(|mut r| Manager::open(&mut r, &simnet, b"public", Box::new(OsRandom), limits))
+            .expect("open manager");
+
+        store
+            .update(|tx| mgr.sync_account_to_addr_index(tx, 0, 0, 0))
+            .expect("record derived address (0, 0, 0)");
+
+        let mut derived = None;
+        store
+            .view(|mut r| {
+                mgr.for_each_account_address(&mut r, 0, |ma| {
+                    if derived.is_none() {
+                        derived = Some(ma);
+                    }
+                    Ok(())
+                })
+            })
+            .expect("list account 0 addresses");
+
+        let ManagedAddress::PubKey {
+            address: expected_addr,
+            pub_key,
+            ..
+        } = derived.expect("one derived address")
+        else {
+            panic!("expected derived PubKey address");
+        };
+        let hash = *expected_addr.hash160().expect("hash160");
+
+        let probes = [
+            ("p2pkh_ecdsa", expected_addr.clone()),
+            (
+                "p2pk_ecdsa",
+                stdaddr::new_address_pub_key_ecdsa_secp256k1_v0_raw(&pub_key, &simnet)
+                    .expect("p2pk"),
+            ),
+            (
+                "p2sh",
+                stdaddr::new_address_script_hash_v0_from_hash(&hash, &simnet).expect("p2sh"),
+            ),
+            (
+                "p2pkh_ed25519",
+                stdaddr::new_address_pub_key_hash_ed25519_v0(&hash, &simnet)
+                    .expect("p2pkh ed25519"),
+            ),
+            (
+                "p2pkh_schnorr",
+                stdaddr::new_address_pub_key_hash_schnorr_secp256k1_v0(&hash, &simnet)
+                    .expect("p2pkh schnorr"),
+            ),
+            (
+                "foreign_network_p2pkh",
+                stdaddr::new_address_pub_key_hash_ecdsa_secp256k1_v0(&hash, &mainnet)
+                    .expect("mainnet p2pkh"),
+            ),
+        ];
+
+        store
+            .view(|mut r| -> Result<()> {
+                for (label, probe) in &probes {
+                    let full = mgr.address(&mut r, probe).expect("Manager::address");
+                    let (acct, internal, meta_addr) =
+                        mgr.addr_meta(&mut r, probe).expect("Manager::addr_meta");
+                    assert_eq!(acct, full.account(), "{label}: account mismatch");
+                    assert_eq!(internal, full.internal(), "{label}: internal mismatch");
+                    assert_eq!(
+                        meta_addr,
+                        *full.address(),
+                        "{label}: addr_meta address must match Manager::address (P2PKH-ECDSA on wallet chain)"
+                    );
+                    assert_eq!(
+                        meta_addr, expected_addr,
+                        "{label}: addr_meta must return wallet P2PKH-ECDSA address"
+                    );
+                }
+                Ok(())
+            })
+            .expect("verify probes");
+    }
 }

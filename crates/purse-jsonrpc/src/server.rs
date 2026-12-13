@@ -1870,21 +1870,6 @@ fn handle_backup_wallet(srv: &ServerInner, cmd: &CmdInstance) -> Result<String, 
     // Serialize backups one at a time (ADR-0018 item 1 & 3).
     let _backup_guard = srv.backup_mu.lock().unwrap_or_else(PoisonError::into_inner);
 
-    std::fs::create_dir_all(&backup_dir).map_err(|e| {
-        rpc_error(
-            codes::WALLET,
-            format!("cannot create backups directory: {e}"),
-        )
-    })?;
-
-    let final_path = backup_dir.join(name);
-    if final_path.exists() {
-        return Err(rpc_error(
-            codes::INVALID_PARAMETER,
-            format!("backup file {name:?} already exists"),
-        ));
-    }
-
     let net_name = srv.active_net.name;
     let ver_str = srv.version.purse_version_string();
     let now = srv.wallet_source.now_unix_nanos();
@@ -1895,9 +1880,13 @@ fn handle_backup_wallet(srv: &ServerInner, cmd: &CmdInstance) -> Result<String, 
     };
 
     // Runs to publication or failure regardless of request context cancellation
-    // (ADR-0018 item 4).
+    // (ADR-0018 item 4). Store::backup owns 0o700 directory creation,
+    // parent-directory fsync durability, and symlink-safe existing-file refusal.
     let backup = w.store().backup(&backup_dir, name, &info).map_err(|e| {
-        if e.kind() == purse_errors::Kind::Invalid {
+        if matches!(
+            e.kind(),
+            purse_errors::Kind::Invalid | purse_errors::Kind::Exist
+        ) {
             rpc_error(codes::INVALID_PARAMETER, e.to_string())
         } else {
             rpc_error(codes::WALLET, e.to_string())

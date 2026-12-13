@@ -966,6 +966,57 @@ fn wallet_lock_passphrase_qk0137_and_adr0018_backupwallet() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[cfg(unix)]
+#[test]
+fn backupwallet_creates_private_dir_and_refuses_broken_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = temp_test_dir("backup-perm");
+    let w = simnet_test_wallet(&tmp);
+    let backup_dir = tmp.join("backups");
+
+    let cfg = ServerConfig::new(simnet_params());
+    let src = Arc::new(
+        StaticWalletSource::new(Some(Arc::clone(&w)))
+            .with_backup_dir(backup_dir.clone())
+            .with_fixed_time_nanos(1_700_000_000_000_000_000),
+    );
+    let srv = Server::start(Ctx::background(), cfg, src, vec![bind_ephemeral()]).unwrap();
+    let addr = srv.listen_addrs()[0];
+
+    let (_, _, body) = http_post_json(
+        addr,
+        None,
+        r#"{"jsonrpc":"1.0","method":"backupwallet","params":["snap1.redb"],"id":1}"#,
+    );
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["error"].is_null(), "backupwallet failed: {v}");
+
+    let mode = std::fs::metadata(&backup_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o700,
+        "backups directory must be created with mode 0o700, got 0o{mode:03o}"
+    );
+
+    // Pre-existing broken symlink at target name must return -8 (INVALID_PARAMETER),
+    // not -4 (WALLET).
+    let broken = backup_dir.join("broken.redb");
+    std::os::unix::fs::symlink(backup_dir.join("nonexistent-target"), &broken).unwrap();
+    let (_, _, body) = http_post_json(
+        addr,
+        None,
+        r#"{"jsonrpc":"1.0","method":"backupwallet","params":["broken.redb"],"id":2}"#,
+    );
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        v["error"]["code"], -8,
+        "broken symlink at backup destination must return INVALID_PARAMETER (-8), got {v}"
+    );
+
+    srv.stop();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// Regression test for macOS CI failure: when a TLS 1.3 mTLS client sends its
 /// final handshake flight (`Certificate`, `CertificateVerify`, `Finished`) and
 /// its first encrypted HTTP request coalesced in one TCP segment,

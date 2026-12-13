@@ -161,6 +161,41 @@ fn oracle_error_code_and_translate_error_match_go() {
 }
 
 #[test]
+fn error_code_matches_invalid_seed_len_by_identity_not_substring() {
+    use tonic::Code;
+
+    // 1. Genuine HdError::InvalidSeedLen -> InvalidArgument.
+    let hd_err: AnyError = e!(
+        Op::new("wallet.Create"),
+        AnyError::foreign(HdError::InvalidSeedLen)
+    )
+    .into();
+    assert_eq!(error_code(&hd_err), Code::InvalidArgument);
+
+    // 2. Genuine purse_seed::ERR_INVALID_SEED_LEN (direct and wrapped) -> InvalidArgument.
+    assert_eq!(
+        error_code(&purse_seed::ERR_INVALID_SEED_LEN),
+        Code::InvalidArgument
+    );
+    let wrapped_seed_err: AnyError =
+        e!(Op::new("seed.Decode"), &*purse_seed::ERR_INVALID_SEED_LEN).into();
+    assert_eq!(error_code(&wrapped_seed_err), Code::InvalidArgument);
+
+    // 3. Unrelated error whose message contains the same text (e.g., an account named
+    //    "seed length must be between 128 and 512 bits") -> Unknown, matching Go's errors.Is.
+    let lookalike: AnyError = e!(
+        Op::new("wallet.DumpWIFPrivateKey"),
+        "no private key for seed length must be between 128 and 512 bits/0/0"
+    )
+    .into();
+    assert_eq!(
+        error_code(&lookalike),
+        Code::Unknown,
+        "lookalike error text must not match ErrInvalidSeedLen by substring"
+    );
+}
+
+#[test]
 fn parse_grpc_timeout_and_cancel_on_drop_unit_checks() {
     assert_eq!(parse_grpc_timeout("5S").unwrap(), Duration::from_secs(5));
     assert_eq!(

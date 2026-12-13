@@ -386,13 +386,11 @@ pub fn go_quote(s: &str) -> String {
 }
 
 fn is_invalid_seed_len(err: &AnyError) -> bool {
-    if let Some(hd) = err.find_foreign::<HdError>()
-        && matches!(hd, HdError::InvalidSeedLen)
-    {
-        return true;
-    }
-    err.to_string()
-        .contains("seed length must be between 128 and 512 bits")
+    use purse_seed::SeedErrorExt as _;
+
+    err.find_foreign::<HdError>()
+        .is_some_and(|hd| matches!(hd, HdError::InvalidSeedLen))
+        || err.is_invalid_seed_len()
 }
 
 fn is_ctx_canceled(err: &AnyError) -> bool {

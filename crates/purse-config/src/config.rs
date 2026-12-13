@@ -1610,7 +1610,7 @@ impl ConfigEnv {
             terminal_cols: cols,
             getenv: Box::new(|k| std::env::var(k).ok()),
             current_home: Box::new(system_current_home),
-            lookup_home: Box::new(|_| None),
+            lookup_home: Box::new(system_lookup_home),
             file_exists: Box::new(system_file_exists),
             read_file: Box::new(system_read_file),
             lookup_localhost: Box::new(system_lookup_localhost),
@@ -1624,6 +1624,53 @@ fn system_current_home() -> Option<String> {
     } else {
         std::env::var("HOME").ok()
     }
+}
+
+fn system_lookup_home(user: &str) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let contents = fs::read_to_string("/etc/passwd").ok()?;
+        lookup_passwd_home(&contents, user)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = user;
+        None
+    }
+}
+
+/// Looks up `user`'s home directory in `/etc/passwd`-formatted text, matching
+/// Go's pure-Go `os/user` fallback without requiring `unsafe` FFI.
+#[cfg(any(unix, test))]
+fn lookup_passwd_home(passwd: &str, user: &str) -> Option<String> {
+    if user.is_empty() || user.starts_with(['+', '-']) || user.contains([':', '\0', '\n', '\r']) {
+        return None;
+    }
+    for raw_line in passwd.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(['#', '+', '-']) {
+            continue;
+        }
+        let mut fields = line.splitn(7, ':');
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        if name != user {
+            continue;
+        }
+        // passwd, uid, gid, gecos, home [, shell]
+        let (Some(_passwd), Some(_uid), Some(_gid), Some(_gecos), Some(home)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        return (!home.is_empty()).then(|| home.to_string());
+    }
+    None
 }
 
 fn system_file_exists(path: &str) -> Result<bool, String> {
@@ -2710,5 +2757,83 @@ mod tests {
             parse_log_size_kib("100").unwrap_err(),
             "loadConfig: Invalid logsize: 100 "
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_env_expands_tilde_user_paths() {
+        // Parse /etc/passwd independently to find a real user with a non-empty home dir
+        // (preferring "root", which exists on every Unix system).
+        let passwd = fs::read_to_string("/etc/passwd").expect("read /etc/passwd");
+        let (user, expected_home) = passwd
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    return None;
+                }
+                let mut parts = trimmed.split(':');
+                let name = parts.next()?;
+                let _pw = parts.next()?;
+                let _uid = parts.next()?;
+                let _gid = parts.next()?;
+                let _gecos = parts.next()?;
+                let home = parts.next()?;
+                if name == "root" && !home.is_empty() {
+                    Some((name.to_string(), home.to_string()))
+                } else {
+                    None
+                }
+            })
+            .next()
+            .expect("root entry in /etc/passwd");
+
+        let env = ConfigEnv::system(
+            "dcr-purse".to_string(),
+            vec![
+                "--noinitialload".to_string(),
+                format!("--cafile=~{user}/rpc.cert"),
+                "--clientcafile=~nonexistent_purse_user_xyz/clients.pem".to_string(),
+            ],
+        );
+        let LoadOutcome::Ready(loaded) = load_config(&env) else {
+            panic!("expected Ready");
+        };
+        let expected_ca = format!("{}/rpc.cert", expected_home.trim_end_matches('/'));
+        assert_eq!(
+            loaded.config.ca_file.value, expected_ca,
+            "~{user}/rpc.cert must resolve to {user}'s home directory, not CWD"
+        );
+        assert_eq!(
+            loaded.config.client_ca_file.value, "clients.pem",
+            "unknown ~user/path must still fall back to CWD"
+        );
+    }
+
+    #[test]
+    fn lookup_passwd_home_parses_entries_and_rejects_malformed() {
+        let sample = "\
+# comment line
++::::::
+malformed_short:x:100
+alice:x:1000:1000:Alice:/home/alice:/bin/bash
+emptyhome:x:1001:1001:::/sbin/nologin
+sixfield:x:1002:1002:Six:/var/six
+";
+        assert_eq!(
+            lookup_passwd_home(sample, "alice").as_deref(),
+            Some("/home/alice")
+        );
+        assert_eq!(lookup_passwd_home(sample, "emptyhome"), None);
+        assert_eq!(
+            lookup_passwd_home(sample, "sixfield").as_deref(),
+            Some("/var/six")
+        );
+        assert_eq!(lookup_passwd_home(sample, "malformed_short"), None);
+        assert_eq!(lookup_passwd_home(sample, "bob"), None);
+        assert_eq!(lookup_passwd_home(sample, ""), None);
+        assert_eq!(lookup_passwd_home(sample, "+"), None);
+        assert_eq!(lookup_passwd_home(sample, "alice:x"), None);
+        assert_eq!(lookup_passwd_home(sample, "alice\0"), None);
     }
 }

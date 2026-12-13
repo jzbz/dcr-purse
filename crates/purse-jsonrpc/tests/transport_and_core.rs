@@ -1206,6 +1206,88 @@ fn walletpassphrase_cancels_sleeping_timeout_threads_on_lock() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn websocket_rejects_bad_opcode_and_overlimit_fragment_headers_before_reading_payload() {
+    let cfg = ServerConfig::new(simnet_params());
+    let src = Arc::new(StaticWalletSource::new(None));
+    let srv = Server::start(Ctx::background(), cfg, src, vec![bind_ephemeral()]).unwrap();
+    let addr = srv.listen_addrs()[0];
+
+    fn make_header_only(opcode: u8, fin: bool, payload_len: u64, mask: [u8; 4]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(14);
+        out.push((if fin { 0x80 } else { 0 }) | (opcode & 0x0f));
+        out.push(0x80 | 127);
+        out.extend_from_slice(&payload_len.to_be_bytes());
+        out.extend_from_slice(&mask);
+        out
+    }
+
+    fn assert_prompt_close(ws: &mut TcpStream, what: &str) {
+        let mut buf = [0u8; 64];
+        let mut first = true;
+        loop {
+            match ws.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => {
+                    if first {
+                        // Server may send an RFC 6455 Close frame (opcode 0x8) before EOF.
+                        assert_eq!(
+                            buf[0] & 0x0f,
+                            0x8,
+                            "{what}: expected Close frame or EOF, got {n} bytes starting with 0x{:02x}",
+                            buf[0]
+                        );
+                        first = false;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    return;
+                }
+                Err(e) => {
+                    panic!("{what}: expected immediate disconnect before payload, got {e:?}");
+                }
+            }
+        }
+    }
+
+    // 1. Unknown opcode 0x3 declaring 4 MiB payload with ZERO payload bytes sent:
+    //    server must reject on the header and close immediately without blocking.
+    {
+        let (mut ws, resp) = ws_connect_raw(addr, None);
+        assert!(resp.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+        ws.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let hdr = make_header_only(0x3, true, 4_194_304, [1, 2, 3, 4]);
+        ws.write_all(&hdr).unwrap();
+        assert_prompt_close(&mut ws, "unknown opcode 0x3 header");
+    }
+
+    // 2. Valid 2.5 MiB non-final fragment followed by a continuation header declaring
+    //    another 2.5 MiB (> 4 MiB MAX_WS_MESSAGE_SIZE) with ZERO continuation payload:
+    //    server must reject on the continuation header immediately without blocking.
+    {
+        let (mut ws, resp) = ws_connect_raw(addr, None);
+        assert!(resp.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+        ws.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let first_payload = vec![b'x'; 2_500_000];
+        let first_frame = ws_client_frame(0x2, false, &first_payload, [5, 6, 7, 8]);
+        ws.write_all(&first_frame).unwrap();
+        let cont_hdr = make_header_only(0x0, true, 2_500_000, [9, 10, 11, 12]);
+        ws.write_all(&cont_hdr).unwrap();
+        assert_prompt_close(&mut ws, "over-limit continuation header");
+    }
+
+    srv.stop();
+}
+
 /// Regression test for macOS CI failure: when a TLS 1.3 mTLS client sends its
 /// final handshake flight (`Certificate`, `CertificateVerify`, `Finished`) and
 /// its first encrypted HTTP request coalesced in one TCP segment,

@@ -1020,14 +1020,58 @@ pub(crate) fn ws_read_next(reader: &mut TransportReader) -> io::Result<WsIncomin
             ));
         }
 
+        // Validate opcode, fragmentation state, and cumulative fragmented size
+        // immediately from the header before reading or allocating payload bytes.
+        match opcode {
+            0x8..=0xA => {}
+            0x1 | 0x2 => {
+                if assembled.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "new data frame before fragmented message ended",
+                    ));
+                }
+            }
+            0x0 => {
+                let Some(buf) = assembled.as_ref() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected continuation frame",
+                    ));
+                };
+                if buf.len().saturating_add(payload_len) > MAX_WS_MESSAGE_SIZE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "fragmented websocket message exceeds max size",
+                    ));
+                }
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unknown websocket opcode",
+                ));
+            }
+        }
+
         let mut mask_key = [0u8; 4];
         reader.read_exact_bytes(&mut mask_key)?;
 
-        let mut payload = vec![0u8; payload_len];
+        // Read payload incrementally in <= 64 KiB chunks rather than pre-allocating
+        // up to 4 MiB from a wire-declared header length before bytes arrive.
+        const WS_READ_CHUNK: usize = 64 * 1024;
+        let mut payload = Vec::with_capacity(payload_len.min(WS_READ_CHUNK));
         if payload_len > 0 {
-            reader.read_exact_bytes(&mut payload)?;
-            for (i, byte) in payload.iter_mut().enumerate() {
-                *byte ^= mask_key[i & 3];
+            let mut chunk = [0u8; 8192];
+            let mut read_so_far = 0usize;
+            while read_so_far < payload_len {
+                let take = payload_len.saturating_sub(read_so_far).min(chunk.len());
+                reader.read_exact_bytes(&mut chunk[..take])?;
+                for (j, byte) in chunk[..take].iter_mut().enumerate() {
+                    *byte ^= mask_key[read_so_far.saturating_add(j) & 3];
+                }
+                payload.extend_from_slice(&chunk[..take]);
+                read_so_far = read_so_far.saturating_add(take);
             }
         }
 
@@ -1040,12 +1084,6 @@ pub(crate) fn ws_read_next(reader: &mut TransportReader) -> io::Result<WsIncomin
             0xA => continue,
             // Text or Binary
             0x1 | 0x2 => {
-                if assembled.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "new data frame before fragmented message ended",
-                    ));
-                }
                 if fin {
                     return Ok(WsIncoming::Message(payload));
                 }
@@ -1053,29 +1091,15 @@ pub(crate) fn ws_read_next(reader: &mut TransportReader) -> io::Result<WsIncomin
             }
             // Continuation
             0x0 => {
-                let Some(buf) = assembled.as_mut() else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "unexpected continuation frame",
-                    ));
-                };
-                if buf.len().saturating_add(payload.len()) > MAX_WS_MESSAGE_SIZE {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "fragmented websocket message exceeds max size",
-                    ));
-                }
+                let buf = assembled.as_mut().expect("validated above");
                 buf.extend_from_slice(&payload);
                 if fin {
-                    return Ok(WsIncoming::Message(assembled.take().unwrap()));
+                    return Ok(WsIncoming::Message(
+                        assembled.take().expect("validated above"),
+                    ));
                 }
             }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unknown websocket opcode",
-                ));
-            }
+            _ => unreachable!("opcode validated above"),
         }
     }
 }

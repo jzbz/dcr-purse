@@ -606,7 +606,6 @@ pub(crate) struct ServerInner {
     #[allow(dead_code)]
     pub(crate) vsp_pubkey: String,
     pub(crate) loggers: Option<Arc<dyn Loggers>>,
-    pub(crate) backup_mu: Mutex<()>,
     pub(crate) base_ctx: Ctx,
     pub(crate) quit: AtomicBool,
     pub(crate) shutdown_tx: Sender<()>,
@@ -706,7 +705,6 @@ impl Server {
             vsp_host: cfg.vsp_host,
             vsp_pubkey: cfg.vsp_pubkey,
             loggers: cfg.loggers,
-            backup_mu: Mutex::new(()),
             base_ctx,
             quit: AtomicBool::new(false),
             shutdown_tx,
@@ -1867,9 +1865,6 @@ fn handle_backup_wallet(srv: &ServerInner, cmd: &CmdInstance) -> Result<String, 
         )
     })?;
 
-    // Serialize backups one at a time (ADR-0018 item 1 & 3).
-    let _backup_guard = srv.backup_mu.lock().unwrap_or_else(PoisonError::into_inner);
-
     let net_name = srv.active_net.name;
     let ver_str = srv.version.purse_version_string();
     let now = srv.wallet_source.now_unix_nanos();
@@ -1880,18 +1875,28 @@ fn handle_backup_wallet(srv: &ServerInner, cmd: &CmdInstance) -> Result<String, 
     };
 
     // Runs to publication or failure regardless of request context cancellation
-    // (ADR-0018 item 4). Store::backup owns 0o700 directory creation,
-    // parent-directory fsync durability, and symlink-safe existing-file refusal.
-    let backup = w.store().backup(&backup_dir, name, &info).map_err(|e| {
-        if matches!(
-            e.kind(),
-            purse_errors::Kind::Invalid | purse_errors::Kind::Exist
-        ) {
-            rpc_error(codes::INVALID_PARAMETER, e.to_string())
-        } else {
-            rpc_error(codes::WALLET, e.to_string())
-        }
-    })?;
+    // (ADR-0018 item 4), while allowing Store::backup_guard() to refuse
+    // overlapping backups immediately and daemon/server shutdown to stop an
+    // active backup between steps.
+    let backup = w
+        .store()
+        .backup_observed(&backup_dir, name, &info, &mut |_| {
+            if srv.quit.load(Ordering::SeqCst) || srv.base_ctx.is_done() {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        })
+        .map_err(|e| {
+            if matches!(
+                e.kind(),
+                purse_errors::Kind::Invalid | purse_errors::Kind::Exist
+            ) {
+                rpc_error(codes::INVALID_PARAMETER, e.to_string())
+            } else {
+                rpc_error(codes::WALLET, e.to_string())
+            }
+        })?;
 
     let abs_path = std::fs::canonicalize(&backup.path).unwrap_or(backup.path);
     Ok(encode_json_string(&abs_path.to_string_lossy()))

@@ -1017,6 +1017,114 @@ fn backupwallet_creates_private_dir_and_refuses_broken_symlink() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn backupwallet_refuses_concurrent_backup_and_aborts_on_shutdown() {
+    let tmp = temp_test_dir("backup-conc");
+    let w = simnet_test_wallet(&tmp);
+    // Populate enough rows so each backup copy+compaction takes tens of ms,
+    // ensuring two simultaneous JSON-RPC backupwallet calls reliably overlap.
+    w.store()
+        .update(|tx| -> Result<(), purse_store::Error> {
+            let hdr = purse_store::HeaderBytes([0x55u8; 180]);
+            for i in 0u32..4_000 {
+                let mut h = [0u8; 32];
+                h[..4].copy_from_slice(&i.to_le_bytes());
+                h[31] = 0xAA;
+                tx.put::<purse_store::HeadersDetached>(&purse_store::Hash32(h), &hdr)?;
+            }
+            Ok(())
+        })
+        .expect("populate detached headers");
+
+    let backup_dir = tmp.join("backups");
+    let cfg = ServerConfig::new(simnet_params());
+    let src = Arc::new(
+        StaticWalletSource::new(Some(Arc::clone(&w)))
+            .with_backup_dir(backup_dir.clone())
+            .with_fixed_time_nanos(1_700_000_000_000_000_000),
+    );
+    let srv = Server::start(Ctx::background(), cfg, src, vec![bind_ephemeral()]).unwrap();
+    let addr = srv.listen_addrs()[0];
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let h1 = thread::spawn(move || {
+        b1.wait();
+        http_post_json(
+            addr,
+            None,
+            r#"{"jsonrpc":"1.0","method":"backupwallet","params":["conc1.redb"],"id":1}"#,
+        )
+    });
+    let b2 = Arc::clone(&barrier);
+    let h2 = thread::spawn(move || {
+        b2.wait();
+        http_post_json(
+            addr,
+            None,
+            r#"{"jsonrpc":"1.0","method":"backupwallet","params":["conc2.redb"],"id":2}"#,
+        )
+    });
+    let (_, _, body1) = h1.join().unwrap();
+    let (_, _, body2) = h2.join().unwrap();
+    let v1: Value = serde_json::from_str(&body1).unwrap();
+    let v2: Value = serde_json::from_str(&body2).unwrap();
+
+    let results = [&v1, &v2];
+    let ok_count = results.iter().filter(|v| v["error"].is_null()).count();
+    let busy_count = results
+        .iter()
+        .filter(|v| {
+            v["error"]["code"] == -8
+                && v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("a backup is already running"))
+        })
+        .count();
+    assert_eq!(
+        (ok_count, busy_count),
+        (1, 1),
+        "expected one backup to succeed and concurrent caller to immediately fail with -8 'a backup is already running'; got v1={v1}, v2={v2}"
+    );
+    srv.stop();
+
+    // Shutdown cancellation via base_ctx must abort an in-flight backup unpublished.
+    let (base_ctx, base_cancel) = Ctx::background().with_cancel();
+    let cfg2 = ServerConfig::new(simnet_params());
+    let src2 = Arc::new(
+        StaticWalletSource::new(Some(Arc::clone(&w)))
+            .with_backup_dir(backup_dir.clone())
+            .with_fixed_time_nanos(1_700_000_000_000_000_000),
+    );
+    let srv2 = Server::start(base_ctx, cfg2, src2, vec![bind_ephemeral()]).unwrap();
+    let addr2 = srv2.listen_addrs()[0];
+    base_cancel.cancel();
+
+    let (_, _, stop_body) = http_post_json(
+        addr2,
+        None,
+        r#"{"jsonrpc":"1.0","method":"backupwallet","params":["stopped.redb"],"id":3}"#,
+    );
+    let sv: Value = serde_json::from_str(&stop_body).unwrap();
+    assert_eq!(
+        sv["error"]["code"], -4,
+        "shutdown-interrupted backup must fail with -4, got {sv}"
+    );
+    assert!(
+        sv["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("backup stopped")),
+        "expected 'backup stopped' error message, got {sv}"
+    );
+    assert!(
+        !backup_dir.join("stopped.redb").exists(),
+        "stopped backup must not be published"
+    );
+
+    srv2.stop();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// Regression test for macOS CI failure: when a TLS 1.3 mTLS client sends its
 /// final handshake flight (`Certificate`, `CertificateVerify`, `Finished`) and
 /// its first encrypted HTTP request coalesced in one TCP segment,

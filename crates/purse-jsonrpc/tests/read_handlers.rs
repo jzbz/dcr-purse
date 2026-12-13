@@ -1448,3 +1448,106 @@ fn chain_status_staking_and_policy_read_handlers() {
     assert_eq!(other_msg, "invalid network backend");
     srv3.stop();
 }
+
+#[test]
+fn getpeerinfo_dcrdrpc_projects_schema_and_rejects_malformed_json() {
+    struct CustomPeerInfoCaller {
+        reply: String,
+    }
+
+    impl PassthroughCaller for CustomPeerInfoCaller {
+        fn call_raw(
+            &self,
+            _ctx: &Ctx,
+            method: &str,
+            _params: &[String],
+        ) -> Result<String, PassthroughError> {
+            assert_eq!(method, "getpeerinfo");
+            Ok(self.reply.clone())
+        }
+    }
+
+    let dir = temp_test_dir("getpeerinfo");
+    let w = simnet_test_wallet(&dir);
+    let params = simnet_params();
+
+    // 1. Extra dcrd-only fields stripped; omitted addrlocal emitted as "".
+    let dcrd_json = r#"[{"id":99,"addr":"10.0.0.1:18555","services":"00000001","version":12,"subver":"/dcrd:2.1.7/","startingheight":42,"banscore":0,"bytessent":1234,"inbound":true,"pingtime":0.005}]"#;
+    let src1 = Arc::new(
+        StaticWalletSource::new(Some(Arc::clone(&w)))
+            .with_backend_kind(BackendKind::DcrdRpc)
+            .with_passthrough(Arc::new(CustomPeerInfoCaller {
+                reply: dcrd_json.to_string(),
+            })),
+    );
+    let srv1 = Server::start(
+        Ctx::background(),
+        ServerConfig::new(params.clone()),
+        src1,
+        vec![bind_ephemeral()],
+    )
+    .expect("start server 1");
+    let res1 = ok_result(srv1.listen_addrs()[0], "getpeerinfo", "[]");
+    srv1.stop();
+
+    let arr = res1.as_array().expect("peer array");
+    assert_eq!(arr.len(), 1);
+    let obj = arr[0].as_object().expect("peer object");
+    assert_eq!(
+        obj.len(),
+        8,
+        "expected exactly 8 GetPeerInfoResult keys, got: {obj:?}"
+    );
+    assert_eq!(obj.get("id"), Some(&Value::from(99)));
+    assert_eq!(obj.get("addr"), Some(&Value::from("10.0.0.1:18555")));
+    assert_eq!(obj.get("addrlocal"), Some(&Value::from("")));
+    assert_eq!(obj.get("services"), Some(&Value::from("00000001")));
+    assert_eq!(obj.get("version"), Some(&Value::from(12)));
+    assert_eq!(obj.get("subver"), Some(&Value::from("/dcrd:2.1.7/")));
+    assert_eq!(obj.get("startingheight"), Some(&Value::from(42)));
+    assert_eq!(obj.get("banscore"), Some(&Value::from(0)));
+    assert!(!obj.contains_key("bytessent"));
+    assert!(!obj.contains_key("inbound"));
+    assert!(!obj.contains_key("pingtime"));
+
+    // 2. JSON null from dcrd preserves Go null parity.
+    let src2 = Arc::new(
+        StaticWalletSource::new(Some(Arc::clone(&w)))
+            .with_backend_kind(BackendKind::DcrdRpc)
+            .with_passthrough(Arc::new(CustomPeerInfoCaller {
+                reply: "null".to_string(),
+            })),
+    );
+    let srv2 = Server::start(
+        Ctx::background(),
+        ServerConfig::new(params.clone()),
+        src2,
+        vec![bind_ephemeral()],
+    )
+    .expect("start server 2");
+    let res2 = ok_result(srv2.listen_addrs()[0], "getpeerinfo", "[]");
+    srv2.stop();
+    assert_eq!(res2, Value::Null);
+
+    // 3. Malformed/non-array JSON from dcrd returns internal error (-32603).
+    let src3 = Arc::new(
+        StaticWalletSource::new(Some(Arc::clone(&w)))
+            .with_backend_kind(BackendKind::DcrdRpc)
+            .with_passthrough(Arc::new(CustomPeerInfoCaller {
+                reply: r#"{"not":"an-array"}"#.to_string(),
+            })),
+    );
+    let srv3 = Server::start(
+        Ctx::background(),
+        ServerConfig::new(params),
+        src3,
+        vec![bind_ephemeral()],
+    )
+    .expect("start server 3");
+    let (code3, _msg3) = err_code(srv3.listen_addrs()[0], "getpeerinfo", "[]");
+    srv3.stop();
+    assert_eq!(
+        code3, -32603,
+        "malformed dcrd getpeerinfo JSON must return -32603"
+    );
+}

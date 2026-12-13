@@ -640,9 +640,13 @@ pub fn handle_get_peer_info(
     match srv.wallet_source.backend_kind() {
         BackendKind::DcrdRpc => {
             if let Some(caller) = srv.wallet_source.passthrough_caller() {
-                return caller
+                let raw = caller
                     .call_raw(ctx, "getpeerinfo", &[])
-                    .map_err(|err| err.into_rpc_error());
+                    .map_err(|err| err.into_rpc_error())?;
+                let ty = get_peer_info_result().slice();
+                let decoded = gojson::decode(&ty, &raw)
+                    .map_err(|err| rpc_error(err_rpc_internal().code, format!("{err:?}")))?;
+                return Ok(encode_go(&ty, &decoded));
             }
             let _ = w.network_backend().map_err(|err| convert_any_error(&err))?;
             Ok("null".to_string())

@@ -847,42 +847,54 @@ impl Wallet {
         let first_err: std::sync::Mutex<Option<AnyError>> = std::sync::Mutex::new(None);
         let total = credits.len();
 
+        let run_one = |op_ref: OutPoint| match self.mix_output(
+            ctx,
+            &op_ref,
+            change_account,
+            mix_account,
+            mix_branch,
+        ) {
+            Ok(()) => {
+                success.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => {
+                let text = err.to_string();
+                if text.contains(&ERR_NO_SPLIT_DENOMINATION.to_string()) {
+                    if let Some(l) = self.wallet_logger() {
+                        l.debug(&format!(
+                            "Unable to mix output for account {change_account}: {err}"
+                        ));
+                    }
+                } else if err.is(&ERR_THROTTLED_MIX_REQUEST) {
+                    if let Some(l) = self.wallet_logger() {
+                        l.debug(&format!(
+                                "Temporarily skipped output {op_ref} during account {change_account} mix: {err}"
+                            ));
+                    }
+                } else {
+                    let mut g = first_err.lock().unwrap_or_else(PoisonError::into_inner);
+                    if g.is_none() {
+                        *g = Some(err);
+                    }
+                }
+            }
+        };
+
         thread::scope(|s| {
+            let run_ref = &run_one;
+            let mut inline = Vec::new();
             for credit in &credits {
                 let op_ref = credit.outpoint;
-                let w = Arc::clone(self);
-                let success_ref = &success;
-                let err_ref = &first_err;
-                s.spawn(move || {
-                    match w.mix_output(ctx, &op_ref, change_account, mix_account, mix_branch) {
-                        Ok(()) => {
-                            success_ref.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(err) => {
-                            let text = err.to_string();
-                            if text.contains(&ERR_NO_SPLIT_DENOMINATION.to_string()) {
-                                if let Some(l) = w.wallet_logger() {
-                                    l.debug(&format!(
-                                        "Unable to mix output for account {change_account}: {err}"
-                                    ));
-                                }
-                            } else if err.is(&ERR_THROTTLED_MIX_REQUEST) {
-                                if let Some(l) = w.wallet_logger() {
-                                    l.debug(&format!(
-                                        "Temporarily skipped output {op_ref} during account {change_account} mix: {err}"
-                                    ));
-                                }
-                            } else {
-                                let mut g = err_ref
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner);
-                                if g.is_none() {
-                                    *g = Some(err);
-                                }
-                            }
-                        }
-                    }
-                });
+                if thread::Builder::new()
+                    .name("mix-output".to_string())
+                    .spawn_scoped(s, move || run_ref(op_ref))
+                    .is_err()
+                {
+                    inline.push(op_ref);
+                }
+            }
+            for op_ref in inline {
+                run_one(op_ref);
             }
         });
 

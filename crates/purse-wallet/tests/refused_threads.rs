@@ -156,3 +156,139 @@ fn confirmation_notifications_fall_back_inline_when_threads_refused() {
         out.status
     );
 }
+
+#[test]
+fn mix_account_falls_back_inline_when_threads_refused() {
+    use std::sync::Arc;
+
+    use dcroxide_chaincfg::simnet_params;
+    use dcroxide_chainhash::Hash;
+    use dcroxide_gcs::{FilterV2, blockcf2};
+    use dcroxide_wire::{
+        BlockHeader, MAX_BLOCK_HEADER_PAYLOAD, MsgTx, OutPoint, TxIn, TxOut, TxSerializeType,
+    };
+    use purse_chain::{BlockNode, SidechainForest};
+    use purse_ctx::Ctx;
+    use purse_udb::addrmgr::DEFAULT_ACCOUNT_NUM;
+    use purse_wallet::GapPolicy;
+
+    if std::env::var_os(CHILD).is_some() {
+        assert!(
+            std::thread::Builder::new().spawn(|| ()).is_err(),
+            "the thread limit is not in effect"
+        );
+        let params = simnet_params();
+        let mut cfg = support::basic_config();
+        cfg.mixing_enabled = true;
+        let w = Arc::new(support::test_wallet(params.clone(), cfg, None));
+        let bg = Ctx::background();
+        w.unlock(PRIV_PASS, None).expect("unlock");
+
+        let addr = w
+            .new_external_address(&bg, DEFAULT_ACCOUNT_NUM, GapPolicy::Wrap)
+            .expect("external addr")
+            .address()
+            .clone();
+        let (_, pk_script) = addr.payment_script();
+        let fund_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::from([0x55u8; 32]),
+                    index: 0,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 30_000_000,
+                block_height: 0,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 10_000_000,
+                    version: 0,
+                    pk_script: pk_script.clone(),
+                },
+                TxOut {
+                    value: 10_000_000,
+                    version: 0,
+                    pk_script,
+                },
+            ],
+            lock_time: 1,
+            expiry: 0,
+        };
+
+        let bits = params.pow_limit_bits;
+        let empty_cf = FilterV2::new(blockcf2::B, blockcf2::M, [0u8; 16], &[]).expect("cf");
+        let mut h1 = BlockHeader::from_bytes(&[0u8; MAX_BLOCK_HEADER_PAYLOAD])
+            .expect("hdr")
+            .0;
+        h1.version = 1;
+        h1.vote_bits = 1;
+        h1.prev_block = params.genesis_block.header.block_hash();
+        h1.height = 1;
+        h1.timestamp = params.genesis_block.header.timestamp.saturating_add(60);
+        h1.bits = bits;
+        h1.nonce = 1;
+
+        let mut h2 = BlockHeader::from_bytes(&[0u8; MAX_BLOCK_HEADER_PAYLOAD])
+            .expect("hdr")
+            .0;
+        h2.version = 1;
+        h2.vote_bits = 1;
+        h2.prev_block = h1.block_hash();
+        h2.height = 2;
+        h2.timestamp = h1.timestamp.saturating_add(60);
+        h2.bits = bits;
+        h2.nonce = 2;
+
+        let mut forest = SidechainForest::new();
+        forest.add_block_node(BlockNode::new(
+            h1,
+            Some(empty_cf.clone()),
+            Some(vec![fund_tx]),
+        ));
+        forest.add_block_node(BlockNode::new(h2, Some(empty_cf), Some(Vec::new())));
+        let best = w.evaluate_best_chain(&mut forest).expect("eval");
+        w.chain_switch(&bg, &mut forest, &best)
+            .expect("connect funding blocks");
+
+        // Use a pre-canceled Ctx so mix_output returns promptly after inline fallback
+        // without touching the network, while exercising the per-output spawn path.
+        let (canceled_ctx, cancel) = bg.with_cancel();
+        cancel.cancel();
+        let res = w.mix_account(&canceled_ctx, DEFAULT_ACCOUNT_NUM, DEFAULT_ACCOUNT_NUM, 0);
+        assert!(
+            res.is_err(),
+            "expected mix_account to return error from inline mix_output under canceled ctx, not panic"
+        );
+        return;
+    }
+    if is_root() {
+        eprintln!("running as root, which the thread limit does not bind: nothing checked");
+        return;
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = Command::new("prlimit")
+        .arg("--nproc=1")
+        .arg("--")
+        .arg(exe)
+        .args([
+            "--exact",
+            "mix_account_falls_back_inline_when_threads_refused",
+            "--test-threads=1",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .expect("run prlimit (util-linux)");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "under the thread limit: {}\n{stdout}\n{stderr}",
+        out.status
+    );
+}

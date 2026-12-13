@@ -929,22 +929,6 @@ impl NetworkBackend for Syncer {
     }
 
     fn wrap_context(&self, ctx: &Ctx) -> (Ctx, Cancel) {
-        let (wrapped, cancel) = ctx.with_cancel();
-        let cancel_cell = std::sync::Arc::new(std::sync::Mutex::new(Some(cancel)));
-        let c_done = std::sync::Arc::clone(&cancel_cell);
-        self.done_ctx.after_func(move || {
-            let taken = c_done.lock().unwrap_or_else(PoisonError::into_inner).take();
-            drop(taken);
-        });
-        let (outer_ctx, outer_cancel) = wrapped.with_cancel();
-        let c_outer = std::sync::Arc::clone(&cancel_cell);
-        outer_ctx.after_func(move || {
-            let taken = c_outer
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            drop(taken);
-        });
-        (outer_ctx, outer_cancel)
+        ctx.with_cancel_on(&self.done_ctx)
     }
 }

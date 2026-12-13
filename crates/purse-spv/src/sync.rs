@@ -641,25 +641,9 @@ impl Syncer {
             return Err(err);
         }
 
-        let (gctx, gcancel) = Ctx::background().with_cancel();
+        let (gctx, gcancel) = ctx.with_cancel();
         let gcancel_cell = Arc::new(Mutex::new(Some(gcancel)));
         let run_err: Arc<Mutex<Option<AnyError>>> = Arc::new(Mutex::new(None));
-
-        // Cancel gctx if outer ctx cancels.
-        {
-            let gc = Arc::clone(&gcancel_cell);
-            let re = Arc::clone(&run_err);
-            let outer = ctx.clone();
-            ctx.after_func(move || {
-                {
-                    let mut g = re.lock().unwrap_or_else(PoisonError::into_inner);
-                    if g.is_none() {
-                        *g = outer.err();
-                    }
-                }
-                let _ = gc.lock().unwrap_or_else(PoisonError::into_inner).take();
-            });
-        }
 
         // Teardown hook for `unsynced()` (Spec 14 §4.12 step 8): sets NoPeers
         // and cancels gctx.
@@ -862,14 +846,14 @@ impl Syncer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
 
+        if let Some(err) = ctx.err() {
+            return Err(err);
+        }
         let final_err = run_err
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(err) = final_err {
-            return Err(err);
-        }
-        if let Some(err) = ctx.err() {
             return Err(err);
         }
         Ok(())
@@ -1236,16 +1220,6 @@ impl Syncer {
     where
         F: Fn(&RemotePeer) -> bool,
     {
-        // Register cancellation wakeup on the Condvar once so wait_timeout /
-        // wait returns promptly when `ctx` cancels.
-        let cv_wake = Arc::new(AtomicBool::new(false));
-        let cv_ref = Arc::clone(&cv_wake);
-        // SAFETY-free: we only set an atomic flag and rely on short bounded
-        // Condvar waits (50 ms) OR direct notify_all on peer arrival/ctx cancel.
-        ctx.after_func(move || {
-            cv_ref.store(true, Ordering::Release);
-        });
-
         let mut st = self
             .remotes_mu
             .lock()
@@ -1260,11 +1234,6 @@ impl Syncer {
                     .wait_timeout(st, Duration::from_millis(50))
                     .unwrap_or_else(PoisonError::into_inner);
                 st = guard;
-                if cv_wake.load(Ordering::Acquire)
-                    && let Some(err) = ctx.err()
-                {
-                    return Err(err);
-                }
                 continue;
             }
 
@@ -3653,5 +3622,93 @@ pub fn spv_sync_loop<F>(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dcroxide_chaincfg::simnet_params;
+    use purse_p2p::AddrBook;
+    use purse_snacl::{Limits, OsRandom};
+    use purse_store::OpenOptions;
+    use purse_wallet::{Config as WalletConfig, NetworkBackend};
+
+    #[test]
+    fn wrap_context_does_not_leak_after_func_callbacks_and_propagates_cancel() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let params = simnet_params();
+        let store = Arc::new(
+            OpenOptions::new()
+                .create(&tmp.path().join("wallet.redb"))
+                .expect("create store"),
+        );
+        purse_wallet::create(
+            &store,
+            &params,
+            b"public",
+            b"private",
+            Some(&[0x55u8; 32]),
+            &mut OsRandom,
+            &Limits::DEFAULT,
+        )
+        .expect("create wallet");
+        let wallet = Arc::new(
+            Wallet::open(
+                store,
+                params.clone(),
+                b"public",
+                WalletConfig::default(),
+                Box::new(OsRandom),
+                Limits::DEFAULT,
+            )
+            .expect("open wallet"),
+        );
+        let addr_book = Arc::new(AddrBook::new(tmp.path(), None));
+        let lp = LocalPeer::new(wallet.chain_params(), addr_book, None);
+        let syncer = Syncer::new(wallet, lp, None);
+
+        let (parent, parent_cancel) = Ctx::background().with_cancel();
+        for _ in 0..200 {
+            let (wrapped, cancel) = syncer.wrap_context(&parent);
+            assert!(!wrapped.is_done());
+            cancel.cancel();
+            assert!(wrapped.is_done());
+        }
+
+        let done_dbg = format!("{:?}", syncer.done_ctx);
+        assert!(
+            done_dbg.contains("callbacks: 0"),
+            "wrap_context must not leak after_func callbacks onto done_ctx; got: {done_dbg}"
+        );
+        let parent_dbg = format!("{parent:?}");
+        assert!(
+            parent_dbg.contains("callbacks: 0"),
+            "wrap_context must not leak after_func callbacks onto parent ctx; got: {parent_dbg}"
+        );
+
+        // Verify cancellation propagates from either parent or done_ctx.
+        let (wrapped_from_parent, _keep1) = syncer.wrap_context(&parent);
+        parent_cancel.cancel();
+        assert!(
+            wrapped_from_parent.is_done(),
+            "cancelling parent must cancel wrapped context"
+        );
+
+        let (parent2, _keep_parent2) = Ctx::background().with_cancel();
+        let (wrapped_from_done, _keep2) = syncer.wrap_context(&parent2);
+        assert!(!wrapped_from_done.is_done());
+        drop(
+            syncer
+                .done_cancel
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        assert!(
+            wrapped_from_done.is_done(),
+            "cancelling syncer.done_ctx must cancel wrapped context"
+        );
+        assert!(!parent2.is_done());
     }
 }

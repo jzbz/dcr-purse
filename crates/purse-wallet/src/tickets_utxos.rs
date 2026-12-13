@@ -26,7 +26,7 @@ use purse_dcrutil::Amount;
 use purse_errors::{AnyError, Kind, Op, e};
 use purse_store::Hash32;
 use purse_udb::addrmgr::{DEFAULT_ACCOUNT_NUM, StoreRead};
-use purse_udb::txstore::{Credit, TicketDetails, TxDetails, TxRead, TxStore};
+use purse_udb::txstore::{Credit, TicketDetails, TxRead, TxStore};
 
 use crate::chain_read::BlockIdentifier;
 use crate::ctx::Ctx;
@@ -216,6 +216,22 @@ impl<R: TxRead + ?Sized> HeaderSource for StoreHeaderSource<'_, R> {
         BlockHeader::from_bytes(&raw.0)
             .map(|(h, _)| h)
             .map_err(|err| AnyError::new(err.to_string()))
+    }
+
+    fn main_chain_block_header_for_height(&self, height: i32) -> Result<BlockHeader, AnyError> {
+        let mut r = self.r.borrow_mut();
+        let raw = self
+            .tx_store
+            .get_main_chain_block_header_for_height(*r, height)?;
+        BlockHeader::from_bytes(&raw.0)
+            .map(|(h, _)| h)
+            .map_err(|err| AnyError::new(err.to_string()))
+    }
+
+    fn main_chain_block_header_time_for_height(&self, height: i32) -> Result<i64, AnyError> {
+        let mut r = self.r.borrow_mut();
+        self.tx_store
+            .get_main_chain_block_header_time_for_height(*r, height)
     }
 }
 
@@ -613,45 +629,36 @@ impl Wallet {
             let mut r = tx;
             let (_, tip_height) = self.tx_store().main_chain_tip(&mut r)?;
             let (start, end) = self.block_range(&mut r, start_block, end_block)?;
-            let mut groups: Vec<Vec<TxDetails>> = Vec::new();
             self.tx_store()
-                .range_transactions(&mut r, start, end, |details| {
-                    groups.push(details.to_vec());
-                    Ok(false)
-                })?;
-
-            for details in groups {
-                let mut tickets = Vec::new();
-                for d in &details {
-                    let td = self.tx_store().ticket_details(&mut r, d).map_err(|err| {
-                        AnyError::from(e!(format!(
-                            "{err} while trying to get ticket details for txhash: {}",
-                            Hash(d.record.hash().0)
-                        )))
-                    })?;
-                    let Some(td) = td else {
-                        continue;
+                .range_transactions_with(&mut r, start, end, |r, details| {
+                    let mut tickets = Vec::new();
+                    for d in details {
+                        let td = self.tx_store().ticket_details(r, d).map_err(|err| {
+                            AnyError::from(e!(format!(
+                                "{err} while trying to get ticket details for txhash: {}",
+                                Hash(d.record.hash().0)
+                            )))
+                        })?;
+                        let Some(td) = td else {
+                            continue;
+                        };
+                        tickets.push(make_ticket_summary(r, self, &td, tip_height, precise));
+                    }
+                    if tickets.is_empty() {
+                        return Ok(false);
+                    }
+                    let header = if details[0].height() == -1 {
+                        None
+                    } else {
+                        let raw = self
+                            .tx_store()
+                            .get_block_header(r, &details[0].block.block.hash)?;
+                        let (hdr, _) = BlockHeader::from_bytes(&raw.0)
+                            .map_err(|err| AnyError::new(err.to_string()))?;
+                        Some(hdr)
                     };
-                    tickets.push(make_ticket_summary(&mut r, self, &td, tip_height, precise));
-                }
-                if tickets.is_empty() {
-                    continue;
-                }
-                let header = if details[0].height() == -1 {
-                    None
-                } else {
-                    let raw = self
-                        .tx_store()
-                        .get_block_header(&mut r, &details[0].block.block.hash)?;
-                    let (hdr, _) = BlockHeader::from_bytes(&raw.0)
-                        .map_err(|err| AnyError::new(err.to_string()))?;
-                    Some(hdr)
-                };
-                if f(tickets, header)? {
-                    break;
-                }
-            }
-            Ok(())
+                    f(tickets, header)
+                })
         })
     }
 

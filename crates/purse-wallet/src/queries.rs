@@ -598,39 +598,30 @@ impl Wallet {
             .view(|tx| -> Result<_, AnyError> {
                 let mut r = tx;
                 let (start, end) = self.block_range(&mut r, start_block, end_block)?;
-                let mut groups: Vec<Vec<TxDetails>> = Vec::new();
                 self.tx_store()
-                    .range_transactions(&mut r, start, end, |details| {
-                        groups.push(details.to_vec());
-                        Ok(false)
-                    })?;
-
-                for details in groups {
-                    if details.is_empty() {
-                        continue;
-                    }
-                    let mut txs = Vec::with_capacity(details.len());
-                    for d in &details {
-                        txs.push(make_tx_summary(&mut r, self, d));
-                    }
-                    let header = if details[0].height() != -1 {
-                        let raw = self
-                            .tx_store()
-                            .get_block_header(&mut r, &details[0].block.block.hash)?;
-                        let (hdr, _) = BlockHeader::from_bytes(&raw.0)
-                            .map_err(|err| AnyError::new(err.to_string()))?;
-                        Some(hdr)
-                    } else {
-                        None
-                    };
-                    if f(Block {
-                        header,
-                        transactions: txs,
-                    })? {
-                        break;
-                    }
-                }
-                Ok(())
+                    .range_transactions_with(&mut r, start, end, |r, details| {
+                        if details.is_empty() {
+                            return Ok(false);
+                        }
+                        let mut txs = Vec::with_capacity(details.len());
+                        for d in details {
+                            txs.push(make_tx_summary(r, self, d));
+                        }
+                        let header = if details[0].height() != -1 {
+                            let raw = self
+                                .tx_store()
+                                .get_block_header(r, &details[0].block.block.hash)?;
+                            let (hdr, _) = BlockHeader::from_bytes(&raw.0)
+                                .map_err(|err| AnyError::new(err.to_string()))?;
+                            Some(hdr)
+                        } else {
+                            None
+                        };
+                        f(Block {
+                            header,
+                            transactions: txs,
+                        })
+                    })
             })
             .map_err(wrap(OP))
     }
@@ -650,21 +641,17 @@ impl Wallet {
         self.store()
             .view(|tx| -> Result<_, AnyError> {
                 let mut r = tx;
-                let mut groups: Vec<Vec<TxDetails>> = Vec::new();
+                let mut tx_list = Vec::new();
                 self.tx_store()
-                    .range_transactions(&mut r, start, end, |details| {
-                        groups.push(details.to_vec());
+                    .range_transactions_with(&mut r, start, end, |r, group| {
+                        for detail in group {
+                            let (sends, receives) =
+                                list_transactions_for_detail(r, self, detail, sync_height);
+                            tx_list.extend(receives);
+                            tx_list.extend(sends);
+                        }
                         Ok(false)
                     })?;
-                let mut tx_list = Vec::new();
-                for group in groups {
-                    for detail in &group {
-                        let (sends, receives) =
-                            list_transactions_for_detail(&mut r, self, detail, sync_height);
-                        tx_list.extend(receives);
-                        tx_list.extend(sends);
-                    }
-                }
                 Ok(tx_list)
             })
             .map_err(wrap(OP))
@@ -688,35 +675,36 @@ impl Wallet {
             .view(|tx| -> Result<_, AnyError> {
                 let mut r = tx;
                 let (_, tip_height) = self.tx_store().main_chain_tip(&mut r)?;
-                let mut groups: Vec<Vec<TxDetails>> = Vec::new();
-                self.tx_store()
-                    .range_transactions(&mut r, -1, 0, |details| {
-                        groups.push(details.to_vec());
-                        Ok(false)
-                    })?;
-
                 let mut skipped: usize = 0;
                 let mut n: usize = 0;
                 let mut out = Vec::new();
-                'outer: for group in groups {
-                    for detail in group.iter().rev() {
-                        if n >= count {
-                            break 'outer;
-                        }
-                        if from > skipped {
-                            skipped = skipped.saturating_add(1);
-                            continue;
-                        }
-                        let (sends, receives) =
-                            list_transactions_for_detail(&mut r, self, detail, tip_height);
-                        let any = !sends.is_empty() || !receives.is_empty();
-                        out.extend(sends);
-                        out.extend(receives);
-                        if any {
-                            n = n.saturating_add(1);
-                        }
-                    }
+                if count == 0 {
+                    return Ok(out);
                 }
+                self.tx_store()
+                    .range_transactions_with(&mut r, -1, 0, |r, group| {
+                        for detail in group.iter().rev() {
+                            if n >= count {
+                                return Ok(true);
+                            }
+                            if from > skipped {
+                                skipped = skipped.saturating_add(1);
+                                continue;
+                            }
+                            let (sends, receives) =
+                                list_transactions_for_detail(r, self, detail, tip_height);
+                            let any = !sends.is_empty() || !receives.is_empty();
+                            out.extend(sends);
+                            out.extend(receives);
+                            if any {
+                                n = n.saturating_add(1);
+                                if n >= count {
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                        Ok(false)
+                    })?;
                 Ok(out)
             })
             .map_err(wrap(OP))?;
@@ -736,21 +724,17 @@ impl Wallet {
             .view(|tx| -> Result<_, AnyError> {
                 let mut r = tx;
                 let (_, tip_height) = self.tx_store().main_chain_tip(&mut r)?;
-                let mut groups: Vec<Vec<TxDetails>> = Vec::new();
+                let mut out = Vec::new();
                 self.tx_store()
-                    .range_transactions(&mut r, -1, 0, |details| {
-                        groups.push(details.to_vec());
+                    .range_transactions_with(&mut r, -1, 0, |r, group| {
+                        for detail in group.iter().rev() {
+                            let (sends, receives) =
+                                list_transactions_for_detail(r, self, detail, tip_height);
+                            out.extend(sends);
+                            out.extend(receives);
+                        }
                         Ok(false)
                     })?;
-                let mut out = Vec::new();
-                for group in groups {
-                    for detail in group.iter().rev() {
-                        let (sends, receives) =
-                            list_transactions_for_detail(&mut r, self, detail, tip_height);
-                        out.extend(sends);
-                        out.extend(receives);
-                    }
-                }
                 Ok(out)
             })
             .map_err(wrap(OP))?;
@@ -774,40 +758,37 @@ impl Wallet {
             .view(|tx| -> Result<_, AnyError> {
                 let mut r = tx;
                 let (_, tip_height) = self.tx_store().main_chain_tip(&mut r)?;
-                let mut groups: Vec<Vec<TxDetails>> = Vec::new();
+                let mut out = Vec::new();
                 self.tx_store()
-                    .range_transactions(&mut r, 0, -1, |details| {
-                        groups.push(details.to_vec());
+                    .range_transactions_with(&mut r, 0, -1, |r, group| {
+                        'details: for detail in group {
+                            let tx_out = &detail.record.msg_tx().tx_out;
+                            for cred in &detail.credits {
+                                let Some(o) = tx_out.get(cred.index as usize) else {
+                                    continue;
+                                };
+                                if o.version != crate::sign::SCRIPT_VERSION_ASSUMED {
+                                    continue;
+                                }
+                                let Some(pkh) = stdscript::extract_pub_key_hash_v0(&o.pk_script)
+                                else {
+                                    continue;
+                                };
+                                let Ok(arr): Result<[u8; 20], _> = pkh.try_into() else {
+                                    continue;
+                                };
+                                if !pk_hashes.contains(&arr) {
+                                    continue;
+                                }
+                                let (sends, receives) =
+                                    list_transactions_for_detail(r, self, detail, tip_height);
+                                out.extend(receives);
+                                out.extend(sends);
+                                continue 'details;
+                            }
+                        }
                         Ok(false)
                     })?;
-                let mut out = Vec::new();
-                for group in groups {
-                    'details: for detail in &group {
-                        let tx_out = &detail.record.msg_tx().tx_out;
-                        for cred in &detail.credits {
-                            let Some(o) = tx_out.get(cred.index as usize) else {
-                                continue;
-                            };
-                            if o.version != crate::sign::SCRIPT_VERSION_ASSUMED {
-                                continue;
-                            }
-                            let Some(pkh) = stdscript::extract_pub_key_hash_v0(&o.pk_script) else {
-                                continue;
-                            };
-                            let Ok(arr): Result<[u8; 20], _> = pkh.try_into() else {
-                                continue;
-                            };
-                            if !pk_hashes.contains(&arr) {
-                                continue;
-                            }
-                            let (sends, receives) =
-                                list_transactions_for_detail(&mut r, self, detail, tip_height);
-                            out.extend(receives);
-                            out.extend(sends);
-                            continue 'details;
-                        }
-                    }
-                }
                 Ok(out)
             })
             .map_err(wrap(OP))
@@ -931,39 +912,34 @@ impl Wallet {
                 } else {
                     -1
                 };
-                let mut groups: Vec<Vec<TxDetails>> = Vec::new();
                 self.tx_store()
-                    .range_transactions(&mut r, 0, stop_height, |details| {
-                        groups.push(details.to_vec());
-                        Ok(false)
-                    })?;
-
-                for group in groups {
-                    for detail in &group {
-                        let tx_out = &detail.record.msg_tx().tx_out;
-                        for cred in &detail.credits {
-                            let Some(o) = tx_out.get(cred.index as usize) else {
-                                continue;
-                            };
-                            let (_, addrs) = stdscript::extract_addrs(
-                                o.version,
-                                &o.pk_script,
-                                self.chain_params(),
-                            );
-                            let Some(first) = addrs.first() else {
-                                continue;
-                            };
-                            if let Ok(output_acct) = self.manager().addr_account(&mut r, first)
-                                && let Some(&idx) = result_idxs.get(&output_acct)
-                            {
-                                let res = &mut results[idx];
-                                res.total_received =
-                                    Amount(res.total_received.0.wrapping_add(cred.amount));
-                                res.last_confirmation = confirms(detail.height(), tip_height);
+                    .range_transactions_with(&mut r, 0, stop_height, |r, group| {
+                        for detail in group {
+                            let tx_out = &detail.record.msg_tx().tx_out;
+                            for cred in &detail.credits {
+                                let Some(o) = tx_out.get(cred.index as usize) else {
+                                    continue;
+                                };
+                                let (_, addrs) = stdscript::extract_addrs(
+                                    o.version,
+                                    &o.pk_script,
+                                    self.chain_params(),
+                                );
+                                let Some(first) = addrs.first() else {
+                                    continue;
+                                };
+                                if let Ok(output_acct) = self.manager().addr_account(r, first)
+                                    && let Some(&idx) = result_idxs.get(&output_acct)
+                                {
+                                    let res = &mut results[idx];
+                                    res.total_received =
+                                        Amount(res.total_received.0.wrapping_add(cred.amount));
+                                    res.last_confirmation = confirms(detail.height(), tip_height);
+                                }
                             }
                         }
-                    }
-                }
+                        Ok(false)
+                    })?;
                 Ok(results)
             })
             .map_err(wrap(OP))

@@ -900,6 +900,17 @@ impl ExtendedKey {
         self.derive(i, true)
     }
 
+    /// Returns a [`PublicChildDeriver`] that caches this public key's
+    /// decompressed curve point across repeated non-hardened child public-key
+    /// derivations and avoids per-child heap allocations and parent-fingerprint
+    /// hashing.
+    pub fn public_child_deriver(&self) -> PublicChildDeriver<'_> {
+        PublicChildDeriver {
+            parent: self,
+            cached_point: None,
+        }
+    }
+
     /// Go's `child(i, strictBIP32)` (`extendedkey.go:218-349`): the HMAC
     /// step, then [`derive_from_ilr`](Self::derive_from_ilr).
     fn derive(&self, i: u32, strict_bip32: bool) -> Result<Self, Error> {
@@ -1148,6 +1159,56 @@ impl ExtendedKey {
             Kind::Private { pub_key } | Kind::Public { pub_key } => &pub_key[..],
             Kind::Zeroed => &[],
         }
+    }
+}
+
+/// Stateful non-hardened child public-key deriver created by
+/// [`ExtendedKey::public_child_deriver`].
+///
+/// For public parent keys, caches the decompressed `secp256k1` curve point
+/// lazily on the first valid `Il` and derives each child's 33-byte compressed
+/// public key without per-child `Box<Secret>` allocations or parent-fingerprint
+/// `hash160` computations. For private parent keys, delegates to
+/// [`ExtendedKey::child`] so constant-time arithmetic is preserved.
+pub struct PublicChildDeriver<'a> {
+    parent: &'a ExtendedKey,
+    cached_point: Option<PublicKey>,
+}
+
+impl PublicChildDeriver<'_> {
+    /// Derives the 33-byte compressed public key of child `i`, returning the
+    /// exact same bytes and errors as `parent.child(i)?.serialized_pub_key()`.
+    pub fn child_pub_key(&mut self, i: u32) -> Result<[u8; 33], Error> {
+        if self.parent.is_private() {
+            let child = self.parent.child(i)?;
+            let bytes = child.serialized_pub_key();
+            let mut out = [0u8; 33];
+            out.copy_from_slice(bytes);
+            return Ok(out);
+        }
+        if i >= HARDENED_KEY_START {
+            return Err(Error::DeriveHardFromPublic);
+        }
+
+        let mut data = [0u8; 37];
+        let pub_key = self.parent.pub_key_bytes();
+        data[..pub_key.len()].copy_from_slice(pub_key);
+        data[33..].copy_from_slice(&i.to_be_bytes());
+
+        let ilr = hmac_sha512(&self.parent.secret.chain_code, &data[..]);
+        let il: &[u8; 32] = ilr[..32].try_into().map_err(|_| Error::InvalidChild)?;
+        // Check `Il` before parsing the parent point, matching Go's error order.
+        secp256k1::check_scalar(il).map_err(|_| Error::InvalidChild)?;
+
+        let parent_pt = match &self.cached_point {
+            Some(pt) => pt,
+            None => {
+                let parsed = parse_pub_key(pub_key)?;
+                self.cached_point.insert(parsed)
+            }
+        };
+        let child = secp256k1::add_public_tweak(il, parent_pt).map_err(|_| Error::InvalidChild)?;
+        Ok(child.serialize_compressed())
     }
 }
 
@@ -1585,5 +1646,36 @@ mod tests {
         assert_eq!((c.string(), n.string()), before);
         assert_eq!(m.secret.key, [0; 32]);
         assert_eq!(m.secret.chain_code, [0; 32]);
+    }
+
+    #[test]
+    fn public_child_deriver_matches_child_across_keys_and_errors() {
+        let priv_parent = master();
+        let pub_parent = priv_parent.neuter();
+        let mut priv_deriver = priv_parent.public_child_deriver();
+        let mut pub_deriver = pub_parent.public_child_deriver();
+
+        for idx in 0..64u32 {
+            let want = pub_parent.child(idx).unwrap();
+            assert_eq!(
+                pub_deriver.child_pub_key(idx).unwrap().as_slice(),
+                want.serialized_pub_key()
+            );
+            assert_eq!(
+                priv_deriver.child_pub_key(idx).unwrap().as_slice(),
+                want.serialized_pub_key()
+            );
+        }
+        assert_eq!(
+            pub_deriver.child_pub_key(HARDENED_KEY_START),
+            Err(Error::DeriveHardFromPublic)
+        );
+        let mut zeroed = pub_parent.clone();
+        zeroed.zero();
+        let mut z_deriver = zeroed.public_child_deriver();
+        assert_eq!(
+            z_deriver.child_pub_key(0),
+            zeroed.child(0).map(|_| [0u8; 33])
+        );
     }
 }

@@ -45,6 +45,19 @@ pub trait HeaderSource {
     /// Full block header for `hash` (main-chain or detached).
     fn block_header(&self, hash: &Hash) -> Result<BlockHeader, AnyError>;
 
+    /// Full block header of the main-chain block at `height` (single height-keyed
+    /// lookup when supported by the backing store).
+    fn main_chain_block_header_for_height(&self, height: i32) -> Result<BlockHeader, AnyError> {
+        let hash = self.main_chain_block_hash_for_height(height)?;
+        self.block_header(&hash)
+    }
+
+    /// Unix timestamp in seconds of the main-chain block header at `height`.
+    fn main_chain_block_header_time_for_height(&self, height: i32) -> Result<i64, AnyError> {
+        self.main_chain_block_header_for_height(height)
+            .map(|h| i64::from(h.timestamp))
+    }
+
     /// Unix timestamp in seconds of the block header for `hash`.
     fn block_header_time(&self, hash: &Hash) -> Result<i64, AnyError> {
         self.block_header(hash).map(|h| i64::from(h.timestamp))
@@ -293,8 +306,7 @@ impl DifficultyValidator {
                             .timestamp,
                     );
                 } else {
-                    let old_hash = src.main_chain_block_hash_for_height(old_height as i32)?;
-                    older_time = src.block_header_time(&old_hash)?;
+                    older_time = src.main_chain_block_header_time_for_height(old_height as i32)?;
                 }
             }
 
@@ -391,8 +403,7 @@ impl DifficultyValidator {
             }
         }
 
-        let hash = src.main_chain_block_hash_for_height(height)?;
-        src.block_header(&hash).map(Some)
+        src.main_chain_block_header_for_height(height).map(Some)
     }
 
     /// Return whether `node` is an ancestor of `target` (dcrwallet

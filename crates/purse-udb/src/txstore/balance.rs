@@ -14,12 +14,14 @@ use dcroxide_wire::MsgTx;
 use purse_errors::{AnyError, Kind, e};
 use purse_store::{
     BalanceClass, BalanceHeightKey, BalanceHeights, BalanceKey, Balances as BalanceSums, Hash32,
-    Outpoint, Tickets, TxUnmined, UnminedInputs, Unspent,
+    MultisigOuts, Outpoint, Tickets, TxUnmined, UnminedCredits, UnminedInputs, Unpublished,
+    Unspent,
 };
 
-use super::record::{display, io};
+use super::record::{Credit, display, io};
 use super::store::{TxRead, TxStore, store_err};
 use super::unmined::latest_mined_height;
+use super::utxo::unmined_credit_for_accounts;
 
 /// An account's balances (dcrwallet's `Balances`), in atoms.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,6 +43,10 @@ pub struct Balances {
     /// Unmined outputs not spendable at the depth asked for.
     pub unconfirmed: i64,
 }
+
+/// Fast `O(A + |UnminedCredits|)` summary returned by
+/// [`TxStore::fast_accounts_unspent_summary`].
+pub type FastAccountsUnspentSummary = (Vec<(u32, i64)>, Vec<Credit>);
 
 impl TxStore {
     /// The sum of the outputs of (`account`, `class`) mined above
@@ -87,6 +93,83 @@ impl TxStore {
         Ok(sum)
     }
 
+    fn apply_balance_class(
+        &self,
+        r: &mut (impl TxRead + ?Sized),
+        tip: i64,
+        min_conf: i32,
+        class: BalanceClass,
+        sum: i64,
+        b: &mut Balances,
+    ) -> Result<(), AnyError> {
+        let account = b.account;
+        let mut recent = |threshold: i64| Self::sum_above(r, account, class, threshold);
+        match class {
+            BalanceClass::MinedRegular => {
+                let unconfirmed = if min_conf <= 0 {
+                    0
+                } else {
+                    recent(tip.wrapping_add(1).wrapping_sub(i64::from(min_conf)))?
+                };
+                b.spendable = b.spendable.wrapping_add(sum.wrapping_sub(unconfirmed));
+                b.total = b.total.wrapping_add(sum);
+            }
+            BalanceClass::MinedCoinbase => {
+                let immature = recent(tip.wrapping_sub(i64::from(self.coinbase_maturity)))?;
+                b.spendable = b.spendable.wrapping_add(sum.wrapping_sub(immature));
+                b.immature_coinbase_rewards = b.immature_coinbase_rewards.wrapping_add(immature);
+                b.total = b.total.wrapping_add(sum);
+            }
+            BalanceClass::MinedStakeGen => {
+                let immature = recent(tip.wrapping_sub(i64::from(self.coinbase_maturity)))?;
+                b.spendable = b.spendable.wrapping_add(sum.wrapping_sub(immature));
+                b.immature_stake_generation = b.immature_stake_generation.wrapping_add(immature);
+                b.total = b.total.wrapping_add(sum);
+            }
+            BalanceClass::MinedTicketChange => {
+                let immature = recent(tip.wrapping_sub(i64::from(self.sstx_change_maturity)))?;
+                b.spendable = b.spendable.wrapping_add(sum.wrapping_sub(immature));
+                b.total = b.total.wrapping_add(sum);
+            }
+            BalanceClass::VotingAuthority => {
+                b.voting_authority = b.voting_authority.wrapping_add(sum);
+            }
+            BalanceClass::UnminedRegularPublished => {
+                if min_conf == 0 {
+                    b.spendable = b.spendable.wrapping_add(sum);
+                } else {
+                    b.unconfirmed = b.unconfirmed.wrapping_add(sum);
+                }
+                b.total = b.total.wrapping_add(sum);
+            }
+            BalanceClass::UnminedRegularUnpublished => {
+                b.unconfirmed = b.unconfirmed.wrapping_add(sum);
+                b.total = b.total.wrapping_add(sum);
+            }
+            BalanceClass::UnminedCoinbasePublished => {
+                if min_conf == 0 {
+                    b.spendable = b.spendable.wrapping_add(sum);
+                }
+                b.total = b.total.wrapping_add(sum);
+            }
+            BalanceClass::UnminedCoinbaseUnpublished | BalanceClass::UnminedTicketChange => {
+                b.total = b.total.wrapping_add(sum);
+            }
+            BalanceClass::UnminedStakeGen => {
+                b.immature_stake_generation = b.immature_stake_generation.wrapping_add(sum);
+                b.total = b.total.wrapping_add(sum);
+            }
+            // Go counts an unmined treasury-generated output in no
+            // category, but its account appears.
+            BalanceClass::UnminedTreasuryGen => {}
+            BalanceClass::Locked => {
+                b.locked_by_tickets = b.locked_by_tickets.wrapping_add(sum);
+                b.total = b.total.wrapping_add(sum);
+            }
+        }
+        Ok(())
+    }
+
     /// `AccountBalances`: the balances at `min_conf` confirmations of every
     /// account with an output counted (an unspent output or unmined credit
     /// no unmined transaction spends), in account order (Go returns a map),
@@ -118,80 +201,8 @@ impl TxStore {
                     ..Balances::default()
                 });
             }
-            let sum = row.sum;
-            // The mined outputs above a height are immature, or not yet
-            // confirmed: confirmed(minConf, h, tip) holds for h at most
-            // tip + 1 - minConf; a coinbase, vote or revocation output is
-            // mature for h at most tip - CoinbaseMaturity, ticket change
-            // for h at most tip - SStxChangeMaturity.
-            let recent = |r: &mut _, threshold: i64| Self::sum_above(r, account, class, threshold);
             let mut b = out.last().copied().unwrap_or_default();
-            match class {
-                BalanceClass::MinedRegular => {
-                    let unconfirmed = if min_conf <= 0 {
-                        0
-                    } else {
-                        recent(r, tip.wrapping_add(1).wrapping_sub(i64::from(min_conf)))?
-                    };
-                    b.spendable = b.spendable.wrapping_add(sum.wrapping_sub(unconfirmed));
-                    b.total = b.total.wrapping_add(sum);
-                }
-                BalanceClass::MinedCoinbase => {
-                    let immature = recent(r, tip.wrapping_sub(i64::from(self.coinbase_maturity)))?;
-                    b.spendable = b.spendable.wrapping_add(sum.wrapping_sub(immature));
-                    b.immature_coinbase_rewards =
-                        b.immature_coinbase_rewards.wrapping_add(immature);
-                    b.total = b.total.wrapping_add(sum);
-                }
-                BalanceClass::MinedStakeGen => {
-                    let immature = recent(r, tip.wrapping_sub(i64::from(self.coinbase_maturity)))?;
-                    b.spendable = b.spendable.wrapping_add(sum.wrapping_sub(immature));
-                    b.immature_stake_generation =
-                        b.immature_stake_generation.wrapping_add(immature);
-                    b.total = b.total.wrapping_add(sum);
-                }
-                BalanceClass::MinedTicketChange => {
-                    let immature =
-                        recent(r, tip.wrapping_sub(i64::from(self.sstx_change_maturity)))?;
-                    b.spendable = b.spendable.wrapping_add(sum.wrapping_sub(immature));
-                    b.total = b.total.wrapping_add(sum);
-                }
-                BalanceClass::VotingAuthority => {
-                    b.voting_authority = b.voting_authority.wrapping_add(sum);
-                }
-                BalanceClass::UnminedRegularPublished => {
-                    if min_conf == 0 {
-                        b.spendable = b.spendable.wrapping_add(sum);
-                    } else {
-                        b.unconfirmed = b.unconfirmed.wrapping_add(sum);
-                    }
-                    b.total = b.total.wrapping_add(sum);
-                }
-                BalanceClass::UnminedRegularUnpublished => {
-                    b.unconfirmed = b.unconfirmed.wrapping_add(sum);
-                    b.total = b.total.wrapping_add(sum);
-                }
-                BalanceClass::UnminedCoinbasePublished => {
-                    if min_conf == 0 {
-                        b.spendable = b.spendable.wrapping_add(sum);
-                    }
-                    b.total = b.total.wrapping_add(sum);
-                }
-                BalanceClass::UnminedCoinbaseUnpublished | BalanceClass::UnminedTicketChange => {
-                    b.total = b.total.wrapping_add(sum);
-                }
-                BalanceClass::UnminedStakeGen => {
-                    b.immature_stake_generation = b.immature_stake_generation.wrapping_add(sum);
-                    b.total = b.total.wrapping_add(sum);
-                }
-                // Go counts an unmined treasury-generated output in no
-                // category, but its account appears.
-                BalanceClass::UnminedTreasuryGen => {}
-                BalanceClass::Locked => {
-                    b.locked_by_tickets = b.locked_by_tickets.wrapping_add(sum);
-                    b.total = b.total.wrapping_add(sum);
-                }
-            }
+            self.apply_balance_class(r, tip, min_conf, class, row.sum, &mut b)?;
             if let Some(last) = out.last_mut() {
                 *last = b;
             }
@@ -200,7 +211,8 @@ impl TxStore {
     }
 
     /// `AccountBalance`: [`TxStore::account_balances`] of `account`, zero
-    /// balances when it has no output counted.
+    /// balances when it has no output counted, reading only `account`'s
+    /// bounded slice of `balances` (`<= 13` rows, `O(1)` in account count).
     ///
     /// # Errors
     ///
@@ -211,14 +223,97 @@ impl TxStore {
         min_conf: i32,
         account: u32,
     ) -> Result<Balances, AnyError> {
-        Ok(self
-            .account_balances(r, min_conf)?
-            .into_iter()
-            .find(|b| b.account == account)
-            .unwrap_or(Balances {
-                account,
-                ..Balances::default()
-            }))
+        let (_, tip) = self.main_chain_tip(r)?;
+        let tip = i64::from(tip);
+        let lo = BalanceKey {
+            account,
+            class: BalanceClass::MinedRegular,
+        };
+        let hi = BalanceKey {
+            account,
+            class: BalanceClass::Locked,
+        };
+        let rows = r
+            .rows::<BalanceSums>(
+                Bound::Included(&lo),
+                Bound::Included(&hi),
+                false,
+                usize::MAX,
+            )
+            .map_err(store_err)?;
+        let mut b = Balances {
+            account,
+            ..Balances::default()
+        };
+        for (BalanceKey { class, .. }, row) in rows {
+            self.apply_balance_class(r, tip, min_conf, class, row.sum, &mut b)?;
+        }
+        Ok(b)
+    }
+
+    /// Fast `O(A + |UnminedCredits|)` helper for `Wallet::accounts`: returns
+    /// per-account mined unspent sums from `balances` plus any published
+    /// unmined credits not spent by an unmined transaction, or `Ok(None)` when
+    /// multisig rows or duplicate mined/unmined outpoints require the full
+    /// `unspent_outputs` script-extraction fallback.
+    pub fn fast_accounts_unspent_summary(
+        &self,
+        r: &mut (impl TxRead + ?Sized),
+    ) -> Result<Option<FastAccountsUnspentSummary>, AnyError> {
+        if !r
+            .keys::<MultisigOuts>(Bound::Unbounded, Bound::Unbounded, false, 1)
+            .map_err(store_err)?
+            .is_empty()
+        {
+            return Ok(None);
+        }
+
+        let rows = r
+            .rows::<BalanceSums>(Bound::Unbounded, Bound::Unbounded, false, usize::MAX)
+            .map_err(store_err)?;
+        let mut mined_by_acct: Vec<(u32, i64)> = Vec::new();
+        for (BalanceKey { account, class }, row) in rows {
+            if matches!(
+                class,
+                BalanceClass::MinedRegular
+                    | BalanceClass::MinedCoinbase
+                    | BalanceClass::MinedStakeGen
+                    | BalanceClass::MinedTicketChange
+                    | BalanceClass::VotingAuthority
+            ) {
+                if let Some(last) = mined_by_acct.last_mut().filter(|(a, _)| *a == account) {
+                    last.1 = last.1.wrapping_add(row.sum);
+                } else {
+                    mined_by_acct.push((account, row.sum));
+                }
+            }
+        }
+
+        let urows = r
+            .rows::<UnminedCredits>(Bound::Unbounded, Bound::Unbounded, false, usize::MAX)
+            .map_err(store_err)?;
+        let mut published_unmined = Vec::new();
+        for (op, m) in urows {
+            if r.contains::<Unspent>(&op).map_err(store_err)? {
+                return Ok(None);
+            }
+            if r.contains::<UnminedInputs>(&op).map_err(store_err)? {
+                continue;
+            }
+            // `VotingAuthority` merges mined and unmined tickets in `balances`;
+            // subtract unmined ticket outputs from `mined_by_acct` so they are
+            // accounted for solely through `published_unmined` below.
+            if m.class == BalanceClass::VotingAuthority
+                && let Some(entry) = mined_by_acct.iter_mut().find(|(a, _)| *a == m.account)
+            {
+                entry.1 = entry.1.wrapping_sub(m.amount);
+            }
+            if !r.contains::<Unpublished>(&op.hash).map_err(store_err)? {
+                published_unmined.push(unmined_credit_for_accounts(r, &op, &m)?);
+            }
+        }
+
+        Ok(Some((mined_by_acct, published_unmined)))
     }
 
     /// `UnspentTickets`: the tickets of the ticket set whose output 0 is an

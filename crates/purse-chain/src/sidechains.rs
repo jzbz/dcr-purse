@@ -222,10 +222,12 @@ impl SidechainRootedTree {
         }
 
         let remaining_tips: Vec<Hash> = self.tips.iter().copied().collect();
-        let mut by_root: BTreeMap<Hash, SidechainRootedTree> = BTreeMap::new();
+        // Pass 1: discover each surviving subtree root and the non-root nodes
+        // reachable from `remaining_tips` before mutating `self.children`.
+        let mut root_paths: BTreeMap<Hash, (Vec<Hash>, Vec<Hash>)> = BTreeMap::new();
+        let mut claimed: BTreeSet<Hash> = BTreeSet::new();
 
         for tip_hash in remaining_tips {
-            // Walk up to the highest ancestor still present in `self.children`.
             let mut root_hash = tip_hash;
             while let Some(parent_hash) = self.children.get(&root_hash).and_then(|n| n.parent) {
                 if self.children.contains_key(&parent_hash) {
@@ -235,40 +237,59 @@ impl SidechainRootedTree {
                 }
             }
 
-            let nt = by_root.entry(root_hash).or_insert_with(|| {
-                let root_node = self
-                    .children
-                    .get(&root_hash)
-                    .expect("root_hash was found in self.children")
-                    .clone();
-                SidechainRootedTree::new(root_node)
-            });
+            let (descendants, tips_list) = root_paths.entry(root_hash).or_default();
+            if tip_hash != root_hash {
+                tips_list.push(tip_hash);
+            }
 
-            // Collect path from tip up to root, stopping at any node already
-            // attached to `nt`.
-            let mut side_chain: Vec<BlockNode> = Vec::new();
+            let mut path: Vec<Hash> = Vec::new();
             let mut cur_hash = tip_hash;
-            while cur_hash != root_hash {
-                if nt.children.contains_key(&cur_hash) {
-                    break;
-                }
-                let node = self
-                    .children
-                    .get(&cur_hash)
-                    .expect("ancestor on path to root_hash is in self.children");
-                let parent_hash = node.parent;
-                side_chain.push(node.clone());
-                match parent_hash {
+            while cur_hash != root_hash && !claimed.contains(&cur_hash) {
+                claimed.insert(cur_hash);
+                path.push(cur_hash);
+                match self.children.get(&cur_hash).and_then(|n| n.parent) {
                     Some(p) => cur_hash = p,
                     None => break,
                 }
             }
-            for node in side_chain.into_iter().rev() {
-                nt.maybe_attach_node(node);
-            }
+            descendants.extend(path.into_iter().rev());
         }
 
-        by_root.into_values().collect()
+        // Pass 2: move nodes out of `self.children` without cloning `BlockNode`
+        // or recomputing 256-bit `calc_work` divisions on every descendant.
+        let mut out = Vec::with_capacity(root_paths.len());
+        for (root_hash, (descendants, tips_list)) in root_paths {
+            let Some(root_node) = self.children.remove(&root_hash) else {
+                continue;
+            };
+            let old_root_work = root_node.work_sum.clone();
+            let mut nt = SidechainRootedTree::new(root_node);
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "BigInt subtraction cannot overflow"
+            )]
+            let work_delta = old_root_work - &nt.root.work_sum;
+
+            for desc_hash in descendants {
+                if let Some(mut node) = self.children.remove(&desc_hash) {
+                    #[allow(
+                        clippy::arithmetic_side_effects,
+                        reason = "BigInt subtraction cannot overflow"
+                    )]
+                    {
+                        node.work_sum -= &work_delta;
+                    }
+                    node.invalid = node.invalid || nt.root.invalid;
+                    nt.children.insert(desc_hash, node);
+                }
+            }
+            for tip_hash in tips_list {
+                nt.tips.insert(tip_hash);
+            }
+            out.push(nt);
+        }
+
+        out
     }
 
     /// Return the best valid chain in this tree (root to best tip, ascending

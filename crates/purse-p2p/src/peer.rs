@@ -279,7 +279,10 @@ fn default_direct_dial(ctx: &Ctx, addr: &str) -> io::Result<TcpStream> {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "canceled"));
         }
         match TcpStream::connect_timeout(&sa, DIAL_TIMEOUT) {
-            Ok(s) => return Ok(s),
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                return Ok(s);
+            }
             Err(e) => last_err = Some(e),
         }
     }
@@ -500,6 +503,7 @@ impl LocalPeer {
         let (dial_ctx, _dial_cancel) = ctx.with_cancel();
         let stream = dial_fn(&dial_ctx, addr)
             .map_err(|e| err_op(op_addr.clone(), Kind::Io, e.to_string()))?;
+        let _ = stream.set_nodelay(true);
 
         if let Some(na_ref) = &na {
             self.addr_book.connected(na_ref);
@@ -2946,4 +2950,23 @@ fn now_unix_secs() -> i64 {
 fn random_u64() -> u64 {
     let mut prng = Prng::new().unwrap_or_else(|_| Prng::from_seed([0x42; 32]));
     prng.uint64()
+}
+
+#[cfg(test)]
+mod nodelay_tests {
+    use std::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn default_direct_dial_sets_tcp_nodelay() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let stream =
+            default_direct_dial(&Ctx::background(), &addr.to_string()).expect("direct dial");
+        assert!(
+            stream.nodelay().expect("nodelay query"),
+            "outbound P2P sockets must enable TCP_NODELAY"
+        );
+    }
 }

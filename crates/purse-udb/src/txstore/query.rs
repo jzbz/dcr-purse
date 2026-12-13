@@ -385,6 +385,21 @@ impl TxStore {
         end: i32,
         mut f: impl FnMut(&[TxDetails]) -> Result<bool, AnyError>,
     ) -> Result<(), AnyError> {
+        self.range_transactions_with(r, begin, end, |_r, details| f(details))
+    }
+
+    /// Streaming variant of [`TxStore::range_transactions`] that lends the
+    /// active read handle `&mut R` to `f`, allowing callers (`GetTransactions`,
+    /// `ListTransactions`, `GetTickets`, etc.) to perform auxiliary point reads
+    /// and stop early (`Ok(true)`) without pre-buffering the entire transaction
+    /// history into memory.
+    pub fn range_transactions_with<R: TxRead + ?Sized>(
+        &self,
+        r: &mut R,
+        begin: i32,
+        end: i32,
+        mut f: impl FnMut(&mut R, &[TxDetails]) -> Result<bool, AnyError>,
+    ) -> Result<(), AnyError> {
         let mut added_unmined = false;
         if begin < 0 {
             if self.range_unmined(r, &mut f)? {
@@ -437,12 +452,12 @@ impl TxStore {
 
     /// Calls `f` with the details of the records `txs` of the main-chain
     /// block at `h`, met in reverse position order when `rev`.
-    fn block_details(
-        r: &mut (impl TxRead + ?Sized),
+    fn block_details<R: TxRead + ?Sized>(
+        r: &mut R,
         h: u32,
         mut txs: Vec<Hash32>,
         rev: bool,
-        f: &mut impl FnMut(&[TxDetails]) -> Result<bool, AnyError>,
+        f: &mut impl FnMut(&mut R, &[TxDetails]) -> Result<bool, AnyError>,
     ) -> Result<bool, AnyError> {
         if rev {
             txs.reverse();
@@ -479,15 +494,15 @@ impl TxStore {
                 debits,
             });
         }
-        f(&details)
+        f(r, &details)
     }
 
     /// `rangeUnminedTransactions`: every unmined record in key order, in
     /// one call, when there is one.
-    fn range_unmined(
+    fn range_unmined<R: TxRead + ?Sized>(
         &self,
-        r: &mut (impl TxRead + ?Sized),
-        f: &mut impl FnMut(&[TxDetails]) -> Result<bool, AnyError>,
+        r: &mut R,
+        f: &mut impl FnMut(&mut R, &[TxDetails]) -> Result<bool, AnyError>,
     ) -> Result<bool, AnyError> {
         let rows = r
             .rows::<TxUnmined>(Bound::Unbounded, Bound::Unbounded, false, usize::MAX)
@@ -499,7 +514,7 @@ impl TxStore {
         for (hash, row) in rows {
             details.push(unmined_details(r, &hash, &row)?);
         }
-        f(&details)
+        f(r, &details)
     }
 
     /// `RangeBlocks`: calls `f` with each main-chain block from `begin` to

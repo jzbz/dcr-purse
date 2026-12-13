@@ -20,10 +20,11 @@
 //!    23-byte P2SH → 3 SipHash words) once per batch into 4-wide SoA blocks
 //!    for 4-way unrolled SipHash-2-4.
 //! 2. For filters with `N <= 128`, decodes the `N` Golomb-Rice values once
-//!    into a stack array with two 64-bit register pre-filter masks, avoiding
-//!    any heap allocation or `O(Q log Q)` sort and returning immediately on
-//!    the first hit.
-//! 3. Falls back to `FilterV2::matches_any` for filters with `N > 128` or
+//!    into a 1 KiB stack array with two 512-bit bloom masks; for `129 <= N <= 1024`
+//!    (covering virtually all mainnet blocks), decodes into an 8 KiB stack
+//!    array with two 1024-bit bloom masks, avoiding heap allocation and
+//!    `O(Q log Q)` sorting and returning immediately on the first hit.
+//! 3. Falls back to `FilterV2::matches_any` for filters with `N > 1024` or
 //!    non-`blockcf2` parameters.
 
 use std::collections::{HashMap, HashSet};
@@ -35,19 +36,23 @@ use dcroxide_gcs::{FilterV2, KEY_SIZE, blockcf2};
 
 use crate::rescan::MainChainFilter;
 
-/// Maximum `N` decoded into the stack buffer before falling back to
-/// `FilterV2::matches_any`.
-const MAX_DECODED_N: usize = 128;
+/// Fast tier-1 stack buffer ceiling (small discovery/rescan blocks).
+const SMALL_DECODED_N: usize = 128;
+
+/// Fast tier-2 stack buffer ceiling (covers mainnet blocks averaging ~160
+/// filter items as well as busy staking/StakeShuffle blocks) before falling
+/// back to `FilterV2::matches_any`.
+const MAX_DECODED_N: usize = 1024;
 
 const SIP_C0: u64 = 0x736f_6d65_7073_6575;
 const SIP_C1: u64 = 0x646f_7261_6e64_6f6d;
 const SIP_C2: u64 = 0x6c79_6765_6e65_7261;
 const SIP_C3: u64 = 0x7465_6462_7974_6573;
 
-/// Pre-parsed query script set for matching against many `FilterV2` filters.
-pub struct PreparedFilterScripts<'a> {
-    /// Original slice retained for fallback on large/non-blockcf2 filters.
-    raw: &'a [&'a [u8]],
+/// Lifetime-free SoA SipHash-2-4 word tables shared by borrowed and owned
+/// prepared script sets.
+#[derive(Clone, Default)]
+struct PreparedWords {
     /// 4-wide SoA blocks of 4-word SipHash inputs (scripts of length 24..=31,
     /// covering all 25-byte P2PKH scripts): `block[word_idx][lane]`.
     words4_soa: Vec<[[u64; 4]; 4]>,
@@ -58,19 +63,18 @@ pub struct PreparedFilterScripts<'a> {
     words3_soa: Vec<[[u64; 4]; 3]>,
     /// Remainder 3-word inputs (< 4).
     words3_tail: Vec<[u64; 3]>,
-    /// Any other non-empty scripts (`1..=15` or `>= 32` bytes).
-    other: Vec<&'a [u8]>,
 }
 
-impl<'a> PreparedFilterScripts<'a> {
-    /// Pre-parses `data` once for repeated matching across many block filters.
-    #[must_use]
-    pub fn new(data: &'a [&'a [u8]]) -> Self {
+impl PreparedWords {
+    fn from_iter<'a, I>(iter: I) -> (Self, Vec<(usize, &'a [u8])>)
+    where
+        I: IntoIterator<Item = (usize, &'a [u8])>,
+    {
         let mut w4_buf: Vec<[u64; 4]> = Vec::new();
         let mut w3_buf: Vec<[u64; 3]> = Vec::new();
-        let mut other: Vec<&'a [u8]> = Vec::new();
+        let mut other: Vec<(usize, &'a [u8])> = Vec::new();
 
-        for &s in data {
+        for (idx, s) in iter {
             let len = s.len();
             if len == 0 {
                 continue;
@@ -89,7 +93,7 @@ impl<'a> PreparedFilterScripts<'a> {
                     tail_word(len, &s[16..]),
                 ]);
             } else {
-                other.push(s);
+                other.push((idx, s));
             }
         }
 
@@ -116,12 +120,104 @@ impl<'a> PreparedFilterScripts<'a> {
         }
         let words3_tail = w3_rem.to_vec();
 
+        (
+            Self {
+                words4_soa,
+                words4_tail,
+                words3_soa,
+                words3_tail,
+            },
+            other,
+        )
+    }
+
+    #[inline]
+    fn is_words_empty(&self) -> bool {
+        self.words4_soa.is_empty()
+            && self.words4_tail.is_empty()
+            && self.words3_soa.is_empty()
+            && self.words3_tail.is_empty()
+    }
+
+    #[inline]
+    fn probe_words<F>(&self, k0: u64, k1: u64, modulus_nm: u64, mut check: F) -> bool
+    where
+        F: FnMut(u64) -> bool,
+    {
+        for block in &self.words4_soa {
+            let hs = siphash24_4x4(k0, k1, block);
+            for h in hs {
+                if check(fast_reduce(h, modulus_nm)) {
+                    return true;
+                }
+            }
+        }
+        for w in &self.words4_tail {
+            let h = siphash24_1x4(k0, k1, w);
+            if check(fast_reduce(h, modulus_nm)) {
+                return true;
+            }
+        }
+        for block in &self.words3_soa {
+            let hs = siphash24_4x3(k0, k1, block);
+            for h in hs {
+                if check(fast_reduce(h, modulus_nm)) {
+                    return true;
+                }
+            }
+        }
+        for w in &self.words3_tail {
+            let h = siphash24_1x3(k0, k1, w);
+            if check(fast_reduce(h, modulus_nm)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Decodes the canonical CompactSize varint prefix of `bytes` when it matches
+/// `n` (`1..=MAX_DECODED_N`), returning the remaining Golomb-Rice bitstream.
+#[inline]
+fn strip_canonical_varint_n(bytes: &[u8], n: usize) -> Option<&[u8]> {
+    if n < 0xfd {
+        if bytes.len() > 1 && usize::from(bytes[0]) == n {
+            Some(&bytes[1..])
+        } else {
+            None
+        }
+    } else if n <= 0xffff {
+        if bytes.len() > 3
+            && bytes[0] == 0xfd
+            && usize::from(u16::from_le_bytes([bytes[1], bytes[2]])) == n
+        {
+            Some(&bytes[3..])
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Pre-parsed query script set for matching against many `FilterV2` filters.
+pub struct PreparedFilterScripts<'a> {
+    /// Original slice retained for fallback on large/non-blockcf2 filters.
+    raw: &'a [&'a [u8]],
+    words: PreparedWords,
+    /// Any other non-empty scripts (`1..=15` or `>= 32` bytes).
+    other: Vec<&'a [u8]>,
+}
+
+impl<'a> PreparedFilterScripts<'a> {
+    /// Pre-parses `data` once for repeated matching across many block filters.
+    #[must_use]
+    pub fn new(data: &'a [&'a [u8]]) -> Self {
+        let (words, other_pairs) = PreparedWords::from_iter(data.iter().copied().enumerate());
+        let other = other_pairs.into_iter().map(|(_, s)| s).collect();
         Self {
             raw: data,
-            words4_soa,
-            words4_tail,
-            words3_soa,
-            words3_tail,
+            words,
             other,
         }
     }
@@ -129,11 +225,7 @@ impl<'a> PreparedFilterScripts<'a> {
     /// Returns `true` when there are no non-empty query scripts.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.words4_soa.is_empty()
-            && self.words4_tail.is_empty()
-            && self.words3_soa.is_empty()
-            && self.words3_tail.is_empty()
-            && self.other.is_empty()
+        self.words.is_words_empty() && self.other.is_empty()
     }
 
     /// Returns whether any prepared script matches `filter` under `key`.
@@ -146,87 +238,207 @@ impl<'a> PreparedFilterScripts<'a> {
             return false;
         }
         let n = filter.n() as usize;
-        let bytes = filter.bytes();
-        // Fast path handles blockcf2 filters with 1 <= N <= 128 whose leading
-        // varint is a single byte equal to N (all N < 253).
-        if filter.b() != blockcf2::B
-            || n > MAX_DECODED_N
-            || bytes.len() <= 1
-            || usize::from(bytes[0]) != n
+        if filter.b() == blockcf2::B
+            && n <= MAX_DECODED_N
+            && let Some(bitstream) = strip_canonical_varint_n(filter.bytes(), n)
         {
-            return filter.matches_any(key, self.raw);
-        }
-
-        let mut reader = FastBitReader::new(&bytes[1..]);
-        let mut vals = [0u64; MAX_DECODED_N];
-        let mut decoded = 0usize;
-        let mut val = 0u64;
-        let mut m0 = 0u64;
-        let mut m1 = 0u64;
-        let mut sorted = true;
-
-        while decoded < n {
-            let Some(q) = reader.read_unary() else {
-                break;
-            };
-            let Some(rem) = reader.read_19_bits() else {
-                break;
-            };
-            let delta = (q << blockcf2::B) | rem;
-            let next_val = val.wrapping_add(delta);
-            if decoded > 0 && next_val < val {
-                sorted = false;
+            if n <= SMALL_DECODED_N {
+                return matches_v2_small(
+                    &self.words,
+                    self.other.iter().copied(),
+                    n,
+                    bitstream,
+                    key,
+                );
             }
-            val = next_val;
-            vals[decoded] = val;
-            m0 |= 1u64 << (val & 63);
-            m1 |= 1u64 << ((val >> 6) & 63);
-            decoded = decoded.saturating_add(1);
+            return matches_v2_large(&self.words, self.other.iter().copied(), n, bitstream, key);
         }
-        if decoded == 0 {
+        filter.matches_any(key, self.raw)
+    }
+}
+
+/// Owned, `'static` counterpart to [`PreparedFilterScripts`] that can be cached
+/// inside `Arc` across rescan chunks and steady-state tip blocks without
+/// cloning or re-packing watched filter scripts.
+#[derive(Clone, Default)]
+pub struct OwnedPreparedFilterScripts {
+    raw: Vec<Vec<u8>>,
+    words: PreparedWords,
+    other_indices: Vec<usize>,
+}
+
+impl OwnedPreparedFilterScripts {
+    /// Pre-parses `scripts` once into an owned reusable matcher.
+    #[must_use]
+    pub fn new(scripts: &[Vec<u8>]) -> Self {
+        let raw: Vec<Vec<u8>> = scripts.iter().filter(|s| !s.is_empty()).cloned().collect();
+        let (words, other_pairs) =
+            PreparedWords::from_iter(raw.iter().map(Vec::as_slice).enumerate());
+        let other_indices = other_pairs.into_iter().map(|(idx, _)| idx).collect();
+        Self {
+            raw,
+            words,
+            other_indices,
+        }
+    }
+
+    /// Returns `true` when there are no non-empty query scripts.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.words.is_words_empty() && self.other_indices.is_empty()
+    }
+
+    /// Returns the number of non-empty scripts prepared in this matcher.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.raw.len()
+    }
+
+    /// Returns whether any prepared script matches `filter` under `key`.
+    #[must_use]
+    pub fn matches_v2(&self, filter: &FilterV2, key: [u8; KEY_SIZE]) -> bool {
+        if self.is_empty() || filter.n() == 0 {
             return false;
         }
-        let fvals = &vals[..decoded];
-        let modulus_nm = (n as u64).wrapping_mul(blockcf2::M);
-        let k0 = read_le_u64(&key[0..8]);
-        let k1 = read_le_u64(&key[8..16]);
-
-        for block in &self.words4_soa {
-            let hs = siphash24_4x4(k0, k1, block);
-            for h in hs {
-                if check_term(fast_reduce(h, modulus_nm), m0, m1, fvals, sorted) {
-                    return true;
-                }
+        let n = filter.n() as usize;
+        if filter.b() == blockcf2::B
+            && n <= MAX_DECODED_N
+            && let Some(bitstream) = strip_canonical_varint_n(filter.bytes(), n)
+        {
+            let other_iter = self
+                .other_indices
+                .iter()
+                .map(|&idx| self.raw[idx].as_slice());
+            if n <= SMALL_DECODED_N {
+                return matches_v2_small(&self.words, other_iter, n, bitstream, key);
             }
+            return matches_v2_large(&self.words, other_iter, n, bitstream, key);
         }
-        for w in &self.words4_tail {
-            let h = siphash24_1x4(k0, k1, w);
-            if check_term(fast_reduce(h, modulus_nm), m0, m1, fvals, sorted) {
-                return true;
-            }
-        }
-        for block in &self.words3_soa {
-            let hs = siphash24_4x3(k0, k1, block);
-            for h in hs {
-                if check_term(fast_reduce(h, modulus_nm), m0, m1, fvals, sorted) {
-                    return true;
-                }
-            }
-        }
-        for w in &self.words3_tail {
-            let h = siphash24_1x3(k0, k1, w);
-            if check_term(fast_reduce(h, modulus_nm), m0, m1, fvals, sorted) {
-                return true;
-            }
-        }
-        for &s in &self.other {
-            let h = siphash24_bytes(k0, k1, s);
-            if check_term(fast_reduce(h, modulus_nm), m0, m1, fvals, sorted) {
-                return true;
-            }
-        }
-        false
+        let refs: Vec<&[u8]> = self.raw.iter().map(Vec::as_slice).collect();
+        filter.matches_any(key, &refs)
     }
+}
+
+#[inline]
+fn matches_v2_small<'a, I>(
+    words: &PreparedWords,
+    other: I,
+    n: usize,
+    bitstream: &[u8],
+    key: [u8; KEY_SIZE],
+) -> bool
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut reader = FastBitReader::new(bitstream);
+    let mut vals = [0u64; SMALL_DECODED_N];
+    let mut decoded = 0usize;
+    let mut val = 0u64;
+    let mut m0 = [0u64; 8];
+    let mut m1 = [0u64; 8];
+    let mut sorted = true;
+
+    while decoded < n {
+        let Some(q) = reader.read_unary() else {
+            break;
+        };
+        let Some(rem) = reader.read_19_bits() else {
+            break;
+        };
+        let delta = (q << blockcf2::B) | rem;
+        let next_val = val.wrapping_add(delta);
+        if decoded > 0 && next_val < val {
+            sorted = false;
+        }
+        val = next_val;
+        vals[decoded] = val;
+        let b0 = (val as usize) & 511;
+        let b1 = ((val >> 9) as usize) & 511;
+        m0[b0 >> 6] |= 1u64 << (b0 & 63);
+        m1[b1 >> 6] |= 1u64 << (b1 & 63);
+        decoded = decoded.saturating_add(1);
+    }
+    if decoded == 0 {
+        return false;
+    }
+    let fvals = &vals[..decoded];
+    let modulus_nm = (n as u64).wrapping_mul(blockcf2::M);
+    let k0 = read_le_u64(&key[0..8]);
+    let k1 = read_le_u64(&key[8..16]);
+
+    if words.probe_words(k0, k1, modulus_nm, |term| {
+        check_term_512(term, &m0, &m1, fvals, sorted)
+    }) {
+        return true;
+    }
+    for s in other {
+        let h = siphash24_bytes(k0, k1, s);
+        if check_term_512(fast_reduce(h, modulus_nm), &m0, &m1, fvals, sorted) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline(never)]
+fn matches_v2_large<'a, I>(
+    words: &PreparedWords,
+    other: I,
+    n: usize,
+    bitstream: &[u8],
+    key: [u8; KEY_SIZE],
+) -> bool
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut reader = FastBitReader::new(bitstream);
+    let mut vals = [0u64; MAX_DECODED_N];
+    let mut decoded = 0usize;
+    let mut val = 0u64;
+    let mut m0 = [0u64; 16];
+    let mut m1 = [0u64; 16];
+    let mut sorted = true;
+
+    while decoded < n {
+        let Some(q) = reader.read_unary() else {
+            break;
+        };
+        let Some(rem) = reader.read_19_bits() else {
+            break;
+        };
+        let delta = (q << blockcf2::B) | rem;
+        let next_val = val.wrapping_add(delta);
+        if decoded > 0 && next_val < val {
+            sorted = false;
+        }
+        val = next_val;
+        vals[decoded] = val;
+        let b0 = (val as usize) & 1023;
+        let b1 = ((val >> 10) as usize) & 1023;
+        m0[b0 >> 6] |= 1u64 << (b0 & 63);
+        m1[b1 >> 6] |= 1u64 << (b1 & 63);
+        decoded = decoded.saturating_add(1);
+    }
+    if decoded == 0 {
+        return false;
+    }
+    let fvals = &vals[..decoded];
+    let modulus_nm = (n as u64).wrapping_mul(blockcf2::M);
+    let k0 = read_le_u64(&key[0..8]);
+    let k1 = read_le_u64(&key[8..16]);
+
+    if words.probe_words(k0, k1, modulus_nm, |term| {
+        check_term_1024(term, &m0, &m1, fvals, sorted)
+    }) {
+        return true;
+    }
+    for s in other {
+        let h = siphash24_bytes(k0, k1, s);
+        if check_term_1024(fast_reduce(h, modulus_nm), &m0, &m1, fvals, sorted) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Matches a slice of `MainChainFilter`s against `data_refs` in parallel
@@ -326,8 +538,24 @@ fn fast_reduce(x: u64, n: u64) -> u64 {
 }
 
 #[inline(always)]
-fn check_term(term: u64, m0: u64, m1: u64, fvals: &[u64], sorted: bool) -> bool {
-    if ((m0 >> (term & 63)) & (m1 >> ((term >> 6) & 63)) & 1) == 0 {
+fn check_term_512(term: u64, m0: &[u64; 8], m1: &[u64; 8], fvals: &[u64], sorted: bool) -> bool {
+    let b0 = (term as usize) & 511;
+    let b1 = ((term >> 9) as usize) & 511;
+    if ((m0[b0 >> 6] >> (b0 & 63)) & (m1[b1 >> 6] >> (b1 & 63)) & 1) == 0 {
+        return false;
+    }
+    if fvals.len() <= 16 || !sorted {
+        fvals.contains(&term)
+    } else {
+        fvals.binary_search(&term).is_ok()
+    }
+}
+
+#[inline(always)]
+fn check_term_1024(term: u64, m0: &[u64; 16], m1: &[u64; 16], fvals: &[u64], sorted: bool) -> bool {
+    let b0 = (term as usize) & 1023;
+    let b1 = ((term >> 10) as usize) & 1023;
+    if ((m0[b0 >> 6] >> (b0 & 63)) & (m1[b1 >> 6] >> (b1 & 63)) & 1) == 0 {
         return false;
     }
     if fvals.len() <= 16 || !sorted {
@@ -616,9 +844,12 @@ mod tests {
     fn fast_matches_v2_equals_dcroxide_gcs_across_randomized_inputs() {
         let mut rng = Lcg(0x0123_4567_89ab_cdef);
 
-        // Cover empty, small, medium, boundary (16, 64, 128), and fallback (>128) N,
+        // Cover empty, small, tier-1 boundary (128), CompactSize 1->3 byte
+        // boundary (252, 253), tier-2 boundary (1024), and fallback (>1024) N,
         // across all script length classes (0, 1..=15, 16..=23, 24..=31, >=32).
-        let n_cases = [0usize, 1, 2, 7, 8, 16, 17, 63, 64, 127, 128, 129, 200];
+        let n_cases = [
+            0usize, 1, 2, 7, 8, 16, 17, 63, 64, 127, 128, 129, 200, 252, 253, 512, 1024, 1025,
+        ];
         let q_cases = [0usize, 1, 3, 4, 5, 17, 64];
 
         for &n in &n_cases {
@@ -661,10 +892,17 @@ mod tests {
                     }
                     let q_refs: Vec<&[u8]> = queries.iter().map(Vec::as_slice).collect();
                     let prepared = PreparedFilterScripts::new(&q_refs);
+                    let owned = OwnedPreparedFilterScripts::new(&queries);
+                    let expected = filter.matches_any(key, &q_refs);
                     assert_eq!(
                         prepared.matches_v2(&filter, key),
-                        filter.matches_any(key, &q_refs),
+                        expected,
                         "miss mismatch for n={n} q={q} trial={trial}"
+                    );
+                    assert_eq!(
+                        owned.matches_v2(&filter, key),
+                        expected,
+                        "owned miss mismatch for n={n} q={q} trial={trial}"
                     );
 
                     // 2. Inject an actual member at a deterministic position.
@@ -674,9 +912,14 @@ mod tests {
                         queries[pos] = entries[hit_idx].clone();
                         let q_refs: Vec<&[u8]> = queries.iter().map(Vec::as_slice).collect();
                         let prepared = PreparedFilterScripts::new(&q_refs);
+                        let owned = OwnedPreparedFilterScripts::new(&queries);
                         assert!(
                             prepared.matches_v2(&filter, key),
                             "missed injected member for n={n} q={q} trial={trial}"
+                        );
+                        assert!(
+                            owned.matches_v2(&filter, key),
+                            "owned missed injected member for n={n} q={q} trial={trial}"
                         );
                         assert_eq!(
                             prepared.matches_v2(&filter, key),

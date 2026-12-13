@@ -418,12 +418,15 @@ impl Kx {
         let mut preimage = Zeroizing::new(vec![0u8; total_len]);
         preimage[..sid_len].copy_from_slice(sid);
 
-        for i in 0..mcount {
-            let mut m = 0usize;
-            for (peer_usize, &peer_mcount) in mcounts.iter().enumerate() {
+        // Precompute each peer's 32-byte pairwise PQ+ECDH shared key once
+        // instead of repeating `sntrup4591761::decapsulate` + `ecdh_shared_key`
+        // `mcount` times when mixing multiple outputs in one session.
+        let mut peer_shared_keys: Vec<Option<Zeroizing<[u8; 32]>>> = Vec::with_capacity(peer_count);
+        if mcount > 0 {
+            for peer_usize in 0..peer_count {
                 let peer = peer_usize as u32;
                 if peer == k.my_index && mcount == 1 {
-                    m = m.saturating_add(1);
+                    peer_shared_keys.push(None);
                     continue;
                 }
 
@@ -448,8 +451,20 @@ impl Kx {
                         *dst ^= src;
                     }
                 }
+                peer_shared_keys.push(Some(shared_key));
+            }
+        }
 
-                preimage[sid_len..key_end].copy_from_slice(&*shared_key);
+        for i in 0..mcount {
+            let mut m = 0usize;
+            for (peer_usize, &peer_mcount) in mcounts.iter().enumerate() {
+                let peer = peer_usize as u32;
+                let Some(shared_key) = &peer_shared_keys[peer_usize] else {
+                    m = m.saturating_add(1);
+                    continue;
+                };
+
+                preimage[sid_len..key_end].copy_from_slice(&**shared_key);
 
                 for j in 0..peer_mcount {
                     if k.my_index == peer && j == i {

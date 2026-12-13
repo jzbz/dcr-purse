@@ -331,31 +331,77 @@ impl Wallet {
             } else {
                 end
             };
-            let mut addr_scripts: Vec<Vec<u8>> = Vec::new();
-            let mut addr_script_accts: HashMap<Vec<u8>, u32> = HashMap::new();
+            if begin >= capped_end {
+                return Ok(None);
+            }
+            let accts: Vec<u32> = (begin..capped_end).collect();
+            let params = self.chain_params();
+            let workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .min(accts.len());
 
-            for acct in begin..capped_end {
-                if let Some(err) = ctx.err() {
-                    return Err(err);
+            let mut per_acct: Vec<Result<Vec<Address>, AnyError>> = Vec::with_capacity(accts.len());
+            if workers <= 1 || accts.len() < 4 {
+                for &acct in &accts {
+                    if let Some(err) = ctx.err() {
+                        return Err(err);
+                    }
+                    per_acct.push(derive_account_gap_addrs(
+                        coin_type_xpriv,
+                        acct,
+                        gap_limit,
+                        params,
+                    ));
                 }
-                let mut xpriv = coin_type_xpriv
-                    .child(HARDENED_KEY_START.wrapping_add(acct))
-                    .map_err(AnyError::foreign)?;
-                let xpub = xpriv.neuter();
-                let branches = derive_branches(&xpub).map_err(AnyError::foreign);
-                xpriv.zero();
-                let (ext_key, int_key) = branches?;
+            } else {
+                let chunk_size = accts.len().div_ceil(workers);
+                let chunks: Vec<&[u32]> = accts.chunks(chunk_size).collect();
+                let results: Vec<Mutex<Vec<DerivedAddrs>>> =
+                    (0..chunks.len()).map(|_| Mutex::new(Vec::new())).collect();
+                let next_idx = AtomicUsize::new(0);
+                let work = || {
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(&chunk) = chunks.get(idx) else {
+                            break;
+                        };
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for &acct in chunk {
+                            if let Some(err) = ctx.err() {
+                                local.push(Err(err));
+                                break;
+                            }
+                            local.push(derive_account_gap_addrs(
+                                coin_type_xpriv,
+                                acct,
+                                gap_limit,
+                                params,
+                            ));
+                        }
+                        *results[idx].lock().unwrap_or_else(PoisonError::into_inner) = local;
+                    }
+                };
+                std::thread::scope(|scope| {
+                    for _ in 1..workers.min(chunks.len()) {
+                        let _ = std::thread::Builder::new()
+                            .name("wallet-cf-accts".into())
+                            .spawn_scoped(scope, work);
+                    }
+                    work();
+                });
+                for slot in results {
+                    per_acct.extend(slot.into_inner().unwrap_or_else(PoisonError::into_inner));
+                }
+            }
 
-                let ext_addrs = derive_child_addresses(&ext_key, 0, gap_limit, self.chain_params())
-                    .map_err(AnyError::foreign)?;
-                for a in ext_addrs {
-                    let (_, script) = a.payment_script();
-                    addr_script_accts.insert(script.clone(), acct);
-                    addr_scripts.push(script);
-                }
-                let int_addrs = derive_child_addresses(&int_key, 0, gap_limit, self.chain_params())
-                    .map_err(AnyError::foreign)?;
-                for a in int_addrs {
+            let cap = accts
+                .len()
+                .saturating_mul(usize::try_from(gap_limit).unwrap_or(0).saturating_mul(2));
+            let mut addr_scripts: Vec<Vec<u8>> = Vec::with_capacity(cap);
+            let mut addr_script_accts: HashMap<Vec<u8>, u32> = HashMap::with_capacity(cap);
+            for (acct, addrs_res) in accts.into_iter().zip(per_acct) {
+                for a in addrs_res? {
                     let (_, script) = a.payment_script();
                     addr_script_accts.insert(script.clone(), acct);
                     addr_scripts.push(script);
@@ -866,18 +912,15 @@ impl Wallet {
                 .unwrap_or(1)
                 .clamp(1, 32);
 
-            let mut data: Vec<Vec<u8>> = Vec::new();
             let mut chains: Vec<BranchProbeChain> = Vec::with_capacity(active_branches);
+            let mut tasks: Vec<(usize, u32, u32, u32)> = Vec::new();
 
             for (usage_idx, u) in finder.usage.iter().enumerate() {
-                let mut build_chain = |branch_pub: &ExtendedKey,
-                                       branch: u32,
-                                       lo: u32,
-                                       hi: u32|
-                 -> Result<(), AnyError> {
+                let mut plan_chain = |branch: u32, lo: u32, hi: u32| {
                     if lo > hi || hi >= segments {
-                        return Ok(());
+                        return;
                     }
+                    let chain_idx = chains.len();
                     let mut steps = Vec::new();
                     let mut cur_hi = hi;
                     for _ in 0..max_chain_steps {
@@ -886,15 +929,8 @@ impl Wallet {
                         }
                         let mid = lo.saturating_add(cur_hi.saturating_sub(lo) / 2);
                         let begin = mid.saturating_mul(gap);
-                        let addrs =
-                            derive_child_addresses(branch_pub, begin, gap, self.chain_params())
-                                .map_err(AnyError::foreign)?;
-                        let start_off = data.len();
-                        for addr in addrs {
-                            let (_, scr) = addr.payment_script();
-                            data.push(scr);
-                        }
-                        steps.push((mid, begin, start_off, data.len().saturating_sub(start_off)));
+                        tasks.push((chain_idx, usage_idx as u32, branch, begin));
+                        steps.push((mid, begin, 0, 0));
                         if mid == 0 || mid == lo {
                             break;
                         }
@@ -907,11 +943,100 @@ impl Wallet {
                             steps,
                         });
                     }
-                    Ok(())
                 };
 
-                build_chain(&u.ext_key, EXTERNAL_BRANCH, u.ext_lo, u.ext_hi)?;
-                build_chain(&u.int_key, INTERNAL_BRANCH, u.int_lo, u.int_hi)?;
+                plan_chain(EXTERNAL_BRANCH, u.ext_lo, u.ext_hi);
+                plan_chain(INTERNAL_BRANCH, u.int_lo, u.int_hi);
+            }
+
+            if tasks.is_empty() {
+                return Ok(());
+            }
+
+            let params = self.chain_params();
+            let usage_ref = &finder.usage;
+            let workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .min(tasks.len());
+            let mut derived_per_task: Vec<DerivedAddrs> = Vec::with_capacity(tasks.len());
+            if workers <= 1 || tasks.len() < 4 {
+                for &(_, usage_u32, branch, begin) in &tasks {
+                    let u = &usage_ref[usage_u32 as usize];
+                    let branch_pub = if branch == EXTERNAL_BRANCH {
+                        &u.ext_key
+                    } else {
+                        &u.int_key
+                    };
+                    derived_per_task.push(
+                        derive_child_addresses(branch_pub, begin, gap, params)
+                            .map_err(AnyError::foreign),
+                    );
+                }
+            } else {
+                let chunk_size = tasks.len().div_ceil(workers);
+                let chunks: Vec<&[(usize, u32, u32, u32)]> = tasks.chunks(chunk_size).collect();
+                let results: Vec<Mutex<Vec<DerivedAddrs>>> =
+                    (0..chunks.len()).map(|_| Mutex::new(Vec::new())).collect();
+                let next_idx = AtomicUsize::new(0);
+                let work = || {
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(&chunk) = chunks.get(idx) else {
+                            break;
+                        };
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for &(_, usage_u32, branch, begin) in chunk {
+                            if let Some(err) = ctx.err() {
+                                local.push(Err(err));
+                                break;
+                            }
+                            let u = &usage_ref[usage_u32 as usize];
+                            let branch_pub = if branch == EXTERNAL_BRANCH {
+                                &u.ext_key
+                            } else {
+                                &u.int_key
+                            };
+                            local.push(
+                                derive_child_addresses(branch_pub, begin, gap, params)
+                                    .map_err(AnyError::foreign),
+                            );
+                        }
+                        *results[idx].lock().unwrap_or_else(PoisonError::into_inner) = local;
+                    }
+                };
+                std::thread::scope(|scope| {
+                    for _ in 1..workers.min(chunks.len()) {
+                        let _ = std::thread::Builder::new()
+                            .name("wallet-cf-addrs".into())
+                            .spawn_scoped(scope, work);
+                    }
+                    work();
+                });
+                for slot in results {
+                    derived_per_task
+                        .extend(slot.into_inner().unwrap_or_else(PoisonError::into_inner));
+                }
+            }
+
+            let mut data: Vec<Vec<u8>> = Vec::with_capacity(
+                tasks
+                    .len()
+                    .saturating_mul(usize::try_from(gap).unwrap_or(0)),
+            );
+            let mut step_cursors = vec![0usize; chains.len()];
+            for ((chain_idx, _, _, _), res) in tasks.into_iter().zip(derived_per_task) {
+                let addrs = res?;
+                let start_off = data.len();
+                for addr in addrs {
+                    let (_, scr) = addr.payment_script();
+                    data.push(scr);
+                }
+                let step_idx = step_cursors[chain_idx];
+                step_cursors[chain_idx] = step_idx.saturating_add(1);
+                let step = &mut chains[chain_idx].steps[step_idx];
+                step.2 = start_off;
+                step.3 = data.len().saturating_sub(start_off);
             }
 
             if data.is_empty() {
@@ -1129,35 +1254,36 @@ impl Wallet {
         find_res.map_err(wrap(OP))?;
 
         // 3. Persist discovered addresses + gap_limit buffer in 256-child chunks
-        //    and update last_used / cursor without moving cursors backwards.
-        for (i, u) in finder.usage.iter().enumerate() {
-            let acct = u.account;
-            let (prev_ext, prev_int) = prior_last_used[i];
+        //    and update last_used / cursor in ONE durable write transaction
+        //    (avoiding 3+ fsyncs per account while preserving 256-child
+        //    cancellation checks and QK-0255 lock ordering).
+        self.store()
+            .update(|dbtx| -> Result<(), AnyError> {
+                let mut prop_updates: Vec<(u32, u32, u32)> = Vec::with_capacity(finder.usage.len());
+                for (i, u) in finder.usage.iter().enumerate() {
+                    let acct = u.account;
+                    let (prev_ext, prev_int) = prior_last_used[i];
 
-            sync_branch_chunks(
-                ctx,
-                self,
-                acct,
-                EXTERNAL_BRANCH,
-                prev_ext,
-                u.ext_last_used.wrapping_add(gap_limit),
-            )
-            .map_err(wrap(OP))?;
+                    sync_branch_chunks_in_tx(
+                        ctx,
+                        self,
+                        dbtx,
+                        acct,
+                        EXTERNAL_BRANCH,
+                        prev_ext,
+                        u.ext_last_used.wrapping_add(gap_limit),
+                    )?;
 
-            sync_branch_chunks(
-                ctx,
-                self,
-                acct,
-                INTERNAL_BRANCH,
-                prev_int,
-                u.int_last_used.wrapping_add(gap_limit),
-            )
-            .map_err(wrap(OP))?;
+                    sync_branch_chunks_in_tx(
+                        ctx,
+                        self,
+                        dbtx,
+                        acct,
+                        INTERNAL_BRANCH,
+                        prev_int,
+                        u.int_last_used.wrapping_add(gap_limit),
+                    )?;
 
-            // Lock order (QK-0255): store write transaction BEFORE
-            // address_buffers mutex.
-            self.store()
-                .update(|dbtx| -> Result<(), AnyError> {
                     if u.ext_last_used < HARDENED_KEY_START {
                         self.manager().mark_used_child_index(
                             dbtx,
@@ -1175,22 +1301,25 @@ impl Wallet {
                         )?;
                     }
                     let props = self.manager().account_properties(dbtx, acct)?;
+                    prop_updates.push((
+                        acct,
+                        props.last_used_external_index,
+                        props.last_used_internal_index,
+                    ));
+                }
 
-                    let mut bufs = self.buffers();
+                // Lock order (QK-0255): store write transaction BEFORE
+                // address_buffers mutex.
+                let mut bufs = self.buffers();
+                for (acct, last_ext, last_int) in prop_updates {
                     if let Some(acct_data) = bufs.get_mut(&acct) {
-                        advance_buffer_after_discovery(
-                            &mut acct_data.ext.state,
-                            props.last_used_external_index,
-                        );
-                        advance_buffer_after_discovery(
-                            &mut acct_data.int.state,
-                            props.last_used_internal_index,
-                        );
+                        advance_buffer_after_discovery(&mut acct_data.ext.state, last_ext);
+                        advance_buffer_after_discovery(&mut acct_data.int.state, last_int);
                     }
-                    Ok(())
-                })
-                .map_err(wrap(OP))?;
-        }
+                }
+                Ok(())
+            })
+            .map_err(wrap(OP))?;
 
         // 4. Legacy -> SLIP0044 automatic coin type upgrade when unused.
         if !coin_type_known || is_slip0044_coin_type {
@@ -1261,9 +1390,10 @@ fn match_uncached_filters_into(
 
 /// Go's chunked `SyncAccountToAddrIndex` loop (`wallet/discovery.go:854-891`)
 /// preserving Go's exact `uint32` wrapping arithmetic when `start == u32::MAX`.
-fn sync_branch_chunks(
+fn sync_branch_chunks_in_tx(
     ctx: &Ctx,
     w: &Wallet,
+    dbtx: &mut purse_store::WriteTx<'_>,
     acct: u32,
     branch: u32,
     start: u32,
@@ -1276,10 +1406,8 @@ fn sync_branch_chunks(
         }
         let next = j.wrapping_add(SYNC_ADDR_CHUNK);
         let to = next.min(max_idx);
-        w.store().update(|dbtx| -> Result<(), AnyError> {
-            w.manager()
-                .sync_account_to_addr_index(dbtx, acct, to, branch)
-        })?;
+        w.manager()
+            .sync_account_to_addr_index(dbtx, acct, to, branch)?;
         if to == max_idx {
             break;
         }

@@ -23,7 +23,10 @@ use dcroxide_wire::{
     BlockHeader, InvType, InvVect, MAX_CFILTERS_V2_PER_BATCH, Message, MsgBlock, MsgNotFound,
     MsgTx, ServiceFlag,
 };
-use purse_chain::{BlockNode, SidechainForest, bad_checkpoint, cfilter_v2_header_commitment};
+use purse_chain::{
+    BlockNode, SidechainForest, bad_checkpoint, cfilter_v2_header_commitment,
+    shipped_header_anchors,
+};
 use purse_ctx::{CANCELED, Cancel, Ctx};
 use purse_errors::{AnyError, Error, Kind, Op};
 use purse_logging::SubsystemLogger;
@@ -122,6 +125,13 @@ pub struct SyncerConfig {
     /// ADR-0014 `S10`: require tip agreement across >= 2 peers when >= 2 peers
     /// are connected before declaring initial header sync finished.
     pub require_tip_agreement: bool,
+    /// ADR-0014 `S11`: enable p95+ tail-latency straggler hedging on `getcfsv2`
+    /// batches (capped at <= 5% extra requests; default: `true`).
+    pub enable_s11_hedging: bool,
+    /// ADR-0014 `S8`: optional override for `(height, hash)` header locator
+    /// anchor hints (`None` uses `purse_chain::shipped_header_anchors` for
+    /// `MainNet` and `TestNet3`).
+    pub header_anchors_override: Option<Vec<(u32, Hash)>>,
     /// Optional scale factor for persistent/candidate reconnect backoff (default: 1).
     /// Tests can set a small cap to exercise reconnect paths rapidly.
     pub max_backoff_override: Option<Duration>,
@@ -140,6 +150,8 @@ impl Default for SyncerConfig {
             discovery_block_cache_max_bytes: DEFAULT_DISCOVERY_CACHE_MAX_BYTES,
             header_pipeline_depth: DEFAULT_HEADER_PIPELINE_DEPTH,
             require_tip_agreement: true,
+            enable_s11_hedging: true,
+            header_anchors_override: None,
             max_backoff_override: None,
         }
     }
@@ -167,10 +179,26 @@ struct RemotesState {
     remotes: HashMap<String, PeerEntry>,
 }
 
-/// Protected in-memory transaction filter state (`spv/sync.go:96-99`).
+/// Protected in-memory transaction filter state (`spv/sync.go:96-99`), plus a
+/// lazily built, reusable `Arc<OwnedPreparedFilterScripts>` invalidated only
+/// when watched scripts change.
 pub(crate) struct FilterState {
     pub(crate) rescan_filter: RescanFilter,
     pub(crate) filter_data: Vec<Vec<u8>>,
+    pub(crate) prepared: Option<Arc<purse_wallet::OwnedPreparedFilterScripts>>,
+}
+
+impl FilterState {
+    pub(crate) fn prepared_scripts(&mut self) -> Arc<purse_wallet::OwnedPreparedFilterScripts> {
+        if let Some(p) = &self.prepared {
+            return Arc::clone(p);
+        }
+        let built = Arc::new(purse_wallet::OwnedPreparedFilterScripts::new(
+            &self.filter_data,
+        ));
+        self.prepared = Some(Arc::clone(&built));
+        built
+    }
 }
 
 /// Bounded FIFO block cache for ADR-0014 `R8` (reuses discovery's blocks during
@@ -229,7 +257,39 @@ impl DiscoveryBlockCache {
     }
 }
 
-type CFilterPeerLease = (Arc<RemotePeer>, Arc<AtomicU32>);
+pub(crate) struct CFilterPeerLease {
+    pub(crate) rp: Arc<RemotePeer>,
+    pub(crate) in_flight_cf: Arc<AtomicU32>,
+    pub(crate) ewma_latency_ns: Arc<AtomicU64>,
+    pub(crate) cv: Arc<Condvar>,
+}
+
+impl Drop for CFilterPeerLease {
+    fn drop(&mut self) {
+        self.in_flight_cf.fetch_sub(1, Ordering::AcqRel);
+        self.cv.notify_all();
+    }
+}
+
+pub(crate) struct HeaderPeerGuard<'a> {
+    set: &'a Mutex<HashSet<u64>>,
+    cv: &'a Condvar,
+    peer_id: u64,
+}
+
+impl Drop for HeaderPeerGuard<'_> {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.peer_id);
+        self.cv.notify_all();
+    }
+}
+
+/// Maximum total headers buffered ahead of Stream 0 across all `S8` parallel
+/// anchor prefetch streams (`600_000 * ~180 B` ≈ 108 MiB upper bound).
+const S8_MAX_BUFFERED_HEADERS: usize = 600_000;
 
 /// Single-use SPV synchronizer mirroring Go's `spv.Syncer` (`spv/sync.go:55-106`)
 /// and implementing [`NetworkBackend`].
@@ -254,11 +314,15 @@ pub struct Syncer {
     /// allow every peer in the initial connect burst to raise
     /// `initial_sync_target_height` before freezing against mid-sync tip creep.
     run_started_at: Mutex<Option<Instant>>,
-    /// Peer ID currently serving an in-flight `getheaders` (`S6`).
-    active_header_peer: AtomicU64,
+    /// Peer IDs currently serving an in-flight `getheaders` (`S6` & `S8`).
+    active_header_peers: Mutex<HashSet<u64>>,
+    /// ADR-0014 `S11` request & hedge counters (enforcing `<= 5%` extra requests).
+    pub(crate) cf_requests_total: AtomicU64,
+    pub(crate) cf_hedges_total: AtomicU64,
+    pub(crate) cf_hedges_inflight: AtomicU32,
 
     remotes_mu: Mutex<RemotesState>,
-    remotes_cv: Condvar,
+    pub(crate) remotes_cv: Arc<Condvar>,
     backoffs: Mutex<HashMap<String, BackoffState>>,
 
     sidechains: Mutex<SidechainForest>,
@@ -318,17 +382,21 @@ impl Syncer {
             initial_sync_finished: AtomicBool::new(false),
             initial_sync_target_height: AtomicI32::new(0),
             run_started_at: Mutex::new(None),
-            active_header_peer: AtomicU64::new(0),
+            active_header_peers: Mutex::new(HashSet::new()),
+            cf_requests_total: AtomicU64::new(0),
+            cf_hedges_total: AtomicU64::new(0),
+            cf_hedges_inflight: AtomicU32::new(0),
             remotes_mu: Mutex::new(RemotesState {
                 connecting: HashSet::new(),
                 remotes: HashMap::new(),
             }),
-            remotes_cv: Condvar::new(),
+            remotes_cv: Arc::new(Condvar::new()),
             backoffs: Mutex::new(HashMap::new()),
             sidechains: Mutex::new(SidechainForest::new()),
             filter_state: Mutex::new(FilterState {
                 rescan_filter: RescanFilter::new(&[], &[]),
                 filter_data: Vec::new(),
+                prepared: None,
             }),
             seen_txs: LruCache::new(SEEN_LRU_LIMIT),
             seen_mix_msgs: LruCache::new(SEEN_LRU_LIMIT),
@@ -1265,12 +1333,114 @@ impl Syncer {
         }
     }
 
+    /// Acquires an exclusive `getheaders` lease on an eligible peer not
+    /// currently serving another `getheaders` request (`S6` & `S8`).
+    fn acquire_header_peer(
+        &self,
+        ctx: &Ctx,
+        min_height: i32,
+        wait_eligible: bool,
+        prefer_exclude_peer_id: Option<u64>,
+    ) -> Result<Option<(Arc<RemotePeer>, HeaderPeerGuard<'_>)>, AnyError> {
+        let mut st = self
+            .remotes_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(err) = ctx.err() {
+                return Err(err);
+            }
+            if st.remotes.is_empty() {
+                let (guard, _) = self
+                    .remotes_cv
+                    .wait_timeout(st, Duration::from_millis(50))
+                    .unwrap_or_else(PoisonError::into_inner);
+                st = guard;
+                continue;
+            }
+
+            let active_hdrs = self
+                .active_header_peers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut eligible: Vec<&PeerEntry> = st
+                .remotes
+                .values()
+                .filter(|e| {
+                    pick_for_get_headers(&e.rp, min_height) && !active_hdrs.contains(&e.rp.id())
+                })
+                .collect();
+
+            if eligible.is_empty() {
+                let any_hdr_matching = st
+                    .remotes
+                    .values()
+                    .any(|e| pick_for_get_headers(&e.rp, min_height));
+                drop(active_hdrs);
+                if !wait_eligible && !any_hdr_matching {
+                    return Ok(None);
+                }
+                let (guard, _) = self
+                    .remotes_cv
+                    .wait_timeout(st, Duration::from_millis(25))
+                    .unwrap_or_else(PoisonError::into_inner);
+                st = guard;
+                continue;
+            }
+
+            if let Some(excl) = prefer_exclude_peer_id
+                && eligible.len() > 1
+            {
+                let filtered: Vec<&PeerEntry> = eligible
+                    .iter()
+                    .copied()
+                    .filter(|e| e.rp.id() != excl)
+                    .collect();
+                if !filtered.is_empty() {
+                    eligible = filtered;
+                }
+            }
+
+            let chosen = Self::pick_s10(&eligible);
+            let pid = chosen.rp.id();
+            let rp = Arc::clone(&chosen.rp);
+            drop(active_hdrs);
+            self.active_header_peers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(pid);
+            return Ok(Some((
+                rp,
+                HeaderPeerGuard {
+                    set: &self.active_header_peers,
+                    cv: &self.remotes_cv,
+                    peer_id: pid,
+                },
+            )));
+        }
+    }
+
+    fn try_acquire_specific_header_peer(&self, peer_id: u64) -> Option<HeaderPeerGuard<'_>> {
+        let mut set = self
+            .active_header_peers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if set.insert(peer_id) {
+            Some(HeaderPeerGuard {
+                set: &self.active_header_peers,
+                cv: &self.remotes_cv,
+                peer_id,
+            })
+        } else {
+            None
+        }
+    }
+
     /// Acquires a cfilter slot on an eligible peer respecting ADR-0014 `S6`
-    /// (`in_flight_cf < max_cfilters_per_peer`, excluding `active_header_peer`
+    /// (`in_flight_cf < max_cfilters_per_peer`, excluding active header peers
     /// when another peer is eligible) and `S10` (latency-weighted + 20% random
-    /// exploration). Returns `(peer, in_flight_counter)` so the caller drops
-    /// the slot on completion.
-    fn acquire_cfilter_peer(
+    /// exploration).
+    pub(crate) fn acquire_cfilter_peer(
         &self,
         ctx: &Ctx,
         last_header_height: i32,
@@ -1291,7 +1461,6 @@ impl Syncer {
             if now >= deadline {
                 return Ok(None);
             }
-            let active_hdr = self.active_header_peer.load(Ordering::Acquire);
             let mut eligible: Vec<&PeerEntry> = st
                 .remotes
                 .values()
@@ -1313,16 +1482,22 @@ impl Syncer {
                 continue;
             }
 
-            // ADR-0014 S6: never send getcfsv2 to the active header peer while
+            // ADR-0014 S6: never send getcfsv2 to any active header peer while
             // another eligible peer has capacity.
-            if active_hdr != 0 && eligible.len() > 1 {
-                let non_hdr: Vec<&PeerEntry> = eligible
-                    .iter()
-                    .copied()
-                    .filter(|e| e.rp.id() != active_hdr)
-                    .collect();
-                if !non_hdr.is_empty() {
-                    eligible = non_hdr;
+            if eligible.len() > 1 {
+                let active_hdrs = self
+                    .active_header_peers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if !active_hdrs.is_empty() {
+                    let non_hdr: Vec<&PeerEntry> = eligible
+                        .iter()
+                        .copied()
+                        .filter(|e| !active_hdrs.contains(&e.rp.id()))
+                        .collect();
+                    if !non_hdr.is_empty() {
+                        eligible = non_hdr;
+                    }
                 }
             }
             if let Some(excl) = prefer_exclude
@@ -1340,11 +1515,230 @@ impl Syncer {
 
             let chosen = Self::pick_s10(&eligible);
             chosen.in_flight_cf.fetch_add(1, Ordering::AcqRel);
-            return Ok(Some((
-                Arc::clone(&chosen.rp),
-                Arc::clone(&chosen.in_flight_cf),
-            )));
+            return Ok(Some(CFilterPeerLease {
+                rp: Arc::clone(&chosen.rp),
+                in_flight_cf: Arc::clone(&chosen.in_flight_cf),
+                ewma_latency_ns: Arc::clone(&chosen.ewma_latency_ns),
+                cv: Arc::clone(&self.remotes_cv),
+            }));
         }
+    }
+
+    /// Computes the ADR-0014 `S11` tail-latency hedge threshold when at least 2
+    /// connected peers have EWMA RTT samples.
+    fn s11_hedge_delay(&self) -> Option<Duration> {
+        if !self.cfg.enable_s11_hedging {
+            return None;
+        }
+        let mut samples: Vec<u64> = {
+            let st = self
+                .remotes_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if st.remotes.len() < 2 {
+                return None;
+            }
+            st.remotes
+                .values()
+                .map(|e| e.ewma_latency_ns.load(Ordering::Relaxed))
+                .filter(|&ns| ns > 0)
+                .collect()
+        };
+        if samples.len() < 2 {
+            return None;
+        }
+        samples.sort_unstable();
+        let median_ns = samples[samples.len() / 2];
+        let max_ns = *samples.last().unwrap_or(&median_ns);
+        let thresh_ns = (max_ns.saturating_mul(2)).max(median_ns.saturating_mul(3));
+        Some(
+            Duration::from_nanos(thresh_ns)
+                .clamp(Duration::from_millis(120), Duration::from_secs(5)),
+        )
+    }
+
+    /// Executes a `getcfsv2` / `getcfilterv2` chunk with optional ADR-0014 `S11`
+    /// tail-latency hedging (`<= 5%` extra requests, background drain of the
+    /// slower peer so `spv_unexpected_disconnects == 0` and true RTT is sampled).
+    #[allow(clippy::too_many_arguments, reason = "shared S6/S10/S11/S13 helper")]
+    pub(crate) fn fetch_p2p_cfilters_hedged(
+        &self,
+        outer_ctx: &Ctx,
+        req_ctx: &Ctx,
+        lease1: CFilterPeerLease,
+        hashes: &[Hash],
+        contiguous: bool,
+        last_height: i32,
+        is_tail_chunk: bool,
+        op_name: &'static str,
+    ) -> Result<(Arc<RemotePeer>, Vec<purse_p2p::FilterProof>, Duration), AnyError> {
+        fn run_one(
+            c: &Ctx,
+            lease: CFilterPeerLease,
+            hashes: &[Hash],
+            contiguous: bool,
+            op_name: &'static str,
+        ) -> (
+            Arc<RemotePeer>,
+            Result<Vec<purse_p2p::FilterProof>, AnyError>,
+            Duration,
+        ) {
+            let t0 = Instant::now();
+            let res = if contiguous && hashes.len() > 1 && lease.rp.pver() >= PVER {
+                let first = hashes[0];
+                let last = hashes[hashes.len().saturating_sub(1)];
+                match lease.rp.batched_cfilters_v2(c, first, last) {
+                    Ok(fps) if fps.len() == hashes.len() => Ok(fps),
+                    Ok(fps) => {
+                        let msg = format!(
+                            "peer returned unexpected number of filters (got {}, want {})",
+                            fps.len(),
+                            hashes.len()
+                        );
+                        let err: AnyError = Error::from_parts(
+                            Op::from(op_name),
+                            Kind::Protocol,
+                            Some(AnyError::new(msg)),
+                        )
+                        .into();
+                        lease.rp.disconnect(Some(AnyError::new(err.to_string())));
+                        Err(err)
+                    }
+                    Err(err) => Err(err),
+                }
+            } else {
+                lease.rp.cfilters_v2(c, hashes)
+            };
+            let elapsed = t0.elapsed();
+            if res.is_ok() {
+                let sample_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX).max(1);
+                let prev = lease.ewma_latency_ns.load(Ordering::Relaxed);
+                let next = if prev == 0 {
+                    sample_ns
+                } else {
+                    prev.saturating_mul(3).saturating_add(sample_ns) / 4
+                };
+                lease.ewma_latency_ns.store(next.max(1), Ordering::Relaxed);
+            }
+            let rp = Arc::clone(&lease.rp);
+            drop(lease);
+            (rp, res, elapsed)
+        }
+
+        let total_reqs = self
+            .cf_requests_total
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        let cur_hedges = self.cf_hedges_total.load(Ordering::Relaxed);
+        let cur_inflight = u64::from(self.cf_hedges_inflight.load(Ordering::Relaxed));
+        let can_arm_hedge = is_tail_chunk
+            && cur_inflight < 4
+            && cur_hedges
+                .saturating_add(cur_inflight)
+                .saturating_add(1)
+                .saturating_mul(20)
+                <= total_reqs;
+
+        let Some(hedge_delay) = (if can_arm_hedge {
+            self.s11_hedge_delay()
+        } else {
+            None
+        }) else {
+            let (rp, res, elapsed) = run_one(req_ctx, lease1, hashes, contiguous, op_name);
+            return res.map(|fps| (rp, fps, elapsed));
+        };
+
+        // Arm S11 straggler race on this tail chunk. Use `outer_ctx` on detached
+        // workers so neither peer's wire reply is cancelled mid-flight if the
+        // other peer wins!
+        let rp1_id = lease1.rp.id();
+        let hashes_arc: Arc<[Hash]> = Arc::from(hashes);
+        let (tx, rx) = bounded::<(
+            Arc<RemotePeer>,
+            Result<Vec<purse_p2p::FilterProof>, AnyError>,
+            Duration,
+        )>(2);
+
+        let tx1 = tx.clone();
+        let c1 = outer_ctx.clone();
+        let h1 = Arc::clone(&hashes_arc);
+        if thread::Builder::new()
+            .name("spv-cf-h1".to_string())
+            .spawn(move || {
+                let out = run_one(&c1, lease1, &h1, contiguous, op_name);
+                let _ = tx1.send(out);
+            })
+            .is_err()
+        {
+            // `lease1` was dropped if spawn failed; return retryable error.
+            return Err(AnyError::new("hedge worker spawn refused"));
+        }
+
+        let req_done = req_ctx.done_rx().unwrap_or_else(never);
+        let first_wait = select! {
+            recv(rx) -> msg => {
+                let (rp, res, elapsed) = msg.map_err(|_| AnyError::new("hedge channel closed"))?;
+                return res.map(|fps| (rp, fps, elapsed));
+            }
+            recv(req_done) -> _ => {
+                return Err(req_ctx.err().unwrap_or_else(|| CANCELED.clone()));
+            }
+            recv(after(hedge_delay)) -> _ => None::<()>,
+        };
+        let _ = first_wait;
+
+        // Primary straggled past `hedge_delay`: try non-blockingly acquiring a
+        // second eligible peer `!= rp1_id` within the `<= 5%` budget.
+        let mut spawned_second = false;
+        let now = Instant::now();
+        if let Ok(Some(lease2)) = self.acquire_cfilter_peer(
+            outer_ctx,
+            last_height,
+            Some(rp1_id),
+            now.checked_add(Duration::from_millis(5)).unwrap_or(now),
+        ) {
+            if lease2.rp.id() != rp1_id {
+                self.cf_hedges_total.fetch_add(1, Ordering::Relaxed);
+                self.cf_hedges_inflight.fetch_add(1, Ordering::AcqRel);
+                let inflight_ref = &self.cf_hedges_inflight as *const AtomicU32 as usize;
+                let _ = inflight_ref;
+                let tx2 = tx;
+                let c2 = outer_ctx.clone();
+                let h2 = Arc::clone(&hashes_arc);
+                if thread::Builder::new()
+                    .name("spv-cf-h2".to_string())
+                    .spawn(move || {
+                        let out = run_one(&c2, lease2, &h2, contiguous, op_name);
+                        let _ = tx2.send(out);
+                    })
+                    .is_ok()
+                {
+                    spawned_second = true;
+                }
+                self.cf_hedges_inflight.fetch_sub(1, Ordering::AcqRel);
+            }
+        } else {
+            drop(tx);
+        }
+
+        // Wait for the first winning `Ok`, or return the error if all attempts fail.
+        let expected_replies = if spawned_second { 2usize } else { 1usize };
+        let mut last_err: Option<AnyError> = None;
+        for _ in 0..expected_replies {
+            select! {
+                recv(rx) -> msg => {
+                    match msg {
+                        Ok((rp, Ok(fps), elapsed)) => return Ok((rp, fps, elapsed)),
+                        Ok((_, Err(err), _)) => last_err = Some(err),
+                        Err(_) => break,
+                    }
+                }
+                recv(req_done) -> _ => {
+                    return Err(req_ctx.err().unwrap_or_else(|| CANCELED.clone()));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| AnyError::new("hedged cfilter fetch failed")))
     }
 
     /// ADR-0014 `S10` peer picker: 80% lowest EWMA latency (with unsampled
@@ -1589,218 +1983,519 @@ impl Syncer {
         inv_gen: &AtomicU64,
         out_tx: Sender<HeaderBatchMsg>,
     ) -> Result<(), AnyError> {
-        let mut likely_best_chain: Vec<BlockNode> = Vec::new();
-        let mut last_sent_tip: Option<Hash> = None;
-        let mut last_gen = inv_gen.load(Ordering::Acquire);
-        let mut agreed_tip_peers: HashSet<u64> = HashSet::new();
-        let mut last_failed_peer: Option<u64> = None;
+        struct AnchorPrefetchQueue {
+            /// Per-segment FIFO of `(serving_peer, raw_headers)` batches.
+            segments: Vec<VecDeque<(Arc<RemotePeer>, Vec<BlockHeader>)>>,
+            buffered_headers: usize,
+        }
 
-        loop {
-            if let Some(err) = ctx.err() {
-                return Err(err);
-            }
-            let cur_gen = inv_gen.load(Ordering::Acquire);
-            if cur_gen != last_gen {
-                last_gen = cur_gen;
-                likely_best_chain.clear();
-                last_sent_tip = None;
-                agreed_tip_peers.clear();
-            }
-
-            let tip_height = likely_best_chain
-                .last()
-                .and_then(|n| i32::try_from(n.header.height).ok())
-                .unwrap_or_else(|| self.wallet.main_chain_tip().1);
-
-            let rp_opt = self.wait_for_remote_excluding(
-                ctx,
-                |rp| pick_for_get_headers(rp, tip_height),
-                false,
-                last_failed_peer,
-            )?;
-
-            let Some(rp) = rp_opt else {
-                // If earlier batches are still in flight in Stage 2/3, wait for
-                // Stage 3 to attach them OR for an invalidation (e.g. cfilter
-                // watchdog / ChainSwitch error) BEFORE declaring header sync done!
-                let wallet_tip_h = self.wallet.main_chain_tip().1;
-                if wallet_tip_h < tip_height {
-                    if sleep_or_cancel(ctx, Duration::from_millis(15)) {
-                        return Err(ctx.err().unwrap_or_else(|| CANCELED.clone()));
+        impl AnchorPrefetchQueue {
+            fn try_pop_linked(
+                &mut self,
+                cur_height: u32,
+                cur_hash: Hash,
+            ) -> Option<(Arc<RemotePeer>, Vec<BlockHeader>)> {
+                let want_h = cur_height.checked_add(1)?;
+                for seg in &mut self.segments {
+                    if let Some((_, front_hdrs)) = seg.front()
+                        && let Some(first) = front_hdrs.first()
+                    {
+                        if first.height == want_h && first.prev_block == cur_hash {
+                            let pair = seg.pop_front()?;
+                            self.buffered_headers =
+                                self.buffered_headers.saturating_sub(pair.1.len());
+                            return Some(pair);
+                        }
+                        // Discard stale batches already behind Stream 0's height.
+                        if front_hdrs
+                            .last()
+                            .is_some_and(|last| last.height <= cur_height)
+                            && let Some(stale) = seg.pop_front()
+                        {
+                            self.buffered_headers =
+                                self.buffered_headers.saturating_sub(stale.1.len());
+                        }
                     }
-                    continue;
                 }
+                None
+            }
 
-                // No peer advertises unfetched headers above `tip_height` and
-                // all previous batches are committed.
-                // ADR-0014 S10: when >= 2 peers are connected, confirm at least
-                // 2 distinct peers have no headers above our tip (or agree on
-                // tip_height) before finishing.
-                if self.cfg.require_tip_agreement {
-                    let peers = self.snapshot_peers();
-                    if peers.len() >= 2 && agreed_tip_peers.len() < 2 {
-                        let mut extra_peer: Option<Arc<RemotePeer>> = None;
-                        for p in &peers {
-                            if !agreed_tip_peers.contains(&p.id()) {
-                                extra_peer = Some(Arc::clone(p));
+            fn purge_peer(&mut self, bad_peer_id: u64) {
+                for seg in &mut self.segments {
+                    if let Some(pos) = seg.iter().position(|(p, _)| p.id() == bad_peer_id) {
+                        // Drop from `pos` onward in this segment so continuity
+                        // is never broken; Stream 0 will fill any gap live.
+                        let removed = seg.split_off(pos);
+                        for (_, h) in removed {
+                            self.buffered_headers = self.buffered_headers.saturating_sub(h.len());
+                        }
+                    }
+                }
+            }
+
+            fn clear_all(&mut self) {
+                for seg in &mut self.segments {
+                    seg.clear();
+                }
+                self.buffered_headers = 0;
+            }
+        }
+
+        let net = self.wallet.chain_params().net;
+        let genesis_hash = self.wallet.chain_params().genesis_hash;
+        let initial_tip_h = u32::try_from(self.wallet.main_chain_tip().1.max(0)).unwrap_or(0);
+        let raw_anchors: Vec<(u32, Hash)> = match &self.cfg.header_anchors_override {
+            Some(custom) => custom.clone(),
+            None => shipped_header_anchors(net).to_vec(),
+        };
+        let active_anchors: Vec<(u32, Hash)> = raw_anchors
+            .into_iter()
+            .filter(|&(h, _)| h > initial_tip_h.saturating_add(2_000))
+            .collect();
+
+        let s8_queue = Mutex::new(AnchorPrefetchQueue {
+            segments: (0..active_anchors.len()).map(|_| VecDeque::new()).collect(),
+            buffered_headers: 0,
+        });
+        let s8_cv = Condvar::new();
+        let (s8_ctx, s8_cancel) = ctx.with_cancel();
+
+        thread::scope(|s8_scope| -> Result<(), AnyError> {
+            // Spawn ADR-0014 `S8` parallel anchor prefetch streams (`<= 7`
+            // workers). Each worker treats its anchor strictly as a locator
+            // hint; Stream 0 consumes a prefetched batch ONLY once its
+            // `prev_block` links to the genesis-validated chain and passes
+            // `process_fetched_headers`.
+            for (seg_idx, &(start_h, start_hash)) in active_anchors.iter().enumerate() {
+                if seg_idx >= 7 {
+                    break;
+                }
+                let stop_info = active_anchors.get(seg_idx.saturating_add(1)).copied();
+                let stop_h = stop_info.map_or(u32::MAX, |(h, _)| h);
+                let stop_hash = stop_info.map_or(Hash::ZERO, |(_, hash)| hash);
+                let wctx = s8_ctx.clone();
+                let q_ref = &s8_queue;
+                let cv_ref = &s8_cv;
+                let _ = thread::Builder::new()
+                    .name(format!("spv-s8-hdr{seg_idx}"))
+                    .spawn_scoped(s8_scope, move || {
+                        // Brief stagger so Stream 0 grabs the fastest peer first
+                        // and peers finish handshaking before anchor workers start.
+                        if sleep_or_cancel(
+                            &wctx,
+                            Duration::from_millis(
+                                20u64.saturating_mul((seg_idx as u64).saturating_add(1)),
+                            ),
+                        ) {
+                            return;
+                        }
+                        let mut cur_h = start_h;
+                        let mut cur_hash = start_hash;
+                        let mut excluded_peers: HashSet<u64> = HashSet::new();
+                        let mut last_failed: Option<u64> = None;
+
+                        while !wctx.is_done() && cur_h < stop_h {
+                            // Backpressure cap (`<= 600,000` buffered headers).
+                            {
+                                let mut q = q_ref.lock().unwrap_or_else(PoisonError::into_inner);
+                                while q.buffered_headers >= S8_MAX_BUFFERED_HEADERS
+                                    && !wctx.is_done()
+                                {
+                                    let (g, _) = cv_ref
+                                        .wait_timeout(q, Duration::from_millis(40))
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    q = g;
+                                }
+                            }
+                            if wctx.is_done() {
                                 break;
                             }
-                        }
-                        if let Some(check_peer) = extra_peer {
-                            let (locators, _) = self.wallet.block_locators(&likely_best_chain)?;
-                            self.active_header_peer
-                                .store(check_peer.id(), Ordering::Release);
-                            let hres = check_peer.headers(ctx, locators, Hash::ZERO);
-                            self.active_header_peer.store(0, Ordering::Release);
-                            match hres {
-                                Ok(hdrs) if hdrs.is_empty() => {
-                                    agreed_tip_peers.insert(check_peer.id());
-                                    continue;
+                            // Only run parallel anchor prefetch when >= 2 peers
+                            // are connected so we never starve Stream 0!
+                            if self.connected_peer_count() < 2 {
+                                if sleep_or_cancel(&wctx, Duration::from_millis(50)) {
+                                    break;
                                 }
-                                Ok(hdrs) => {
-                                    // Peer actually had newer headers! Process them normally.
-                                    agreed_tip_peers.clear();
-                                    if let Some(mut batch) = self.process_fetched_headers(
-                                        ctx,
-                                        &check_peer,
-                                        hdrs,
-                                        inv_gen,
-                                        last_gen,
-                                    )? {
-                                        likely_best_chain = batch.best_chain.clone();
-                                        let new_tip = batch.best_chain.last().map(|n| n.hash);
-                                        if let Some(prev_hash) = last_sent_tip
-                                            && let Some(idx) = batch
-                                                .best_chain
-                                                .iter()
-                                                .rposition(|n| n.hash == prev_hash)
-                                        {
-                                            batch.best_chain =
-                                                batch.best_chain.split_off(idx.saturating_add(1));
-                                        }
-                                        if !batch.best_chain.is_empty() {
-                                            if !send_with_invalidation(
-                                                ctx, inv_gen, last_gen, &out_tx, batch,
-                                            )? {
-                                                last_gen = inv_gen.load(Ordering::Acquire);
-                                                likely_best_chain.clear();
-                                                last_sent_tip = None;
-                                                continue;
-                                            }
+                                continue;
+                            }
+                            let min_peer_h = i32::try_from(cur_h).unwrap_or(i32::MAX);
+                            let Ok(Some((rp, hdr_guard))) =
+                                self.acquire_header_peer(&wctx, min_peer_h, false, last_failed)
+                            else {
+                                if sleep_or_cancel(&wctx, Duration::from_millis(50)) {
+                                    break;
+                                }
+                                continue;
+                            };
+                            if excluded_peers.contains(&rp.id()) {
+                                drop(hdr_guard);
+                                last_failed = Some(rp.id());
+                                if sleep_or_cancel(&wctx, Duration::from_millis(30)) {
+                                    break;
+                                }
+                                continue;
+                            }
+
+                            let t0 = Instant::now();
+                            let locators = vec![cur_hash, genesis_hash];
+                            let hres = rp.headers(&wctx, locators, stop_hash);
+                            drop(hdr_guard);
+
+                            let Ok(mut hdrs) = hres else {
+                                last_failed = Some(rp.id());
+                                continue;
+                            };
+                            self.record_peer_latency(rp.id(), t0.elapsed());
+                            if hdrs.is_empty() {
+                                break;
+                            }
+
+                            // Verify cryptographic link to `cur_hash` + ascending heights.
+                            if hdrs[0].prev_block != cur_hash
+                                || hdrs[0].height != cur_h.saturating_add(1)
+                            {
+                                // Peer does not have this anchor hint on its main
+                                // chain (fell back to genesis). Exclude peer from
+                                // this segment without disconnecting it.
+                                excluded_peers.insert(rp.id());
+                                last_failed = Some(rp.id());
+                                continue;
+                            }
+                            if hdrs.last().is_some_and(|h| h.height > stop_h) {
+                                hdrs.retain(|h| h.height <= stop_h);
+                            }
+                            if hdrs.is_empty() {
+                                break;
+                            }
+
+                            // Verify internal chain links within `hdrs`.
+                            let mut chain_ok = true;
+                            for pair in hdrs.windows(2) {
+                                if pair[1].height != pair[0].height.saturating_add(1)
+                                    || pair[1].prev_block != pair[0].block_hash()
+                                {
+                                    chain_ok = false;
+                                    break;
+                                }
+                            }
+                            if !chain_ok {
+                                excluded_peers.insert(rp.id());
+                                last_failed = Some(rp.id());
+                                continue;
+                            }
+
+                            let Some(&last_hdr) = hdrs.last() else {
+                                break;
+                            };
+                            cur_h = last_hdr.height;
+                            cur_hash = last_hdr.block_hash();
+                            last_failed = None;
+
+                            let mut q = q_ref.lock().unwrap_or_else(PoisonError::into_inner);
+                            q.buffered_headers = q.buffered_headers.saturating_add(hdrs.len());
+                            q.segments[seg_idx].push_back((rp, hdrs));
+                        }
+                    });
+            }
+
+            let res = (|| -> Result<(), AnyError> {
+                let mut likely_best_chain: Vec<BlockNode> = Vec::new();
+                let mut last_sent_tip: Option<Hash> = None;
+                let mut last_gen = inv_gen.load(Ordering::Acquire);
+                let mut agreed_tip_peers: HashSet<u64> = HashSet::new();
+                let mut last_failed_peer: Option<u64> = None;
+
+                loop {
+                    if let Some(err) = ctx.err() {
+                        return Err(err);
+                    }
+                    let cur_gen = inv_gen.load(Ordering::Acquire);
+                    if cur_gen != last_gen {
+                        last_gen = cur_gen;
+                        likely_best_chain.clear();
+                        last_sent_tip = None;
+                        agreed_tip_peers.clear();
+                        s8_queue
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clear_all();
+                        s8_cv.notify_all();
+                    }
+
+                    let (cur_tip_hash, tip_height) = if let Some(last) = likely_best_chain.last() {
+                        (
+                            last.hash,
+                            i32::try_from(last.header.height).unwrap_or(i32::MAX),
+                        )
+                    } else {
+                        self.wallet.main_chain_tip()
+                    };
+
+                    // ADR-0014 S8: if a prefetched segment batch links directly
+                    // to our genesis-validated tip (`cur_tip_hash`), drain and
+                    // validate it immediately without a network round-trip!
+                    if let Ok(cur_tip_u32) = u32::try_from(tip_height) {
+                        let prefetched = {
+                            let mut q = s8_queue.lock().unwrap_or_else(PoisonError::into_inner);
+                            let popped = q.try_pop_linked(cur_tip_u32, cur_tip_hash);
+                            if popped.is_some() {
+                                s8_cv.notify_all();
+                            }
+                            popped
+                        };
+                        if let Some((src_rp, hdrs)) = prefetched {
+                            agreed_tip_peers.clear();
+                            agreed_tip_peers.insert(src_rp.id());
+                            match self
+                                .process_fetched_headers(ctx, &src_rp, hdrs, inv_gen, last_gen)?
+                            {
+                                Some(mut batch) => {
+                                    if inv_gen.load(Ordering::Acquire) != last_gen {
+                                        last_gen = inv_gen.load(Ordering::Acquire);
+                                        likely_best_chain.clear();
+                                        last_sent_tip = None;
+                                        continue;
+                                    }
+                                    likely_best_chain = batch.best_chain.clone();
+                                    let new_tip = batch.best_chain.last().map(|n| n.hash);
+                                    if let Some(prev_hash) = last_sent_tip
+                                        && let Some(idx) = batch
+                                            .best_chain
+                                            .iter()
+                                            .rposition(|n| n.hash == prev_hash)
+                                    {
+                                        batch.best_chain =
+                                            batch.best_chain.split_off(idx.saturating_add(1));
+                                    }
+                                    if !batch.best_chain.is_empty() {
+                                        if !send_with_invalidation(
+                                            ctx, inv_gen, last_gen, &out_tx, batch,
+                                        )? {
+                                            last_gen = inv_gen.load(Ordering::Acquire);
+                                            likely_best_chain.clear();
+                                            last_sent_tip = None;
+                                        } else {
                                             last_sent_tip = new_tip;
                                         }
                                     }
-                                    continue;
                                 }
-                                Err(_) => {
-                                    agreed_tip_peers.insert(check_peer.id());
-                                    continue;
+                                None => {
+                                    // `src_rp` failed validation or generation changed:
+                                    // purge any remaining prefetched batches from `src_rp`.
+                                    s8_queue
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .purge_peer(src_rp.id());
+                                    s8_cv.notify_all();
+                                }
+                            }
+                            continue;
+                        }
+                    }
+
+                    let rp_lease_opt =
+                        self.acquire_header_peer(ctx, tip_height, false, last_failed_peer)?;
+
+                    let Some((rp, hdr_guard)) = rp_lease_opt else {
+                        let wallet_tip_h = self.wallet.main_chain_tip().1;
+                        if wallet_tip_h < tip_height {
+                            if sleep_or_cancel(ctx, Duration::from_millis(15)) {
+                                return Err(ctx.err().unwrap_or_else(|| CANCELED.clone()));
+                            }
+                            continue;
+                        }
+
+                        if self.cfg.require_tip_agreement {
+                            let peers = self.snapshot_peers();
+                            if peers.len() >= 2 && agreed_tip_peers.len() < 2 {
+                                let mut extra_peer: Option<Arc<RemotePeer>> = None;
+                                for p in &peers {
+                                    if !agreed_tip_peers.contains(&p.id()) {
+                                        extra_peer = Some(Arc::clone(p));
+                                        break;
+                                    }
+                                }
+                                if let Some(check_peer) = extra_peer {
+                                    let Some(check_guard) =
+                                        self.try_acquire_specific_header_peer(check_peer.id())
+                                    else {
+                                        if sleep_or_cancel(ctx, Duration::from_millis(15)) {
+                                            return Err(ctx
+                                                .err()
+                                                .unwrap_or_else(|| CANCELED.clone()));
+                                        }
+                                        continue;
+                                    };
+                                    let (locators, _) =
+                                        self.wallet.block_locators(&likely_best_chain)?;
+                                    let hres = check_peer.headers(ctx, locators, Hash::ZERO);
+                                    drop(check_guard);
+                                    match hres {
+                                        Ok(hdrs) if hdrs.is_empty() => {
+                                            agreed_tip_peers.insert(check_peer.id());
+                                            continue;
+                                        }
+                                        Ok(hdrs) => {
+                                            agreed_tip_peers.clear();
+                                            if let Some(mut batch) = self.process_fetched_headers(
+                                                ctx,
+                                                &check_peer,
+                                                hdrs,
+                                                inv_gen,
+                                                last_gen,
+                                            )? {
+                                                likely_best_chain = batch.best_chain.clone();
+                                                let new_tip =
+                                                    batch.best_chain.last().map(|n| n.hash);
+                                                if let Some(prev_hash) = last_sent_tip
+                                                    && let Some(idx) = batch
+                                                        .best_chain
+                                                        .iter()
+                                                        .rposition(|n| n.hash == prev_hash)
+                                                {
+                                                    batch.best_chain = batch
+                                                        .best_chain
+                                                        .split_off(idx.saturating_add(1));
+                                                }
+                                                if !batch.best_chain.is_empty() {
+                                                    if !send_with_invalidation(
+                                                        ctx, inv_gen, last_gen, &out_tx, batch,
+                                                    )? {
+                                                        last_gen = inv_gen.load(Ordering::Acquire);
+                                                        likely_best_chain.clear();
+                                                        last_sent_tip = None;
+                                                        continue;
+                                                    }
+                                                    last_sent_tip = new_tip;
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                        Err(_) => {
+                                            agreed_tip_peers.insert(check_peer.id());
+                                            continue;
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                }
 
-                let _ = out_tx.send(HeaderBatchMsg::done(last_gen));
-                return Ok(());
-            };
+                        let _ = out_tx.send(HeaderBatchMsg::done(last_gen));
+                        return Ok(());
+                    };
 
-            if let Some(l) = &self.log {
-                l.trace(&format!(
-                    "Attempting next batch of headers from {}",
-                    rp.remote_addr()
-                ));
-            }
-            let (locators, locator_height) = self.wallet.block_locators(&likely_best_chain)?;
-
-            let t0 = Instant::now();
-            self.active_header_peer.store(rp.id(), Ordering::Release);
-            let headers_res = rp.headers(ctx, locators, Hash::ZERO);
-            self.active_header_peer.store(0, Ordering::Release);
-
-            let headers = match headers_res {
-                Ok(h) => {
-                    self.record_peer_latency(rp.id(), t0.elapsed());
-                    last_failed_peer = None;
-                    h
-                }
-                Err(err) => {
-                    if let Some(cerr) = ctx.err() {
-                        return Err(cerr);
-                    }
-                    last_failed_peer = Some(rp.id());
-                    if let Some(l) = &self.log {
-                        l.debug(&format!(
-                            "Unable to fetch headers from {}: {err}",
-                            rp.remote_addr()
-                        ));
-                    }
-                    continue;
-                }
-            };
-
-            if headers.is_empty() {
-                if rp.last_height() < rp.initial_height() && locator_height < rp.initial_height() {
-                    let err: AnyError = Error::from_parts(
-                        Op::from("spv.getHeaders"),
-                        Kind::Protocol,
-                        Some(AnyError::new(
-                            "peer did not provide headers through advertised height",
-                        )),
-                    )
-                    .into();
-                    rp.disconnect(Some(err));
-                } else {
-                    agreed_tip_peers.insert(rp.id());
                     if let Some(l) = &self.log {
                         l.trace(&format!(
-                            "Skipping to next batch due to len(headers) == 0 from {}",
+                            "Attempting next batch of headers from {}",
                             rp.remote_addr()
                         ));
                     }
+                    let (locators, locator_height) =
+                        self.wallet.block_locators(&likely_best_chain)?;
+
+                    // Stop Stream 0 cleanly at the first anchor boundary if a
+                    // prefetched segment is already waiting at `anchor_h + 1`!
+                    let stop_at_anchor = u32::try_from(tip_height.max(0))
+                        .ok()
+                        .and_then(|cur_u32| {
+                            active_anchors
+                                .iter()
+                                .find(|&&(ah, _)| ah > cur_u32)
+                                .copied()
+                        })
+                        .map_or(Hash::ZERO, |(_, ahash)| ahash);
+
+                    let t0 = Instant::now();
+                    let headers_res = rp.headers(ctx, locators, stop_at_anchor);
+                    drop(hdr_guard);
+
+                    let headers = match headers_res {
+                        Ok(h) => {
+                            self.record_peer_latency(rp.id(), t0.elapsed());
+                            last_failed_peer = None;
+                            h
+                        }
+                        Err(err) => {
+                            if let Some(cerr) = ctx.err() {
+                                return Err(cerr);
+                            }
+                            last_failed_peer = Some(rp.id());
+                            if let Some(l) = &self.log {
+                                l.debug(&format!(
+                                    "Unable to fetch headers from {}: {err}",
+                                    rp.remote_addr()
+                                ));
+                            }
+                            continue;
+                        }
+                    };
+
+                    if headers.is_empty() {
+                        if rp.last_height() < rp.initial_height()
+                            && locator_height < rp.initial_height()
+                        {
+                            let err: AnyError = Error::from_parts(
+                                Op::from("spv.getHeaders"),
+                                Kind::Protocol,
+                                Some(AnyError::new(
+                                    "peer did not provide headers through advertised height",
+                                )),
+                            )
+                            .into();
+                            rp.disconnect(Some(err));
+                        } else {
+                            agreed_tip_peers.insert(rp.id());
+                            if let Some(l) = &self.log {
+                                l.trace(&format!(
+                                    "Skipping to next batch due to len(headers) == 0 from {}",
+                                    rp.remote_addr()
+                                ));
+                            }
+                        }
+                        continue;
+                    }
+
+                    agreed_tip_peers.clear();
+                    agreed_tip_peers.insert(rp.id());
+
+                    let Some(mut batch) =
+                        self.process_fetched_headers(ctx, &rp, headers, inv_gen, last_gen)?
+                    else {
+                        continue;
+                    };
+
+                    if inv_gen.load(Ordering::Acquire) != last_gen {
+                        last_gen = inv_gen.load(Ordering::Acquire);
+                        likely_best_chain.clear();
+                        last_sent_tip = None;
+                        continue;
+                    }
+
+                    likely_best_chain = batch.best_chain.clone();
+                    let new_tip = batch.best_chain.last().map(|n| n.hash);
+                    if let Some(prev_hash) = last_sent_tip
+                        && let Some(idx) =
+                            batch.best_chain.iter().rposition(|n| n.hash == prev_hash)
+                    {
+                        batch.best_chain = batch.best_chain.split_off(idx.saturating_add(1));
+                    }
+                    if batch.best_chain.is_empty() {
+                        continue;
+                    }
+                    if !send_with_invalidation(ctx, inv_gen, last_gen, &out_tx, batch)? {
+                        last_gen = inv_gen.load(Ordering::Acquire);
+                        likely_best_chain.clear();
+                        last_sent_tip = None;
+                    } else {
+                        last_sent_tip = new_tip;
+                    }
                 }
-                continue;
-            }
+            })();
 
-            // Fresh headers arrived -> reset tip-agreement set.
-            agreed_tip_peers.clear();
-            agreed_tip_peers.insert(rp.id());
-
-            let Some(mut batch) =
-                self.process_fetched_headers(ctx, &rp, headers, inv_gen, last_gen)?
-            else {
-                continue;
-            };
-
-            if inv_gen.load(Ordering::Acquire) != last_gen {
-                last_gen = inv_gen.load(Ordering::Acquire);
-                likely_best_chain.clear();
-                last_sent_tip = None;
-                continue;
-            }
-
-            // ADR-0014 S2/S5: advance likely_best_chain immediately so next
-            // `getheaders` pipelines ahead while Stage 2/3 process this batch,
-            // and trim already-pipelined prefix before sending to Stage 2 so
-            // cfilters are NEVER re-fetched across pipelined batches!
-            likely_best_chain = batch.best_chain.clone();
-            let new_tip = batch.best_chain.last().map(|n| n.hash);
-            if let Some(prev_hash) = last_sent_tip
-                && let Some(idx) = batch.best_chain.iter().rposition(|n| n.hash == prev_hash)
-            {
-                batch.best_chain = batch.best_chain.split_off(idx.saturating_add(1));
-            }
-            if batch.best_chain.is_empty() {
-                continue;
-            }
-            if !send_with_invalidation(ctx, inv_gen, last_gen, &out_tx, batch)? {
-                last_gen = inv_gen.load(Ordering::Acquire);
-                likely_best_chain.clear();
-                last_sent_tip = None;
-            } else {
-                last_sent_tip = new_tip;
-            }
-        }
+            s8_cancel.cancel();
+            s8_cv.notify_all();
+            res
+        })
     }
 
     fn process_fetched_headers(
@@ -1865,14 +2560,22 @@ impl Syncer {
             return Ok(None);
         }
 
+        // Batch all 2,000 `block_in_main_chain` checks into ONE `redb` read
+        // transaction OUTSIDE `self.sidechains.lock()`.
+        let node_hashes: Vec<Hash> = nodes.iter().map(|n| n.hash).collect();
+        let in_main_flags = self.wallet.blocks_in_main_chain(&node_hashes)?;
+
+        if inv_gen.load(Ordering::Acquire) != batch_gen {
+            return Ok(None);
+        }
+
         let (added, best_chain) = {
             let mut sc = self
                 .sidechains
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             let mut added = 0usize;
-            for node in nodes {
-                let (in_main, _) = self.wallet.block_in_main_chain(&node.hash)?;
+            for (node, in_main) in nodes.into_iter().zip(in_main_flags) {
                 if !in_main && sc.add_block_node(node) {
                     added = added.saturating_add(1);
                 }
@@ -1958,6 +2661,7 @@ impl Syncer {
                             let _ = job.ready_tx.send(Ok(()));
                             continue;
                         }
+                        let is_tail = job.remaining.load(Ordering::Acquire) <= 2;
                         let res = s.execute_cfilter_chunk(
                             &c,
                             &gen_ref,
@@ -1965,6 +2669,7 @@ impl Syncer {
                             &job.nodes,
                             job.last_height,
                             &job.slots,
+                            is_tail,
                         );
                         if res.is_err() {
                             let _ = job.ready_tx.send(res);
@@ -2187,6 +2892,7 @@ impl Syncer {
         asm_res
     }
 
+    #[allow(clippy::too_many_arguments, reason = "internal Stage 2 worker")]
     fn execute_cfilter_chunk(
         &self,
         ctx: &Ctx,
@@ -2195,6 +2901,7 @@ impl Syncer {
         nodes: &[(usize, Hash, BlockHeader)],
         last_height: i32,
         slots: &Mutex<Vec<Option<FilterV2>>>,
+        is_tail_chunk: bool,
     ) -> Result<(), AnyError> {
         if nodes.is_empty() {
             return Ok(());
@@ -2203,6 +2910,7 @@ impl Syncer {
             .checked_add(self.cfg.cfilter_watchdog)
             .unwrap_or_else(Instant::now);
         let net = self.wallet.chain_params().net;
+        let hashes: Vec<Hash> = nodes.iter().map(|(_, h, _)| *h).collect();
         let mut last_failed_peer: Option<u64> = None;
 
         while !ctx.is_done() {
@@ -2210,31 +2918,10 @@ impl Syncer {
                 return Ok(());
             }
 
-            // Acquire a cfilter peer slot directly under the watchdog deadline
-            // (zero per-chunk thread spawning!).
-            let (rp, counter) = match self.acquire_cfilter_peer(
-                ctx,
-                last_height,
-                last_failed_peer,
-                watchdog_deadline,
-            )? {
-                Some(pair) => pair,
-                None => return self.trigger_cfilter_watchdog(nodes),
-            };
-
-            struct InFlightGuard<'a> {
-                counter: Arc<AtomicU32>,
-                cv: &'a Condvar,
-            }
-            impl Drop for InFlightGuard<'_> {
-                fn drop(&mut self) {
-                    self.counter.fetch_sub(1, Ordering::AcqRel);
-                    self.cv.notify_all();
-                }
-            }
-            let _flight_guard = InFlightGuard {
-                counter,
-                cv: &self.remotes_cv,
+            let Some(lease) =
+                self.acquire_cfilter_peer(ctx, last_height, last_failed_peer, watchdog_deadline)?
+            else {
+                return self.trigger_cfilter_watchdog(nodes);
             };
 
             let remaining = watchdog_deadline.saturating_duration_since(Instant::now());
@@ -2242,13 +2929,10 @@ impl Syncer {
                 return self.trigger_cfilter_watchdog(nodes);
             }
 
-            // Enforce `watchdog_deadline` on the in-flight RPC whenever the
-            // remaining budget is shorter than `rp.stall_timeout()` (short
-            // watchdogs in tests or the final retry of a production watchdog).
-            // When `remaining >= rp.stall_timeout()`, the peer's own stall
-            // timer already fires before `watchdog_deadline`, avoiding any
-            // per-chunk timer thread on the fast path.
-            let (req_ctx, watchdog_guard) = if remaining < rp.stall_timeout() {
+            let peer_stall = lease.rp.stall_timeout();
+            let primary_id = lease.rp.id();
+            let primary_addr = lease.rp.remote_addr().to_string();
+            let (req_ctx, watchdog_guard) = if remaining < peer_stall {
                 let (child_ctx, child_cancel) = ctx.with_cancel();
                 let (done_tx, done_rx) = bounded::<()>(1);
                 let timer_handle = thread::Builder::new()
@@ -2267,33 +2951,17 @@ impl Syncer {
                 (ctx.clone(), None)
             };
 
-            let t0 = Instant::now();
-            let fetch_res = if rp.pver() >= PVER && nodes.len() > 1 {
-                let first = nodes[0].1;
-                let last = nodes[nodes.len().saturating_sub(1)].1;
-                match rp.batched_cfilters_v2(&req_ctx, first, last) {
-                    Ok(fps) if fps.len() == nodes.len() => Ok(fps),
-                    Ok(fps) => {
-                        let msg = format!(
-                            "peer returned unexpected number of filters (got {}, want {})",
-                            fps.len(),
-                            nodes.len()
-                        );
-                        let err: AnyError = Error::from_parts(
-                            Op::from("spv.cfiltersV2FromNodes"),
-                            Kind::Protocol,
-                            Some(AnyError::new(msg)),
-                        )
-                        .into();
-                        rp.disconnect(Some(AnyError::new(err.to_string())));
-                        Err(err)
-                    }
-                    Err(err) => Err(err),
-                }
-            } else {
-                let hashes: Vec<Hash> = nodes.iter().map(|(_, h, _)| *h).collect();
-                rp.cfilters_v2(&req_ctx, &hashes)
-            };
+            let can_hedge = is_tail_chunk && watchdog_guard.is_none();
+            let fetch_res = self.fetch_p2p_cfilters_hedged(
+                ctx,
+                &req_ctx,
+                lease,
+                &hashes,
+                true,
+                last_height,
+                can_hedge,
+                "spv.cfiltersV2FromNodes",
+            );
 
             let watchdog_canceled = watchdog_guard.is_some() && req_ctx.is_done() && !ctx.is_done();
             if let Some((done_tx, timer_handle)) = watchdog_guard {
@@ -2303,8 +2971,8 @@ impl Syncer {
                 }
             }
 
-            let fps = match fetch_res {
-                Ok(fps) => fps,
+            let (rp, fps, elapsed) = match fetch_res {
+                Ok(triple) => triple,
                 Err(err) => {
                     if let Some(cerr) = ctx.err() {
                         return Err(cerr);
@@ -2312,14 +2980,10 @@ impl Syncer {
                     if watchdog_canceled || Instant::now() >= watchdog_deadline {
                         return self.trigger_cfilter_watchdog(nodes);
                     }
-                    if err.is_kind(Kind::Protocol) {
-                        rp.disconnect(Some(AnyError::new(err.to_string())));
-                    }
-                    last_failed_peer = Some(rp.id());
+                    last_failed_peer = Some(primary_id);
                     if let Some(l) = &self.log {
                         l.trace(&format!(
-                            "Unable to fetch cfilter batch for from {}: {err}",
-                            rp.remote_addr()
+                            "Unable to fetch cfilter batch for from {primary_addr}: {err}"
                         ));
                     }
                     continue;
@@ -2360,9 +3024,6 @@ impl Syncer {
             if bad_filter {
                 continue;
             }
-
-            let elapsed = t0.elapsed();
-            self.record_peer_latency(rp.id(), elapsed);
 
             {
                 let mut sg = slots.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3301,12 +3962,11 @@ impl Syncer {
         chain: &[BlockNode],
         bmap: Option<&HashMap<Hash, MsgBlock>>,
     ) -> Result<HashMap<Hash, Vec<MsgTx>>, AnyError> {
-        let filter_data = {
+        let prepared = {
             self.filter_state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .filter_data
-                .clone()
+                .prepared_scripts()
         };
 
         let mut blocks: Vec<Option<MsgBlock>> = vec![None; chain.len()];
@@ -3327,7 +3987,7 @@ impl Syncer {
         }
 
         if !to_match_filters.is_empty() {
-            let local_hits = self.match_filters_parallel(&to_match_filters, &filter_data);
+            let local_hits = self.match_filters_parallel(&to_match_filters, &prepared);
             if !local_hits.is_empty() {
                 let hit_chain_indices: Vec<usize> =
                     local_hits.iter().map(|&j| to_match_indices[j]).collect();

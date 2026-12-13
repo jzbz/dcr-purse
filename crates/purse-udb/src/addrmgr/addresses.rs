@@ -960,17 +960,18 @@ impl Manager {
         }
         // The branch is 0 or 1 here.
         let branch_byte = u8::from(branch == INTERNAL_BRANCH);
+        let mut deriver = xpub_branch.public_child_deriver();
         let mut child = sync_to_index;
         loop {
-            let key = match xpub_branch.child(child) {
-                Ok(k) => k,
+            let pub_key = match deriver.child_pub_key(child) {
+                Ok(pk) => pk,
                 Err(purse_hdkeychain::Error::InvalidChild) => {
                     child = child.wrapping_sub(1);
                     continue;
                 }
                 Err(err) => return Err(hd_err(err)),
             };
-            let h = hash160(key.serialized_pub_key());
+            let h = hash160(&pub_key);
             if exists(tx, &h)? {
                 break;
             }

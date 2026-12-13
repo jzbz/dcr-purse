@@ -630,6 +630,38 @@ impl TxStore {
         }
     }
 
+    /// Direct height-keyed lookup of the main-chain serialized header at
+    /// `height` (1 B-tree lookup in `Headers` instead of `Blocks -> BlockByHash -> Headers`).
+    ///
+    /// # Errors
+    ///
+    /// No main-chain block at `height`: `NotExist`, Go's text. The store's.
+    pub fn get_main_chain_block_header_for_height(
+        &self,
+        r: &mut (impl TxRead + ?Sized),
+        height: i32,
+    ) -> Result<HeaderBytes, AnyError> {
+        match stored_height(height).map_or(Ok(None), |h| {
+            r.get::<purse_store::Headers>(&Height(h)).map_err(store_err)
+        })? {
+            Some(hdr) => Ok(hdr),
+            None => Err(not_exist(format!(
+                "no block at height {height} in main chain"
+            ))),
+        }
+    }
+
+    /// Direct height-keyed lookup of the main-chain header timestamp at `height`.
+    pub fn get_main_chain_block_header_time_for_height(
+        &self,
+        r: &mut (impl TxRead + ?Sized),
+        height: i32,
+    ) -> Result<i64, AnyError> {
+        Ok(header_time(
+            &self.get_main_chain_block_header_for_height(r, height)?,
+        ))
+    }
+
     /// `GetSerializedBlockHeader` and `GetBlockHeader`: the header of the
     /// block `hash`, main chain or detached.
     ///

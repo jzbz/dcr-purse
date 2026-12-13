@@ -177,6 +177,14 @@ impl Reads {
 
 /// `outputCreditInfo`'s unmined branch: the credit of `op` from its
 /// unmined credit `m` and its unmined record.
+pub(super) fn unmined_credit_for_accounts(
+    r: &mut (impl TxRead + ?Sized),
+    op: &Outpoint,
+    m: &UnminedCreditRow,
+) -> Result<Credit, AnyError> {
+    unmined_credit(r, op, m)
+}
+
 fn unmined_credit(
     r: &mut (impl TxRead + ?Sized),
     op: &Outpoint,

@@ -8,6 +8,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use dcroxide_chainhash::Hash;
 use dcroxide_dcrec::secp256k1::PublicKey;
@@ -341,17 +343,77 @@ pub(crate) fn verify_revealed_secrets(
         return BlameOutcome::Blamed(BlamedIdentities(blamed));
     }
 
-    // Stage 2: Recreate shared keys and ciphertexts from each peer's PRNG.
+    // Stage 2: Recreate shared keys and ciphertexts from each peer's PRNG in
+    // parallel across available cores (fallible `spawn_scoped` with inline
+    // caller fallback).
     let pq_pub_refs: Vec<&PqPublicKey> = pq_pubs.iter().collect();
+    let mut kx_prng_slots: Vec<Mutex<Option<(Kx, ChaCha20Prng)>>> = recovered_kxs
+        .into_iter()
+        .zip(recovered_prngs)
+        .map(|(kx, prng)| {
+            Mutex::new(Some((
+                kx.expect("all peers passed stage 1"),
+                prng.expect("all peers passed stage 1"),
+            )))
+        })
+        .collect();
+    type EncapSlot = Option<Result<Vec<PqCiphertext>, ()>>;
+    let encap_results: Vec<Mutex<EncapSlot>> = (0..n).map(|_| Mutex::new(None)).collect();
+    {
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(n.max(1))
+            .clamp(1, 8);
+        let next_peer = AtomicUsize::new(0);
+        let pq_refs = &pq_pub_refs;
+        let slots_ref = &kx_prng_slots;
+        let out_ref = &encap_results;
+        let work = || {
+            loop {
+                let idx = next_peer.fetch_add(1, Ordering::Relaxed);
+                if idx >= n {
+                    break;
+                }
+                let mut pair = slots_ref[idx]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let Some((ref mut kx, ref mut prng)) = *pair else {
+                    continue;
+                };
+                let res = kx.encapsulate_prng(prng, pq_refs).map_err(|_| ());
+                *out_ref[idx].lock().unwrap_or_else(PoisonError::into_inner) = Some(res);
+            }
+        };
+        if workers <= 1 || n < 2 {
+            work();
+        } else {
+            std::thread::scope(|scope| {
+                for _ in 1..workers {
+                    let _ = std::thread::Builder::new()
+                        .name("mix-blame-encap".into())
+                        .spawn_scoped(scope, work);
+                }
+                work();
+            });
+        }
+    }
+    let mut recovered_kxs: Vec<Kx> = Vec::with_capacity(n);
     let mut recovered_cts: Vec<Vec<PqCiphertext>> = Vec::with_capacity(n);
     for i in 0..n {
-        let kx = recovered_kxs[i].as_mut().expect("all peers passed stage 1");
-        let prng = recovered_prngs[i]
-            .as_mut()
-            .expect("all peers passed stage 1");
-        match kx.encapsulate_prng(prng, &pq_pub_refs) {
-            Ok(cts) => recovered_cts.push(cts),
-            Err(_) => blamed.push(peers[i].id),
+        let (kx, _) = kx_prng_slots[i]
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .expect("slot populated");
+        recovered_kxs.push(kx);
+        match encap_results[i]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            Some(Ok(cts)) => recovered_cts.push(cts),
+            _ => blamed.push(peers[i].id),
         }
     }
     if !blamed.is_empty() {
@@ -426,33 +488,47 @@ pub(crate) fn verify_revealed_secrets(
         return BlameOutcome::Blamed(BlamedIdentities(blamed));
     }
 
-    // Stage 4: Verify SR DC-mix vectors (blame.go:346-401).
-    let mut peer_dc_kps: Vec<Vec<Vec<Vec<[u8; 20]>>>> = Vec::with_capacity(n);
-    'sr_loop: for (i, p) in peers.iter().enumerate() {
-        peer_dc_kps.push(Vec::new());
+    // Stage 4 & Stage 5: Verify SR DC-mix vectors (blame.go:346-401) and, when
+    // roots were solved, verify DC-net vectors immediately per peer while that
+    // peer's `shared_secrets.dc_secrets` is in cache — avoiding retaining the
+    // `O(mtot^3)` (~2.68 GiB at mtot=512) `peer_dc_kps` tensor across all peers,
+    // and parallelizing across CPU cores while replaying outcomes in exact
+    // session order `0..n`.
+    let root_slots: HashMap<Vec<u8>, u32> = if roots.is_empty() {
+        HashMap::new()
+    } else {
+        let mut map = HashMap::with_capacity(roots.len());
+        for (idx, r) in roots.iter().enumerate() {
+            map.insert(r.to_be_bytes(), idx as u32);
+        }
+        map
+    };
 
+    enum Stage4Outcome {
+        Ok(Stage5Outcome),
+        MissingSr,
+        BadSrDims,
+        UnrecoverableSecrets,
+        BadSrMix,
+        Failed(String),
+    }
+
+    enum Stage5Outcome {
+        NotChecked,
+        Ok,
+        MissingDc,
+        MissingDcVectors,
+        NoSlot(String),
+        BadDcMix,
+    }
+
+    let verify_one_peer = |i: usize| -> Stage4Outcome {
+        let p = &peers[i];
         let Some(sr) = p.sr else {
-            log_session_debug(
-                logger,
-                &sid,
-                run_idx,
-                &format!("blaming {} for missing messages", hex_bytes(&p.id)),
-            );
-            blamed.push(p.id);
-            continue;
+            return Stage4Outcome::MissingSr;
         };
         if !has_sr_mix_dimensions(&sr.dc_mix, p.pr.message_count, mtot) {
-            log_session_debug(
-                logger,
-                &sid,
-                run_idx,
-                &format!(
-                    "blaming {} for wrong SR DC-mix dimensions",
-                    hex_bytes(&p.id)
-                ),
-            );
-            blamed.push(p.id);
-            continue;
+            return Stage4Outcome::BadSrDims;
         }
 
         let cts_for_peer: Vec<PqCiphertext> = recovered_cts
@@ -464,22 +540,12 @@ pub(crate) fn verify_revealed_secrets(
             ciphertexts: cts_for_peer,
             my_index: p.my_vk,
         };
-        let kx = recovered_kxs[i].as_ref().expect("all peers passed stage 1");
-        let shared_secrets = match kx.shared_secrets(&revealed, &sid, mcounts) {
+        let shared_secrets = match recovered_kxs[i].shared_secrets(&revealed, &sid, mcounts) {
             Ok(ss) => ss,
             // Quirk Q12 (blame.go:371-377): blame `p.id` (decapsulating peer).
-            Err(KeyAgreementError::Decapsulate(_)) => {
-                log_session_debug(
-                    logger,
-                    &sid,
-                    run_idx,
-                    &format!("blaming {} for unrecoverable secrets", hex_bytes(&p.id)),
-                );
-                blamed.push(p.id);
-                continue;
-            }
+            Err(KeyAgreementError::Decapsulate(_)) => return Stage4Outcome::UnrecoverableSecrets,
             Err(e) => {
-                return BlameOutcome::Failed(format!("blame shared secrets error: {e}"));
+                return Stage4Outcome::Failed(format!("blame shared secrets error: {e}"));
             }
         };
 
@@ -490,24 +556,127 @@ pub(crate) fn verify_revealed_secrets(
             for (k, &exp_val) in expected_sr.iter().enumerate() {
                 // Quirk Q35: unreduced wire comparison.
                 if !field_int_eq_wire_bytes(exp_val, &sr.dc_mix[j][k]) {
-                    log_session_debug(
-                        logger,
-                        &sid,
-                        run_idx,
-                        &format!("blaming {} for bad SR mix", hex_bytes(&p.id)),
-                    );
-                    blamed.push(p.id);
-                    continue 'sr_loop;
+                    return Stage4Outcome::BadSrMix;
                 }
             }
         }
-        peer_dc_kps[i] = shared_secrets.dc_secrets.clone();
+
+        if roots.is_empty() {
+            return Stage4Outcome::Ok(Stage5Outcome::NotChecked);
+        }
+
+        let Some(dc) = p.dc else {
+            return Stage4Outcome::Ok(Stage5Outcome::MissingDc);
+        };
+        if dc.dc_net.len() != p.pr.message_count as usize {
+            return Stage4Outcome::Ok(Stage5Outcome::MissingDcVectors);
+        }
+
+        for (j, dc_msg) in peer_dc_msgs[i].iter().enumerate() {
+            let sr_bytes = peer_sr_msgs[i][j].to_be_bytes();
+            let Some(&slot) = root_slots.get(&sr_bytes) else {
+                return Stage4Outcome::Ok(Stage5Outcome::NoSlot(hex_bytes(dc_msg)));
+            };
+            let my_pos = starts[i].saturating_add(j as u32);
+            let pads = dc_mix_pads(&shared_secrets.dc_secrets[j], my_pos);
+            let expected_dc = dc_mix(&pads, dc_msg, slot);
+            if expected_dc != dc.dc_net[j] {
+                return Stage4Outcome::Ok(Stage5Outcome::BadDcMix);
+            }
+        }
+        Stage4Outcome::Ok(Stage5Outcome::Ok)
+    };
+
+    let stage_outcomes: Vec<Mutex<Option<Stage4Outcome>>> =
+        (0..n).map(|_| Mutex::new(None)).collect();
+    {
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(n.max(1))
+            .clamp(1, 8);
+        let next_peer = AtomicUsize::new(0);
+        let out_ref = &stage_outcomes;
+        let work = || {
+            loop {
+                let idx = next_peer.fetch_add(1, Ordering::Relaxed);
+                if idx >= n {
+                    break;
+                }
+                let res = verify_one_peer(idx);
+                *out_ref[idx].lock().unwrap_or_else(PoisonError::into_inner) = Some(res);
+            }
+        };
+        if workers <= 1 || n < 2 {
+            work();
+        } else {
+            std::thread::scope(|scope| {
+                for _ in 1..workers {
+                    let _ = std::thread::Builder::new()
+                        .name("mix-blame-verify".into())
+                        .spawn_scoped(scope, work);
+                }
+                work();
+            });
+        }
+    }
+
+    let mut stage5_results: Vec<Stage5Outcome> = Vec::with_capacity(n);
+    for (i, slot) in stage_outcomes.into_iter().enumerate() {
+        let p = &peers[i];
+        let outcome = slot
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .expect("peer stage4 outcome populated");
+        match outcome {
+            Stage4Outcome::Ok(s5) => stage5_results.push(s5),
+            Stage4Outcome::MissingSr => {
+                log_session_debug(
+                    logger,
+                    &sid,
+                    run_idx,
+                    &format!("blaming {} for missing messages", hex_bytes(&p.id)),
+                );
+                blamed.push(p.id);
+            }
+            Stage4Outcome::BadSrDims => {
+                log_session_debug(
+                    logger,
+                    &sid,
+                    run_idx,
+                    &format!(
+                        "blaming {} for wrong SR DC-mix dimensions",
+                        hex_bytes(&p.id)
+                    ),
+                );
+                blamed.push(p.id);
+            }
+            Stage4Outcome::UnrecoverableSecrets => {
+                log_session_debug(
+                    logger,
+                    &sid,
+                    run_idx,
+                    &format!("blaming {} for unrecoverable secrets", hex_bytes(&p.id)),
+                );
+                blamed.push(p.id);
+            }
+            Stage4Outcome::BadSrMix => {
+                log_session_debug(
+                    logger,
+                    &sid,
+                    run_idx,
+                    &format!("blaming {} for bad SR mix", hex_bytes(&p.id)),
+                );
+                blamed.push(p.id);
+            }
+            Stage4Outcome::Failed(msg) => return BlameOutcome::Failed(msg),
+        }
     }
     if !blamed.is_empty() {
         return BlameOutcome::Blamed(BlamedIdentities(blamed));
     }
 
-    // Stage 5: Verify DC-net vectors if roots were solved (blame.go:406-464).
+    // Stage 5 replay (blame.go:406-464).
     if roots.is_empty() {
         if let Some(l) = logger {
             l.error("Blame failed: unknown cause of root solving error");
@@ -515,47 +684,34 @@ pub(crate) fn verify_revealed_secrets(
         return fallback_false_accusation(sid, run_idx, peers, logger);
     }
 
-    let mut root_slots: HashMap<Vec<u8>, u32> = HashMap::with_capacity(roots.len());
-    for (idx, r) in roots.iter().enumerate() {
-        root_slots.insert(r.to_be_bytes(), idx as u32);
-    }
-
-    'dc_loop: for (i, p) in peers.iter().enumerate() {
-        let Some(dc) = p.dc else {
-            log_session_debug(
-                logger,
-                &sid,
-                run_idx,
-                &format!("blaming {} for missing messages", hex_bytes(&p.id)),
-            );
-            blamed.push(p.id);
-            continue;
-        };
-
-        let mcount = p.pr.message_count;
-        if dc.dc_net.len() != mcount as usize {
-            log_session_debug(
-                logger,
-                &sid,
-                run_idx,
-                &format!("blaming {} for missing DC mix vectors", hex_bytes(&p.id)),
-            );
-            blamed.push(p.id);
-            continue;
-        }
-
-        for (j, dc_msg) in peer_dc_msgs[i].iter().enumerate() {
-            let sr_bytes = peer_sr_msgs[i][j].to_be_bytes();
-            let Some(&slot) = root_slots.get(&sr_bytes) else {
+    for (i, s5) in stage5_results.into_iter().enumerate() {
+        let p = &peers[i];
+        match s5 {
+            Stage5Outcome::Ok | Stage5Outcome::NotChecked => {}
+            Stage5Outcome::MissingDc => {
+                log_session_debug(
+                    logger,
+                    &sid,
+                    run_idx,
+                    &format!("blaming {} for missing messages", hex_bytes(&p.id)),
+                );
+                blamed.push(p.id);
+            }
+            Stage5Outcome::MissingDcVectors => {
+                log_session_debug(
+                    logger,
+                    &sid,
+                    run_idx,
+                    &format!("blaming {} for missing DC mix vectors", hex_bytes(&p.id)),
+                );
+                blamed.push(p.id);
+            }
+            Stage5Outcome::NoSlot(msg_hex) => {
                 return BlameOutcome::Failed(format!(
-                    "blame failed: no slot for message {}",
-                    hex_bytes(dc_msg)
+                    "blame failed: no slot for message {msg_hex}"
                 ));
-            };
-            let my_pos = starts[i].saturating_add(j as u32);
-            let pads = dc_mix_pads(&peer_dc_kps[i][j], my_pos);
-            let expected_dc = dc_mix(&pads, dc_msg, slot);
-            if expected_dc != dc.dc_net[j] {
+            }
+            Stage5Outcome::BadDcMix => {
                 log_session_debug(
                     logger,
                     &sid,
@@ -563,7 +719,6 @@ pub(crate) fn verify_revealed_secrets(
                     &format!("blaming {} for bad DC mix", hex_bytes(&p.id)),
                 );
                 blamed.push(p.id);
-                continue 'dc_loop;
             }
         }
     }

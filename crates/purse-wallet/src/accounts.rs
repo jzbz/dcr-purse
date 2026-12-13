@@ -347,13 +347,16 @@ impl Wallet {
             .view(|tx| -> Result<_, AnyError> {
                 let mut r = tx;
                 let (tip_hash, tip_height) = self.tx_store().main_chain_tip(&mut r)?;
-                let unspent = self.tx_store().unspent_outputs(&mut r)?;
                 let accts = self.manager().for_each_account(&mut r)?;
 
                 let mut accounts = Vec::with_capacity(accts.len());
                 let mut idx_by_acct = HashMap::with_capacity(accts.len());
+                let mut has_imported_keys = false;
                 for acct in accts {
                     let props = self.manager().account_properties(&mut r, acct)?;
+                    if props.imported_key_count > 0 {
+                        has_imported_keys = true;
+                    }
                     idx_by_acct.insert(props.account_number, accounts.len());
                     accounts.push(AccountResult {
                         properties: props,
@@ -361,20 +364,49 @@ impl Wallet {
                     });
                 }
 
-                for output in &unspent {
-                    let (_, addrs) = stdscript::extract_addrs(
-                        SCRIPT_VERSION_ASSUMED,
-                        &output.pk_script,
-                        self.chain_params(),
-                    );
-                    let Some(first) = addrs.first() else {
-                        continue;
-                    };
-                    if let Ok(output_acct) = self.manager().addr_account(&mut r, first)
-                        && let Some(&idx) = idx_by_acct.get(&output_acct)
-                    {
-                        accounts[idx].total_balance =
-                            Amount(accounts[idx].total_balance.0.wrapping_add(output.amount));
+                if !has_imported_keys
+                    && let Some((mined_totals, unmined)) =
+                        self.tx_store().fast_accounts_unspent_summary(&mut r)?
+                {
+                    for (acct, sum) in mined_totals {
+                        if let Some(&idx) = idx_by_acct.get(&acct) {
+                            accounts[idx].total_balance =
+                                Amount(accounts[idx].total_balance.0.wrapping_add(sum));
+                        }
+                    }
+                    for output in &unmined {
+                        let (_, addrs) = stdscript::extract_addrs(
+                            SCRIPT_VERSION_ASSUMED,
+                            &output.pk_script,
+                            self.chain_params(),
+                        );
+                        let Some(first) = addrs.first() else {
+                            continue;
+                        };
+                        if let Ok(output_acct) = self.manager().addr_account(&mut r, first)
+                            && let Some(&idx) = idx_by_acct.get(&output_acct)
+                        {
+                            accounts[idx].total_balance =
+                                Amount(accounts[idx].total_balance.0.wrapping_add(output.amount));
+                        }
+                    }
+                } else {
+                    let unspent = self.tx_store().unspent_outputs(&mut r)?;
+                    for output in &unspent {
+                        let (_, addrs) = stdscript::extract_addrs(
+                            SCRIPT_VERSION_ASSUMED,
+                            &output.pk_script,
+                            self.chain_params(),
+                        );
+                        let Some(first) = addrs.first() else {
+                            continue;
+                        };
+                        if let Ok(output_acct) = self.manager().addr_account(&mut r, first)
+                            && let Some(&idx) = idx_by_acct.get(&output_acct)
+                        {
+                            accounts[idx].total_balance =
+                                Amount(accounts[idx].total_balance.0.wrapping_add(output.amount));
+                        }
                     }
                 }
 

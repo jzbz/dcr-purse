@@ -203,7 +203,10 @@ pub fn direct_dial(ctx: &Ctx, address: &str) -> io::Result<TcpStream> {
             ));
         }
         match TcpStream::connect_timeout(&addr, DEFAULT_DIAL_TIMEOUT) {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
             Err(e) => last_err = Some(e),
         }
     }
@@ -532,6 +535,10 @@ mod tests {
         };
         let dial = build_dial_fn(Some(proxy));
         let mut stream = dial(&Ctx::background(), "example.com:9109").unwrap();
+        assert!(
+            stream.nodelay().unwrap(),
+            "SOCKS5 stream must enable TCP_NODELAY"
+        );
         let mut buf = [0u8; 4];
         stream.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"pong");

@@ -7,8 +7,8 @@
 //! §4.21–§4.24, ADR-0014 `S13` & `R3`/`R4`/`R6`/`R7`/`R8`, ADR-0019 `FB2`).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Instant;
 
@@ -25,15 +25,25 @@ use purse_chain::{cfilter_v2_header_commitment, dcp0005_merkle_root, merkle_root
 use purse_ctx::{Cancel, Ctx};
 use purse_dcrutil::Amount;
 use purse_errors::{AnyError, Error, Kind, Op};
-use purse_p2p::{MIX_PVER, PVER, RemotePeer};
+use purse_p2p::{MIX_PVER, RemotePeer};
 use purse_store::Hash32;
-use purse_wallet::{FilterProof, MixMessage, NetworkBackend, PreparedFilterScripts, RescanSave};
+use purse_wallet::{
+    FilterProof, MixMessage, NetworkBackend, OwnedPreparedFilterScripts, RescanSave,
+};
 
 use crate::rescan::rescan_block;
 use crate::sync::{ERR_STAKE_DIFFICULTY_UNSUPPORTED, Syncer};
 
 /// Chunk size for overlapped rescan loading/matching (`R6`).
 const RESCAN_CHUNK_BLOCKS: usize = 10_000;
+
+/// Sub-window granularity for incremental marker & UI progress emission inside
+/// a wide SPV rescan batch (matches Go `dcrwallet`'s 2,000-block cadence).
+const RESCAN_PROGRESS_STRIDE: usize = 2_000;
+
+/// Maximum blocks passed per `NetworkBackend::rescan_with_progress` call so the
+/// 3-stage pipeline keeps multiple 10,000-block chunks in flight (`R6`/`R7`).
+const SPV_MAX_BLOCKS_PER_RESCAN: usize = 40_000;
 
 /// Maximum filters per single `getcfilterv2` fallback batch (`S13`: never blast
 /// 2,000 individual `getcfilterv2` frames into a peer).
@@ -109,70 +119,69 @@ impl Syncer {
         let target_chunk = hashes.len().div_ceil(effective_peers).clamp(1, max_chunk);
         let chunks: Vec<&[Hash]> = hashes.chunks(target_chunk).collect();
         let worker_count = chunks.len().min(effective_peers).clamp(1, 8);
-
-        let (job_tx, job_rx) = bounded::<(usize, &[Hash])>(chunks.len());
-        for (idx, ch) in chunks.iter().enumerate() {
-            let _ = job_tx.send((idx, *ch));
-        }
-        drop(job_tx);
-
-        let (res_tx, res_rx) = bounded::<(usize, Result<Vec<MsgBlock>, AnyError>)>(chunks.len());
+        type BlockChunkSlot = Mutex<Option<Result<Vec<MsgBlock>, AnyError>>>;
+        let ordered: Vec<BlockChunkSlot> = (0..chunks.len()).map(|_| Mutex::new(None)).collect();
+        let next_idx = AtomicUsize::new(0);
         let (work_ctx, work_cancel) = ctx.with_cancel();
-        let mut work_cancel = Some(work_cancel);
+        let cancel_cell = Mutex::new(Some(work_cancel));
+        let cancel_ref = &cancel_cell;
         let peers_ref = &peers;
+        let chunks_ref = &chunks;
+        let ordered_ref = &ordered;
 
-        thread::scope(|scope| {
-            for _ in 0..worker_count {
-                let jrx = job_rx.clone();
-                let rtx = res_tx.clone();
-                let wctx = work_ctx.clone();
-                scope.spawn(move || {
-                    while let Ok((idx, ch)) = jrx.recv() {
-                        if wctx.is_done() {
-                            break;
-                        }
-                        let preferred = idx
-                            .checked_rem(peers_ref.len())
-                            .and_then(|pos| peers_ref.get(pos))
-                            .cloned();
-                        let res = self.fetch_blocks_single_chunk(&wctx, ch, preferred);
-                        let failed = res.is_err();
-                        let _ = rtx.send((idx, res));
-                        if failed {
-                            break;
-                        }
+        let work = || {
+            loop {
+                if work_ctx.is_done() {
+                    break;
+                }
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some(&ch) = chunks_ref.get(idx) else {
+                    break;
+                };
+                let preferred = idx
+                    .checked_rem(peers_ref.len())
+                    .and_then(|pos| peers_ref.get(pos))
+                    .cloned();
+                let res = self.fetch_blocks_single_chunk(&work_ctx, ch, preferred);
+                let failed = res.is_err();
+                *ordered_ref[idx]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(res);
+                if failed {
+                    if let Some(c) = cancel_ref
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                    {
+                        c.cancel();
                     }
-                });
-            }
-            drop(res_tx);
-
-            let mut ordered: Vec<Option<Vec<MsgBlock>>> = vec![None; chunks.len()];
-            let mut first_err: Option<AnyError> = None;
-            while let Ok((idx, res)) = res_rx.recv() {
-                match res {
-                    Ok(bs) => ordered[idx] = Some(bs),
-                    Err(err) => {
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                            drop(work_cancel.take());
-                            break;
-                        }
-                    }
+                    break;
                 }
             }
-            if let Some(err) = first_err {
-                return Err(err);
+        };
+
+        thread::scope(|scope| {
+            for _ in 1..worker_count {
+                let _ = thread::Builder::new()
+                    .name("spv-blk-fetch".into())
+                    .spawn_scoped(scope, work);
             }
-            let mut out = Vec::with_capacity(hashes.len());
-            for slot in ordered {
-                let bs = slot.ok_or_else(|| {
-                    ctx.err()
-                        .unwrap_or_else(|| AnyError::new("interrupted multi-peer block fetch"))
-                })?;
-                out.extend(bs);
+            work();
+        });
+
+        let mut out = Vec::with_capacity(hashes.len());
+        for slot in ordered {
+            match slot.into_inner().unwrap_or_else(PoisonError::into_inner) {
+                Some(Ok(bs)) => out.extend(bs),
+                Some(Err(err)) => return Err(err),
+                None => {
+                    return Err(ctx
+                        .err()
+                        .unwrap_or_else(|| AnyError::new("interrupted multi-peer block fetch")));
+                }
             }
-            Ok(out)
-        })
+        }
+        Ok(out)
     }
 
     fn fetch_blocks_single_chunk(
@@ -214,80 +223,85 @@ impl Syncer {
         }
     }
 
-    /// Checks whether `hashes` form a contiguous ascending run in the wallet's
-    /// main chain (`h, h+1, ..., h+n-1`), enabling `getcfsv2` batching (`S13`).
-    fn is_contiguous_main_chain(&self, hashes: &[Hash]) -> bool {
-        if hashes.len() <= 1 {
-            return false;
-        }
+    /// Determines per-chunk main-chain contiguity and maximum height in ONE
+    /// `redb` read transaction so `Syncer::cfilters_v2` can use `getcfsv2`
+    /// batching (`S13`) on every contiguous `<= 100`-block slice even if the
+    /// overall request contains gaps.
+    fn chunk_contiguity_and_heights(&self, chunks: &[&[Hash]]) -> Vec<(bool, i32)> {
         self.wallet
             .store()
-            .view(|tx| -> Result<bool, AnyError> {
-                let mut expected_h: Option<u32> = None;
-                for hash in hashes {
-                    let h32 = Hash32(hash.0);
-                    let Ok(Some(hu)) = tx.block_height(&h32) else {
-                        return Ok(false);
-                    };
-                    if let Some(exp) = expected_h
-                        && hu != exp
-                    {
-                        return Ok(false);
+            .view(|tx| -> Result<Vec<(bool, i32)>, AnyError> {
+                let mut out = Vec::with_capacity(chunks.len());
+                for &chunk in chunks {
+                    if chunk.is_empty() {
+                        out.push((false, 0));
+                        continue;
                     }
-                    expected_h = hu.checked_add(1);
+                    let mut contiguous = chunk.len() > 1;
+                    let mut expected_h: Option<u32> = None;
+                    let mut max_h: i32 = 0;
+                    for hash in chunk {
+                        let h32 = Hash32(hash.0);
+                        match tx.block_height(&h32) {
+                            Ok(Some(hu)) => {
+                                max_h = max_h.max(i32::try_from(hu).unwrap_or(i32::MAX));
+                                if let Some(exp) = expected_h
+                                    && hu != exp
+                                {
+                                    contiguous = false;
+                                }
+                                expected_h = hu.checked_add(1);
+                            }
+                            _ => {
+                                contiguous = false;
+                                expected_h = None;
+                            }
+                        }
+                    }
+                    out.push((contiguous, max_h));
                 }
-                Ok(true)
+                Ok(out)
             })
-            .unwrap_or(false)
+            .unwrap_or_else(|_| vec![(false, 0); chunks.len()])
     }
 
-    /// Fetches one chunk (`<= 100`) of cfilters using `getcfsv2` when
-    /// `contiguous && rp.pver() >= 11` (`S13`), or `getcfilterv2` otherwise.
+    /// Fetches one chunk (`<= 100`) of cfilters using `acquire_cfilter_peer`
+    /// (`S6` + `S10`), `getcfsv2` batching (`S13`), and optional `S11`
+    /// straggler hedging.
     fn fetch_cfilters_chunk(
         &self,
         ctx: &Ctx,
         chunk: &[Hash],
         contiguous: bool,
+        last_height: i32,
+        is_tail_chunk: bool,
     ) -> Result<Vec<FilterProof>, AnyError> {
         let mut last_failed_peer: Option<u64> = None;
+        let far_future = Instant::now()
+            .checked_add(std::time::Duration::from_secs(3600))
+            .unwrap_or_else(Instant::now);
         loop {
             if let Some(err) = ctx.err() {
                 return Err(err);
             }
-            let rp = self.wait_for_remote_excluding(ctx, |_| true, true, last_failed_peer)?;
-            let Some(rp) = rp else {
+            let Some(lease) =
+                self.acquire_cfilter_peer(ctx, last_height, last_failed_peer, far_future)?
+            else {
                 continue;
             };
-            let start = Instant::now();
-            let res = if contiguous && chunk.len() > 1 && rp.pver() >= PVER {
-                let first = chunk[0];
-                let last = chunk[chunk.len().saturating_sub(1)];
-                match rp.batched_cfilters_v2(ctx, first, last) {
-                    Ok(fps) if fps.len() == chunk.len() => Ok(fps),
-                    Ok(fps) => {
-                        let msg = format!(
-                            "peer returned unexpected number of filters (got {}, want {})",
-                            fps.len(),
-                            chunk.len()
-                        );
-                        let err: AnyError = Error::from_parts(
-                            Op::from("spv.CFiltersV2"),
-                            Kind::Protocol,
-                            Some(AnyError::new(msg)),
-                        )
-                        .into();
-                        rp.disconnect(Some(AnyError::new(err.to_string())));
-                        Err(err)
-                    }
-                    Err(err) => Err(err),
-                }
-            } else {
-                rp.cfilters_v2(ctx, chunk)
-            };
-
-            match res {
-                Ok(fps) => {
-                    self.record_peer_latency(rp.id(), start.elapsed());
+            let primary_id = lease.rp.id();
+            let primary_addr = lease.rp.remote_addr().to_string();
+            match self.fetch_p2p_cfilters_hedged(
+                ctx,
+                ctx,
+                lease,
+                chunk,
+                contiguous,
+                last_height,
+                is_tail_chunk,
+                "spv.CFiltersV2",
+            ) {
+                Ok((_, fps, _)) => {
                     return Ok(fps
                         .into_iter()
                         .map(|fp| FilterProof {
@@ -301,11 +315,10 @@ impl Syncer {
                     if let Some(cerr) = ctx.err() {
                         return Err(cerr);
                     }
-                    last_failed_peer = Some(rp.id());
+                    last_failed_peer = Some(primary_id);
                     if let Some(l) = &self.log {
                         l.debug(&format!(
-                            "Error while fetching cfilters from {}: {err}",
-                            rp.remote_addr()
+                            "Error while fetching cfilters from {primary_addr}: {err}"
                         ));
                     }
                 }
@@ -448,18 +461,18 @@ impl Syncer {
         Ok(result)
     }
 
-    /// Matches `filters` in parallel across CPU cores using
-    /// [`PreparedFilterScripts`] (`R3`).
+    /// Matches `filters` in parallel across CPU cores using a cached
+    /// [`OwnedPreparedFilterScripts`] (`R3`), with fallible `spawn_scoped` and
+    /// caller inline fallback.
     pub(crate) fn match_filters_parallel(
         &self,
         filters: &[([u8; 16], FilterV2)],
-        filter_data: &[Vec<u8>],
+        prepared: &OwnedPreparedFilterScripts,
     ) -> Vec<usize> {
-        if filters.is_empty() || filter_data.is_empty() {
+        if filters.is_empty() || prepared.is_empty() {
             return Vec::new();
         }
-        let slices: Vec<&[u8]> = filter_data.iter().map(Vec::as_slice).collect();
-        let work_units = filters.len().saturating_mul(filter_data.len());
+        let work_units = filters.len().saturating_mul(prepared.len());
         let workers = thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1)
@@ -467,7 +480,6 @@ impl Syncer {
             .clamp(1, 8);
 
         if workers <= 1 || filters.len() < 64 || work_units < 100_000 {
-            let prepared = PreparedFilterScripts::new(&slices);
             let mut hits = Vec::new();
             for (i, (key, filter)) in filters.iter().enumerate() {
                 if filter.n() != 0 && prepared.matches_v2(filter, *key) {
@@ -477,30 +489,41 @@ impl Syncer {
             return hits;
         }
 
-        let prepared = PreparedFilterScripts::new(&slices);
         let chunk_size = filters.len().div_ceil(workers);
-        let mut all_hits = Vec::new();
-        thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            for (w_idx, slice) in filters.chunks(chunk_size).enumerate() {
-                let offset = w_idx.saturating_mul(chunk_size);
-                let prep_ref = &prepared;
-                handles.push(scope.spawn(move || {
-                    let mut local = Vec::new();
-                    for (j, (key, filter)) in slice.iter().enumerate() {
-                        if filter.n() != 0 && prep_ref.matches_v2(filter, *key) {
-                            local.push(offset.saturating_add(j));
-                        }
+        let chunks: Vec<&[([u8; 16], FilterV2)]> = filters.chunks(chunk_size).collect();
+        let results: Vec<Mutex<Vec<usize>>> =
+            (0..chunks.len()).map(|_| Mutex::new(Vec::new())).collect();
+        let next_idx = AtomicUsize::new(0);
+        let work = || {
+            loop {
+                let c_idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some(&slice) = chunks.get(c_idx) else {
+                    break;
+                };
+                let offset = c_idx.saturating_mul(chunk_size);
+                let mut local = Vec::new();
+                for (j, (key, filter)) in slice.iter().enumerate() {
+                    if filter.n() != 0 && prepared.matches_v2(filter, *key) {
+                        local.push(offset.saturating_add(j));
                     }
-                    local
-                }));
-            }
-            for h in handles {
-                if let Ok(local) = h.join() {
-                    all_hits.extend(local);
                 }
+                *results[c_idx]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = local;
             }
+        };
+        thread::scope(|scope| {
+            for _ in 1..workers.min(chunks.len()) {
+                let _ = thread::Builder::new()
+                    .name("spv-gcs-match".into())
+                    .spawn_scoped(scope, work);
+            }
+            work();
         });
+        let mut all_hits = Vec::new();
+        for slot in results {
+            all_hits.extend(slot.into_inner().unwrap_or_else(PoisonError::into_inner));
+        }
         all_hits
     }
 
@@ -579,11 +602,78 @@ impl NetworkBackend for Syncer {
         if block_hashes.is_empty() {
             return Ok(Vec::new());
         }
-        let contiguous = self.is_contiguous_main_chain(block_hashes);
+        let chunks: Vec<&[Hash]> = block_hashes.chunks(MAX_SINGLE_CFILTER_CHUNK).collect();
+        let meta = self.chunk_contiguity_and_heights(&chunks);
+
+        if chunks.len() == 1 {
+            let (contiguous, last_h) = meta[0];
+            return self.fetch_cfilters_chunk(ctx, chunks[0], contiguous, last_h, false);
+        }
+
+        // Sliding-window multi-peer parallel cfilter fetcher (`K = cfilter_window_k`,
+        // `<= max_cfilters_per_peer` per peer, fallible `spawn_scoped` with
+        // inline caller worker).
+        let worker_count = self.cfg.cfilter_window_k.clamp(1, 40).min(chunks.len());
+        type FilterChunkSlot = Mutex<Option<Result<Vec<FilterProof>, AnyError>>>;
+        let ordered: Vec<FilterChunkSlot> = (0..chunks.len()).map(|_| Mutex::new(None)).collect();
+        let next_idx = AtomicUsize::new(0);
+        let (work_ctx, work_cancel) = ctx.with_cancel();
+        let cancel_cell = Mutex::new(Some(work_cancel));
+        let cancel_ref = &cancel_cell;
+        let chunks_ref = &chunks;
+        let meta_ref = &meta;
+        let ordered_ref = &ordered;
+        let total_chunks = chunks.len();
+
+        let work = || {
+            loop {
+                if work_ctx.is_done() {
+                    break;
+                }
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some(&ch) = chunks_ref.get(idx) else {
+                    break;
+                };
+                let (contiguous, last_h) = meta_ref[idx];
+                let is_tail = idx.saturating_add(2) >= total_chunks;
+                let res = self.fetch_cfilters_chunk(&work_ctx, ch, contiguous, last_h, is_tail);
+                let failed = res.is_err();
+                *ordered_ref[idx]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(res);
+                if failed {
+                    if let Some(c) = cancel_ref
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                    {
+                        c.cancel();
+                    }
+                    break;
+                }
+            }
+        };
+
+        thread::scope(|scope| {
+            for _ in 1..worker_count {
+                let _ = thread::Builder::new()
+                    .name("spv-cf-rpc".into())
+                    .spawn_scoped(scope, work);
+            }
+            work();
+        });
+
         let mut out = Vec::with_capacity(block_hashes.len());
-        for chunk in block_hashes.chunks(MAX_SINGLE_CFILTER_CHUNK) {
-            let fps = self.fetch_cfilters_chunk(ctx, chunk, contiguous)?;
-            out.extend(fps);
+        for slot in ordered {
+            match slot.into_inner().unwrap_or_else(PoisonError::into_inner) {
+                Some(Ok(fps)) => out.extend(fps),
+                Some(Err(err)) => return Err(err),
+                None => {
+                    return Err(ctx
+                        .err()
+                        .unwrap_or_else(|| AnyError::new("interrupted multi-peer cfilter fetch")));
+                }
+            }
         }
         Ok(out)
     }
@@ -761,12 +851,14 @@ impl NetworkBackend for Syncer {
         if reload {
             st.rescan_filter = purse_wallet::RescanFilter::new(&[], &[]);
             st.filter_data.clear();
+            st.prepared = None;
         }
         for addr in addrs {
             st.rescan_filter.add_address(addr);
             let (_, script) = addr.payment_script();
             if !script.is_empty() {
                 st.filter_data.push(script);
+                st.prepared = None;
             }
         }
         for op in outpoints {
@@ -781,120 +873,184 @@ impl NetworkBackend for Syncer {
         block_hashes: &[Hash],
         save: &mut RescanSave<'_>,
     ) -> Result<(), AnyError> {
+        let mut noop = |_end: usize| Ok(());
+        self.rescan_with_progress(ctx, block_hashes, save, &mut noop)
+    }
+
+    fn rescan_with_progress(
+        &self,
+        ctx: &Ctx,
+        block_hashes: &[Hash],
+        save: &mut RescanSave<'_>,
+        on_subrange_done: &mut dyn FnMut(usize) -> Result<(), AnyError>,
+    ) -> Result<(), AnyError> {
         if block_hashes.is_empty() {
             return Ok(());
         }
 
-        // Snapshot filter scripts once for the batch; rescan_block updates the
-        // precise RescanFilter's unspent outpoint set as blocks are scanned.
-        let filter_data = {
-            let st = self
+        // Reuse cached `Arc<OwnedPreparedFilterScripts>`; `rescan_block`
+        // updates `st.rescan_filter`'s unspent outpoints in block order.
+        let prepared = {
+            let mut st = self
                 .filter_state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            st.filter_data.clone()
+            st.prepared_scripts()
         };
 
         let chunks: Vec<&[Hash]> = block_hashes.chunks(RESCAN_CHUNK_BLOCKS).collect();
 
+        // Helper to scan one completed chunk's matched blocks in ascending
+        // 2,000-block sub-windows and emit `on_subrange_done`.
+        let mut consume_chunk = |base_offset: usize,
+                                 ch: &[Hash],
+                                 matched: &[(usize, MsgBlock)]|
+         -> Result<(), AnyError> {
+            let mut match_cursor = 0usize;
+            let mut sub_start = 0usize;
+            while sub_start < ch.len() {
+                let sub_end = sub_start
+                    .saturating_add(RESCAN_PROGRESS_STRIDE)
+                    .min(ch.len());
+                while match_cursor < matched.len() && matched[match_cursor].0 < sub_end {
+                    if let Some(err) = ctx.err() {
+                        return Err(err);
+                    }
+                    let (idx_in_chunk, ref block) = matched[match_cursor];
+                    let matched_txs = {
+                        let mut st = self
+                            .filter_state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        rescan_block(&mut st.rescan_filter, self.wallet.chain_params(), block)
+                    };
+                    if !matched_txs.is_empty() {
+                        save(&ch[idx_in_chunk], &matched_txs)?;
+                    }
+                    match_cursor = match_cursor.saturating_add(1);
+                }
+                on_subrange_done(base_offset.saturating_add(sub_end))?;
+                sub_start = sub_end;
+            }
+            Ok(())
+        };
+
         // Single-chunk fast path avoids extra thread overhead on small rescans.
         if chunks.len() == 1 {
-            let filters = self.load_rescan_chunk_filters(ctx, block_hashes)?;
-            let matched_indices = self.match_filters_parallel(&filters, &filter_data);
-            if matched_indices.is_empty() {
-                return Ok(());
-            }
-            let matched_hashes: Vec<Hash> =
-                matched_indices.iter().map(|&i| block_hashes[i]).collect();
-            let blocks = self.fetch_blocks_with_cache(ctx, &matched_hashes, false)?;
-            for (h, block) in matched_hashes.iter().zip(blocks.iter()) {
-                if let Some(err) = ctx.err() {
-                    return Err(err);
-                }
-                let matched = {
-                    let mut st = self
-                        .filter_state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    rescan_block(&mut st.rescan_filter, self.wallet.chain_params(), block)
-                };
-                if !matched.is_empty() {
-                    save(h, &matched)?;
-                }
-            }
-            return Ok(());
+            let ch = chunks[0];
+            let filters = self.load_rescan_chunk_filters(ctx, ch)?;
+            let matched_indices = self.match_filters_parallel(&filters, &prepared);
+            let matched_pairs = if matched_indices.is_empty() {
+                Vec::new()
+            } else {
+                let matched_hashes: Vec<Hash> = matched_indices.iter().map(|&i| ch[i]).collect();
+                let blocks = self.fetch_blocks_with_cache(ctx, &matched_hashes, false)?;
+                matched_indices.into_iter().zip(blocks).collect()
+            };
+            return consume_chunk(0, ch, &matched_pairs);
         }
 
-        // ADR-0014 R6: overlap filter loading + parallel matching of chunk k+1
-        // with block fetching + saving of chunk k.
-        let (tx, rx) = bounded::<Result<(Vec<Hash>, Vec<MsgBlock>), AnyError>>(1);
+        // ADR-0014 R6/R7 3-stage pipeline:
+        //   Stage 1 (`spv-rescan-cf`): load cfilters + parallel SoA SipHash match for chunk k+2
+        //   Stage 2 (`spv-rescan-blk`): multi-peer block fetch (`R7` + `R8` cache) for chunk k+1
+        //   Stage 3 (caller): sequential `rescan_block` + save + 2,000-block progress for chunk k
+        type FilterStageMsg = Result<(usize, Vec<usize>), AnyError>;
+        type BlockStageMsg = Result<(usize, Vec<(usize, MsgBlock)>), AnyError>;
+
+        let (match_tx, match_rx) = bounded::<FilterStageMsg>(2);
+        let (blk_tx, blk_rx) = bounded::<BlockStageMsg>(1);
         let (work_ctx, work_cancel) = ctx.with_cancel();
         let mut work_cancel = Some(work_cancel);
 
-        thread::scope(|scope| {
-            let wctx = work_ctx.clone();
-            let fd = &filter_data;
-            let producer = scope.spawn(move || {
-                for ch in &chunks {
-                    if wctx.is_done() {
-                        break;
+        let pipeline_opt = thread::scope(|scope| -> Option<Result<(), AnyError>> {
+            let wctx_blk = work_ctx.clone();
+            let chunks_ref = &chunks;
+            let Ok(blk_worker) = thread::Builder::new()
+                .name("spv-rescan-blk".into())
+                .spawn_scoped(scope, move || {
+                    while let Ok(msg) = match_rx.recv() {
+                        match msg {
+                            Ok((c_idx, matched_indices)) => {
+                                if matched_indices.is_empty() {
+                                    if blk_tx.send(Ok((c_idx, Vec::new()))).is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                let ch = chunks_ref[c_idx];
+                                let matched_hashes: Vec<Hash> =
+                                    matched_indices.iter().map(|&i| ch[i]).collect();
+                                match self.fetch_blocks_with_cache(
+                                    &wctx_blk,
+                                    &matched_hashes,
+                                    false,
+                                ) {
+                                    Ok(blocks) => {
+                                        let pairs =
+                                            matched_indices.into_iter().zip(blocks).collect();
+                                        if blk_tx.send(Ok((c_idx, pairs))).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let _ = blk_tx.send(Err(err));
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let _ = blk_tx.send(Err(err));
+                                break;
+                            }
+                        }
                     }
-                    let filters = match self.load_rescan_chunk_filters(&wctx, ch) {
-                        Ok(f) => f,
-                        Err(err) => {
-                            let _ = tx.send(Err(err));
+                })
+            else {
+                return None;
+            };
+
+            let wctx_cf = work_ctx.clone();
+            let prep_ref = &prepared;
+            let Ok(cf_worker) = thread::Builder::new()
+                .name("spv-rescan-cf".into())
+                .spawn_scoped(scope, move || {
+                    for (c_idx, &ch) in chunks_ref.iter().enumerate() {
+                        if wctx_cf.is_done() {
                             break;
                         }
-                    };
-                    let matched_indices = self.match_filters_parallel(&filters, fd);
-                    if matched_indices.is_empty() {
-                        continue;
-                    }
-                    let matched_hashes: Vec<Hash> =
-                        matched_indices.iter().map(|&i| ch[i]).collect();
-                    let blocks = match self.fetch_blocks_with_cache(&wctx, &matched_hashes, false) {
-                        Ok(b) => b,
-                        Err(err) => {
-                            let _ = tx.send(Err(err));
+                        let filters = match self.load_rescan_chunk_filters(&wctx_cf, ch) {
+                            Ok(f) => f,
+                            Err(err) => {
+                                let _ = match_tx.send(Err(err));
+                                break;
+                            }
+                        };
+                        let matched_indices = self.match_filters_parallel(&filters, prep_ref);
+                        if match_tx.send(Ok((c_idx, matched_indices))).is_err() {
                             break;
                         }
-                    };
-                    if tx.send(Ok((matched_hashes, blocks))).is_err() {
-                        break;
                     }
-                }
-            });
+                })
+            else {
+                // Stage 1 spawn failed before sending anything (`match_tx` was
+                // dropped with the unspawned closure): cancel and join Stage 2,
+                // then fall back inline.
+                drop(work_cancel.take());
+                drop(blk_rx);
+                let _ = blk_worker.join();
+                return None;
+            };
 
             let mut out_res = Ok(());
-            while let Ok(item) = rx.recv() {
+            while let Ok(item) = blk_rx.recv() {
                 match item {
-                    Ok((hashes, blocks)) => {
-                        for (h, block) in hashes.iter().zip(blocks.iter()) {
-                            if let Some(err) = ctx.err() {
-                                drop(work_cancel.take());
-                                out_res = Err(err);
-                                break;
-                            }
-                            let matched = {
-                                let mut st = self
-                                    .filter_state
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner);
-                                rescan_block(
-                                    &mut st.rescan_filter,
-                                    self.wallet.chain_params(),
-                                    block,
-                                )
-                            };
-                            if !matched.is_empty()
-                                && let Err(err) = save(h, &matched)
-                            {
-                                drop(work_cancel.take());
-                                out_res = Err(err);
-                                break;
-                            }
-                        }
-                        if out_res.is_err() {
+                    Ok((c_idx, pairs)) => {
+                        let ch = chunks[c_idx];
+                        if let Err(err) =
+                            consume_chunk(c_idx.saturating_mul(RESCAN_CHUNK_BLOCKS), ch, &pairs)
+                        {
+                            drop(work_cancel.take());
+                            out_res = Err(err);
                             break;
                         }
                     }
@@ -905,14 +1061,39 @@ impl NetworkBackend for Syncer {
                     }
                 }
             }
-            drop(rx);
-            let _ = producer.join();
-            out_res
-        })
+            drop(blk_rx);
+            let _ = cf_worker.join();
+            let _ = blk_worker.join();
+            Some(out_res)
+        });
+
+        if let Some(res) = pipeline_opt {
+            return res;
+        }
+        for (c_idx, &ch) in chunks.iter().enumerate() {
+            if let Some(err) = ctx.err() {
+                return Err(err);
+            }
+            let filters = self.load_rescan_chunk_filters(ctx, ch)?;
+            let matched_indices = self.match_filters_parallel(&filters, &prepared);
+            let matched_pairs = if matched_indices.is_empty() {
+                Vec::new()
+            } else {
+                let matched_hashes: Vec<Hash> = matched_indices.iter().map(|&i| ch[i]).collect();
+                let blocks = self.fetch_blocks_with_cache(ctx, &matched_hashes, false)?;
+                matched_indices.into_iter().zip(blocks).collect()
+            };
+            consume_chunk(
+                c_idx.saturating_mul(RESCAN_CHUNK_BLOCKS),
+                ch,
+                &matched_pairs,
+            )?;
+        }
+        Ok(())
     }
 
     fn max_blocks_per_rescan(&self) -> usize {
-        20_000
+        SPV_MAX_BLOCKS_PER_RESCAN
     }
 
     fn stake_difficulty(&self, _ctx: &Ctx) -> Result<Amount, AnyError> {

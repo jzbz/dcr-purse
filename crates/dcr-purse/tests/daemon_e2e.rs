@@ -1339,6 +1339,7 @@ fn pipe_ipc_grpc_only_decrediton_flow_and_shutdown() {
     assert!(status.success(), "expected clean exit 0, got {status:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn proxy_dialer_persists_across_close_and_reopen_wallet() {
     use std::net::TcpListener;
@@ -1657,6 +1658,7 @@ fn proxy_dialer_persists_across_close_and_reopen_wallet() {
 #[test]
 fn mixing_with_vsp_url_requires_changeaccount() {
     use dcroxide_chaincfg::simnet_params;
+    #[cfg(unix)]
     use purse_ipc::PipeMessage;
     use purse_loader::Loader;
     use purse_snacl::Limits;
@@ -1703,48 +1705,52 @@ fn mixing_with_vsp_url_requires_changeaccount() {
     );
 
     // 2. Control: without --mixing, omitting --changeaccount falls back to
-    //    purchase_acct with a warning and starts cleanly.
-    let mut child = Command::new(bin_path())
-        .arg(format!("--appdata={}", tmp.path().display()))
-        .arg("--simnet")
-        .arg("--offline")
-        .arg("--nofilelogging")
-        .arg("--debuglevel=off")
-        .arg("--pass=priv")
-        .arg("--nolegacyrpc")
-        .arg("--grpclisten=127.0.0.1:0")
-        .arg("--issueclientcert")
-        .arg("--rpclistenerevents")
-        .arg("--piperx=0")
-        .arg("--pipetx=1")
-        .arg("--vsp.url=https://127.0.0.1:3000")
-        .arg(format!("--vsp.pubkey={vsp_pubkey}"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn control dcr-purse");
-    let child_stdin = child.stdin.take().unwrap();
-    let mut child_stdout = child.stdout.take().unwrap();
-    let msg1 = PipeMessage::decode(&mut child_stdout)
-        .expect("decode issuedcert")
-        .expect("expected issuedcert");
-    assert!(matches!(msg1, PipeMessage::IssuedClientCertificate(_)));
-    let msg2 = PipeMessage::decode(&mut child_stdout)
-        .expect("decode grpclistener")
-        .expect("expected grpclistener");
-    assert!(matches!(msg2, PipeMessage::GrpcListener(_)));
-    drop(child_stdin);
-    let status = child.wait().expect("wait control child");
-    assert!(
-        status.success(),
-        "control daemon without --mixing must start and exit cleanly: {status:?}"
-    );
+    //    purchase_acct with a warning and starts cleanly (POSIX fd 0/1 pipes).
+    #[cfg(unix)]
+    {
+        let mut child = Command::new(bin_path())
+            .arg(format!("--appdata={}", tmp.path().display()))
+            .arg("--simnet")
+            .arg("--offline")
+            .arg("--nofilelogging")
+            .arg("--debuglevel=off")
+            .arg("--pass=priv")
+            .arg("--nolegacyrpc")
+            .arg("--grpclisten=127.0.0.1:0")
+            .arg("--issueclientcert")
+            .arg("--rpclistenerevents")
+            .arg("--piperx=0")
+            .arg("--pipetx=1")
+            .arg("--vsp.url=https://127.0.0.1:3000")
+            .arg(format!("--vsp.pubkey={vsp_pubkey}"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn control dcr-purse");
+        let child_stdin = child.stdin.take().unwrap();
+        let mut child_stdout = child.stdout.take().unwrap();
+        let msg1 = PipeMessage::decode(&mut child_stdout)
+            .expect("decode issuedcert")
+            .expect("expected issuedcert");
+        assert!(matches!(msg1, PipeMessage::IssuedClientCertificate(_)));
+        let msg2 = PipeMessage::decode(&mut child_stdout)
+            .expect("decode grpclistener")
+            .expect("expected grpclistener");
+        assert!(matches!(msg2, PipeMessage::GrpcListener(_)));
+        drop(child_stdin);
+        let status = child.wait().expect("wait control child");
+        assert!(
+            status.success(),
+            "control daemon without --mixing must start and exit cleanly: {status:?}"
+        );
+    }
 }
 
 #[test]
 fn ticketbuyer_validation_fails_before_rpc_bind_and_listener_events() {
     use dcroxide_chaincfg::simnet_params;
+    #[cfg(unix)]
     use purse_ipc::PipeMessage;
     use purse_loader::Loader;
     use purse_snacl::Limits;
@@ -1760,69 +1766,72 @@ fn ticketbuyer_validation_fails_before_rpc_bind_and_listener_events() {
     drop(w);
     loader.unload_wallet().expect("unload");
 
-    // 1. --enableticketbuyer --purchaseaccount=doesnotexist with --rpclistenerevents
-    //    must exit 1 WITHOUT emitting any GrpcListener / JsonRpcListener frames.
-    let out1 = Command::new(bin_path())
-        .arg(format!("--appdata={}", tmp.path().display()))
-        .arg("--simnet")
-        .arg("--spv")
-        .arg("--nofilelogging")
-        .arg("--debuglevel=off")
-        .arg("--pass=priv")
-        .arg("--nolegacyrpc")
-        .arg("--grpclisten=127.0.0.1:0")
-        .arg("--issueclientcert")
-        .arg("--rpclistenerevents")
-        .arg("--pipetx=1")
-        .arg("--enableticketbuyer")
-        .arg("--purchaseaccount=doesnotexist")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("run case 1");
-    assert_eq!(out1.status.code(), Some(1), "case 1 must exit 1");
-    let mut cur1 = std::io::Cursor::new(&out1.stdout);
-    let mut frames1 = Vec::new();
-    while let Some(msg) = PipeMessage::decode(&mut cur1).expect("decode pipe 1") {
-        frames1.push(msg);
-    }
-    assert!(
-        frames1.is_empty(),
-        "case 1 must not bind RPC or emit --pipetx listener events before ticketbuyer validation fails; got {frames1:?}"
-    );
+    #[cfg(unix)]
+    {
+        // 1. --enableticketbuyer --purchaseaccount=doesnotexist with --rpclistenerevents
+        //    must exit 1 WITHOUT emitting any GrpcListener / JsonRpcListener frames.
+        let out1 = Command::new(bin_path())
+            .arg(format!("--appdata={}", tmp.path().display()))
+            .arg("--simnet")
+            .arg("--spv")
+            .arg("--nofilelogging")
+            .arg("--debuglevel=off")
+            .arg("--pass=priv")
+            .arg("--nolegacyrpc")
+            .arg("--grpclisten=127.0.0.1:0")
+            .arg("--issueclientcert")
+            .arg("--rpclistenerevents")
+            .arg("--pipetx=1")
+            .arg("--enableticketbuyer")
+            .arg("--purchaseaccount=doesnotexist")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run case 1");
+        assert_eq!(out1.status.code(), Some(1), "case 1 must exit 1");
+        let mut cur1 = std::io::Cursor::new(&out1.stdout);
+        let mut frames1 = Vec::new();
+        while let Some(msg) = PipeMessage::decode(&mut cur1).expect("decode pipe 1") {
+            frames1.push(msg);
+        }
+        assert!(
+            frames1.is_empty(),
+            "case 1 must not bind RPC or emit --pipetx listener events before ticketbuyer validation fails; got {frames1:?}"
+        );
 
-    // 2. --enableticketbuyer --mixing without --ticketbuyer.votingaccount must
-    //    likewise fail before binding RPC or emitting --pipetx events.
-    let out2 = Command::new(bin_path())
-        .arg(format!("--appdata={}", tmp.path().display()))
-        .arg("--simnet")
-        .arg("--spv")
-        .arg("--nofilelogging")
-        .arg("--debuglevel=off")
-        .arg("--pass=priv")
-        .arg("--nolegacyrpc")
-        .arg("--grpclisten=127.0.0.1:0")
-        .arg("--issueclientcert")
-        .arg("--rpclistenerevents")
-        .arg("--pipetx=1")
-        .arg("--enableticketbuyer")
-        .arg("--mixing")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("run case 2");
-    assert_eq!(out2.status.code(), Some(1), "case 2 must exit 1");
-    let mut cur2 = std::io::Cursor::new(&out2.stdout);
-    let mut frames2 = Vec::new();
-    while let Some(msg) = PipeMessage::decode(&mut cur2).expect("decode pipe 2") {
-        frames2.push(msg);
+        // 2. --enableticketbuyer --mixing without --ticketbuyer.votingaccount must
+        //    likewise fail before binding RPC or emitting --pipetx events.
+        let out2 = Command::new(bin_path())
+            .arg(format!("--appdata={}", tmp.path().display()))
+            .arg("--simnet")
+            .arg("--spv")
+            .arg("--nofilelogging")
+            .arg("--debuglevel=off")
+            .arg("--pass=priv")
+            .arg("--nolegacyrpc")
+            .arg("--grpclisten=127.0.0.1:0")
+            .arg("--issueclientcert")
+            .arg("--rpclistenerevents")
+            .arg("--pipetx=1")
+            .arg("--enableticketbuyer")
+            .arg("--mixing")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run case 2");
+        assert_eq!(out2.status.code(), Some(1), "case 2 must exit 1");
+        let mut cur2 = std::io::Cursor::new(&out2.stdout);
+        let mut frames2 = Vec::new();
+        while let Some(msg) = PipeMessage::decode(&mut cur2).expect("decode pipe 2") {
+            frames2.push(msg);
+        }
+        assert!(
+            frames2.is_empty(),
+            "case 2 must not bind RPC or emit --pipetx listener events before ticketbuyer validation fails; got {frames2:?}"
+        );
     }
-    assert!(
-        frames2.is_empty(),
-        "case 2 must not bind RPC or emit --pipetx listener events before ticketbuyer validation fails; got {frames2:?}"
-    );
 
     // 3. Verify clean error message and "Closed wallet" log without spawning SPV sync.
     let out3 = Command::new(bin_path())

@@ -29,6 +29,7 @@ pub mod validate;
 
 pub use checkpoints::{
     TESTNET3_BLOCK_962928_HEIGHT, bad_checkpoint, checkpoint_hash, checkpoint_heights,
+    shipped_header_anchors,
 };
 pub use deployments::{
     AgendaInfo, AgendaStatus, DCP0001, DCP0002, DCP0003, DeploymentsQuerier, HardcodedDeployment,

@@ -528,9 +528,13 @@ pub fn derive_child_addresses(
     params: &Params,
 ) -> Result<Vec<Address>, purse_hdkeychain::Error> {
     let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0).min(4096));
+    let mut deriver = key.public_child_deriver();
     for i in 0..count {
-        match key.child(start.wrapping_add(i)) {
-            Ok(child) => out.push(hd_to_address(&child, params)),
+        match deriver.child_pub_key(start.wrapping_add(i)) {
+            Ok(pub_key) => out.push(Address::PubKeyHashEcdsaSecp256k1V0 {
+                net_id: params.pub_key_hash_addr_id,
+                hash: hash160(&pub_key),
+            }),
             Err(purse_hdkeychain::Error::InvalidChild) => continue,
             Err(err) => return Err(err),
         }

@@ -109,11 +109,31 @@ pub trait NetworkBackend: Send + Sync {
     fn rescan(&self, ctx: &Ctx, blocks: &[Hash], save: &mut RescanSave<'_>)
     -> Result<(), AnyError>;
 
+    /// Rescans `blocks`, invoking `on_subrange_done(end_idx_exclusive)` as
+    /// contiguous prefixes `blocks[..end_idx_exclusive]` complete so backends
+    /// with large [`Self::max_blocks_per_rescan`] windows (e.g. SPV's 3-stage
+    /// `R6`/`R7` pipeline) can keep wide multi-chunk overlap while still
+    /// advancing the wallet's processed marker and emitting 2,000-block
+    /// progress notifications incrementally.
+    fn rescan_with_progress(
+        &self,
+        ctx: &Ctx,
+        blocks: &[Hash],
+        save: &mut RescanSave<'_>,
+        on_subrange_done: &mut dyn FnMut(usize) -> Result<(), AnyError>,
+    ) -> Result<(), AnyError> {
+        self.rescan(ctx, blocks, save)?;
+        if !blocks.is_empty() {
+            on_subrange_done(blocks.len())?;
+        }
+        Ok(())
+    }
+
     /// Preferred maximum number of main-chain block hashes per [`Self::rescan`]
-    /// call when no per-2,000-block progress callback is attached. Defaults to
-    /// 2,000 (matching `dcrd`'s RPC `rescan` cap); SPV backends may raise this
-    /// so ADR-0014 `R6`/`R7` can overlap filter scanning with multi-peer block
-    /// fetching across wider ranges.
+    /// / [`Self::rescan_with_progress`] call. Defaults to 2,000 (matching
+    /// `dcrd`'s RPC `rescan` cap); SPV backends raise this so ADR-0014
+    /// `R6`/`R7` overlap filter scanning with multi-peer block fetching across
+    /// wider ranges.
     fn max_blocks_per_rescan(&self) -> usize {
         2000
     }

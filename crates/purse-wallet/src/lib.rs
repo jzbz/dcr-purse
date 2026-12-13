@@ -512,7 +512,7 @@ pub use chain_read::{BlockIdentifier, BlockInfo, MissingCFilterProgress};
 pub use consolidate::{CONSOLIDATION_MIN_CONF, MAINNET_CONSOLIDATION_MAX_TX_SIZE};
 pub use createtx::OutputSelectionAlgorithm;
 pub use ctx::{CANCELED, Cancel, Ctx};
-pub use gcs_fast::{PreparedFilterScripts, match_cfilters_v2_into};
+pub use gcs_fast::{OwnedPreparedFilterScripts, PreparedFilterScripts, match_cfilters_v2_into};
 pub use lock::{LockEvent, LockLog, Timeout};
 pub use message::{
     SIGNED_MESSAGE_MAGIC, ZERO_KEY_TEXT, message_hash, normalize_hash, recover_compact_error_text,

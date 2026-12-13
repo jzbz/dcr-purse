@@ -326,6 +326,7 @@ fn execute_single_hop(
 ) -> Result<RawHttpResponse, io::Error> {
     let dial_addr = url.dial_addr();
     let tcp = dial_tcp(ctx, &dial_addr, opts.dialer, opts.connect_timeout)?;
+    let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(CANCEL_POLL_SLICE));
     let _ = tcp.set_write_timeout(Some(opts.io_timeout));
 
@@ -410,7 +411,10 @@ fn dial_tcp(
             return Err(io::Error::other("context canceled"));
         }
         match TcpStream::connect_timeout(&sock, per_addr) {
-            Ok(s) => return Ok(s),
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                return Ok(s);
+            }
             Err(e) => last_err = Some(e),
         }
     }

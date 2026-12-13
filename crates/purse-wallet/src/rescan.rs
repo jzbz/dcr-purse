@@ -40,9 +40,6 @@ use crate::network::NetworkBackend;
 use crate::unmined::unix_now;
 use crate::wallet::Wallet;
 
-/// Go's `maxBlocksPerRescan` (`wallet/rescan.go:21`).
-const MAX_BLOCKS_PER_RESCAN: usize = 2000;
-
 /// Go's batch threshold for flushing rescanned transactions (`wallet/rescan.go:305`).
 const RESCAN_TX_FLUSH_THRESHOLD: usize = 256;
 
@@ -486,11 +483,7 @@ impl Wallet {
         let mut inclusive = true;
         let mut sync_session = self.store().initial_sync();
 
-        let batch_cap = if progress.is_some() {
-            MAX_BLOCKS_PER_RESCAN
-        } else {
-            n.max_blocks_per_rescan().max(1)
-        };
+        let batch_cap = n.max_blocks_per_rescan().max(1);
 
         let res: Result<(), AnyError> = (|| {
             loop {
@@ -512,9 +505,8 @@ impl Wallet {
                     break;
                 }
 
-                let total_len = i32::try_from(rescan_blocks.len())
+                let _total_len = i32::try_from(rescan_blocks.len())
                     .map_err(|_| e!(Kind::Invalid, "rescan batch exceeds i32::MAX"))?;
-                let through = height.saturating_add(total_len).saturating_sub(1);
 
                 // Genesis block is not rescanned (`wallet/rescan.go:246-253`).
                 let scan_slice: &[Hash] = if height == 0 {
@@ -527,17 +519,20 @@ impl Wallet {
                     &rescan_blocks[..]
                 };
 
-                let mut pending: Vec<(Hash, Vec<MsgTx>)> = Vec::new();
-                let mut pending_txs: usize = 0;
+                let pending: std::cell::RefCell<Vec<(Hash, Vec<MsgTx>)>> =
+                    std::cell::RefCell::new(Vec::new());
+                let pending_txs: std::cell::Cell<usize> = std::cell::Cell::new(0);
 
                 let mut save_cb = |block_hash: &Hash, txs: &[MsgTx]| -> Result<(), AnyError> {
-                    pending_txs = pending_txs.saturating_add(txs.len());
-                    pending.push((*block_hash, txs.to_vec()));
-                    if pending_txs >= RESCAN_TX_FLUSH_THRESHOLD {
-                        pending_txs = 0;
+                    let next_count = pending_txs.get().saturating_add(txs.len());
+                    pending_txs.set(next_count);
+                    pending.borrow_mut().push((*block_hash, txs.to_vec()));
+                    if next_count >= RESCAN_TX_FLUSH_THRESHOLD {
+                        pending_txs.set(0);
+                        let mut batch = pending.borrow_mut();
                         let mut locked = self.outpoints();
                         self.store().update(|dbtx| -> Result<(), AnyError> {
-                            for (bh, btxs) in pending.iter() {
+                            for (bh, btxs) in batch.iter() {
                                 self.save_rescanned_block(
                                     ctx,
                                     dbtx,
@@ -549,42 +544,68 @@ impl Wallet {
                             }
                             Ok(())
                         })?;
-                        pending.clear();
+                        batch.clear();
                     }
                     Ok(())
                 };
-                n.rescan(ctx, scan_slice, &mut save_cb)?;
+
+                let prev_end: std::cell::Cell<usize> = std::cell::Cell::new(0);
+                let mut on_subrange_done = |sub_end: usize| -> Result<(), AnyError> {
+                    if sub_end == 0 || sub_end <= prev_end.get() || sub_end > scan_slice.len() {
+                        return Ok(());
+                    }
+                    prev_end.set(sub_end);
+                    let sub_last_hash = scan_slice[sub_end.saturating_sub(1)];
+                    let sub_len_i32 = i32::try_from(sub_end)
+                        .map_err(|_| e!(Kind::Invalid, "rescan subrange exceeds i32::MAX"))?;
+                    let sub_through = height.saturating_add(sub_len_i32).saturating_sub(1);
+
+                    // When no wallet transactions were found in this subrange,
+                    // advance the rescan marker via `InitialSync` relaxed
+                    // durability (ADR-0014 R5). When transactions were found,
+                    // save them and advance the marker in ONE durable
+                    // transaction.
+                    let mut batch = pending.borrow_mut();
+                    if batch.is_empty() {
+                        sync_session
+                            .batch(|b| b.set_processed_marker(&Hash32(sub_last_hash.0)))
+                            .map_err(|err| AnyError::new(err.to_string()))?;
+                    } else {
+                        pending_txs.set(0);
+                        let mut locked = self.outpoints();
+                        self.store().update(|dbtx| -> Result<(), AnyError> {
+                            for (bh, btxs) in batch.iter() {
+                                self.save_rescanned_block(
+                                    ctx,
+                                    dbtx,
+                                    &mut locked,
+                                    bh,
+                                    btxs,
+                                    received,
+                                )?;
+                            }
+                            self.tx_store()
+                                .update_processed_txs_block_marker(dbtx, &Hash32(sub_last_hash.0))
+                        })?;
+                        batch.clear();
+                    }
+                    drop(batch);
+
+                    if let Some(ch) = progress {
+                        let _ = ch.send(RescanProgress {
+                            err: None,
+                            scanned_through: sub_through,
+                        });
+                    }
+                    Ok(())
+                };
+
+                n.rescan_with_progress(ctx, scan_slice, &mut save_cb, &mut on_subrange_done)?;
+                if prev_end.get() < scan_slice.len() {
+                    on_subrange_done(scan_slice.len())?;
+                }
 
                 let last_hash = scan_slice[scan_slice.len().saturating_sub(1)];
-                // When no wallet transactions were found in this range, advance
-                // the rescan marker via `InitialSync` relaxed durability
-                // (ADR-0014 R5). When transactions were found, save them and
-                // advance the marker in ONE durable transaction (cutting 2
-                // fsyncs/range to 1 while preserving W1 durability on wallet
-                // rows).
-                if pending.is_empty() {
-                    sync_session
-                        .batch(|b| b.set_processed_marker(&Hash32(last_hash.0)))
-                        .map_err(|err| AnyError::new(err.to_string()))?;
-                } else {
-                    let mut locked = self.outpoints();
-                    self.store().update(|dbtx| -> Result<(), AnyError> {
-                        for (bh, btxs) in pending.iter() {
-                            self.save_rescanned_block(ctx, dbtx, &mut locked, bh, btxs, received)?;
-                        }
-                        self.tx_store()
-                            .update_processed_txs_block_marker(dbtx, &Hash32(last_hash.0))
-                    })?;
-                    pending.clear();
-                }
-
-                if let Some(ch) = progress {
-                    let _ = ch.send(RescanProgress {
-                        err: None,
-                        scanned_through: through,
-                    });
-                }
-
                 let scanned_len = i32::try_from(scan_slice.len())
                     .map_err(|_| e!(Kind::Invalid, "rescan batch exceeds i32::MAX"))?;
                 rescan_from = last_hash;

@@ -440,11 +440,13 @@ fn serve_fake_peer_conn(
                             break;
                         }
                     }
-                    let mut out: Vec<BlockHeader> = st.chain[start_idx..]
-                        .iter()
-                        .take(2000)
-                        .map(|b| b.header)
-                        .collect();
+                    let mut out: Vec<BlockHeader> = Vec::new();
+                    for b in st.chain[start_idx..].iter().take(2000) {
+                        out.push(b.header);
+                        if gh.0.hash_stop != Hash::ZERO && b.hash == gh.0.hash_stop {
+                            break;
+                        }
+                    }
                     if st.behavior.corrupt_pow_headers && !out.is_empty() {
                         // Set impossible difficulty target so PoW check fails.
                         out[0].bits = 0x0101_0000;
@@ -1805,4 +1807,98 @@ fn stage2_resets_resolved_birth_height_on_pipeline_invalidation() {
     let _ = run_handle.join().unwrap();
     bad_peer.shutdown();
     honest_peer.shutdown();
+}
+
+#[test]
+fn s8_parallel_anchor_header_streams_and_untrusted_anchor_hint_safety() {
+    let tmp = tempfile::tempdir().unwrap();
+    let seed = [0x91u8; 32];
+    let params = simnet_params();
+
+    // Build a 4,200-block chain (> 2 getheaders batches of 2,000) so S8 anchor
+    // prefetch streams activate above `tip + 2,000`.
+    let mut chain = Vec::with_capacity(4_200);
+    let mut prev = params.genesis_block.header;
+    for h in 1..=4_200u32 {
+        let blk = mine_simnet_block(&prev, 1, Vec::new(), h);
+        prev = blk.header;
+        chain.push(blk);
+    }
+
+    let anchor_2500_hash = chain[2_499].hash;
+    let bogus_anchor_hash = Hash([0xee; 32]);
+
+    let mut peer1 = FakePeerHandle::spawn(chain.clone(), PeerBehavior::default());
+    let mut peer2 = FakePeerHandle::spawn(chain.clone(), PeerBehavior::default());
+    let mut peer3 = FakePeerHandle::spawn(chain.clone(), PeerBehavior::default());
+    let mut peer4 = FakePeerHandle::spawn(chain.clone(), PeerBehavior::default());
+
+    let birth = BirthState {
+        hash: Hash32([0u8; 32]),
+        height: 4_190,
+        time: 0,
+        set_from_height: true,
+        set_from_time: false,
+    };
+    let wallet = create_simnet_wallet(tmp.path(), seed, Some(birth));
+    wallet.unlock(b"priv", None).unwrap();
+
+    // Include one bogus unlinked anchor hint (height 2,100) alongside a valid
+    // anchor hint (height 2,500). S8 must treat anchors strictly as locator
+    // hints: never disconnect honest peers for the bogus hint, and link +
+    // validate the real segment at height 2,500 seamlessly.
+    let cfg = SyncerConfig {
+        header_anchors_override: Some(vec![(2_100, bogus_anchor_hash), (2_500, anchor_2500_hash)]),
+        max_backoff_override: Some(Duration::from_millis(50)),
+        ..SyncerConfig::default()
+    };
+    let syncer = fast_syncer(
+        Arc::clone(&wallet),
+        tmp.path(),
+        vec![
+            peer1.addr_string(),
+            peer2.addr_string(),
+            peer3.addr_string(),
+            peer4.addr_string(),
+        ],
+        cfg,
+    );
+
+    let (ctx, cancel) = Ctx::background().with_cancel();
+    let s_bg = Arc::clone(&syncer);
+    let c_bg = ctx.clone();
+    let run_handle = thread::spawn(move || s_bg.run(&c_bg));
+
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            syncer.synced_status().0 && wallet.main_chain_tip().1 == 4_200
+        }),
+        "S8 parallel anchor sync did not reach height 4,200 (tip={:?})",
+        wallet.main_chain_tip()
+    );
+    for (idx, p) in [&peer1, &peer2, &peer3, &peer4].iter().enumerate() {
+        assert_eq!(
+            p.disconnect_count.load(Ordering::Acquire),
+            0,
+            "peer {} unexpectedly disconnected during S8 sync",
+            idx + 1
+        );
+    }
+
+    // Also exercise multi-peer sliding-window `NetworkBackend::cfilters_v2`
+    // across 350 below-birthday blocks (> 3 chunks of 100 filters).
+    let below_hashes: Vec<Hash> = chain[0..350].iter().map(|b| b.hash).collect();
+    let proofs = purse_wallet::NetworkBackend::cfilters_v2(&*syncer, &ctx, &below_hashes)
+        .expect("sliding-window cfilters_v2");
+    assert_eq!(proofs.len(), 350);
+    for (blk, fp) in chain[0..350].iter().zip(proofs.iter()) {
+        assert_eq!(fp.filter.bytes(), blk.filter.bytes());
+    }
+
+    cancel.cancel();
+    let _ = run_handle.join().unwrap();
+    peer1.shutdown();
+    peer2.shutdown();
+    peer3.shutdown();
+    peer4.shutdown();
 }

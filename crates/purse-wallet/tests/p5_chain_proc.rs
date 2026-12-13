@@ -730,3 +730,123 @@ fn chain_switch_initial_sync_emits_attached_block_transaction_notifications() {
     assert_eq!(tip_height, 3);
     assert_eq!(tip_hash, h3.block_hash());
 }
+
+#[test]
+fn prefetch_birthday_block_filter_fetches_filterless_in_chain_parent_and_rejects_bad_proof() {
+    let params = simnet_params();
+    let w = support::test_wallet(params.clone(), support::basic_config(), None);
+    let ctx = Ctx::background();
+    let bits = params.pow_limit_bits;
+    let gen_ts = i64::from(params.genesis_block.header.timestamp);
+
+    // Pending time birthday at gen_ts + 150: blocks 1 (+60) and 2 (+120) lie
+    // at/before T; block 3 (+180) resolves the birthday at its height-2 parent.
+    w.set_birth_state(&BirthState {
+        hash: Hash32([0u8; 32]),
+        time: gen_ts + 150,
+        height: 0,
+        set_from_time: true,
+        set_from_height: false,
+    })
+    .expect("set pending time birthday");
+
+    let h1 = make_child_header(&params.genesis_block.header, bits, 1, 60);
+    let h2 = make_child_header(&h1, bits, 2, 60);
+    let mut forest = SidechainForest::new();
+    w.chain_switch(
+        &ctx,
+        &mut forest,
+        &[
+            make_node(h1, false, Some(Vec::new())),
+            make_node(h2, false, Some(Vec::new())),
+        ],
+    )
+    .expect("connect filterless 1 & 2");
+
+    // Competing sidechain [h2_alt (filterless, ts <= T), h3_alt (with filter, ts > T)].
+    let marker = [0x99u8; 20];
+    let mut h2_alt = make_child_header(&h1, bits, 22, 60);
+    let cf2_alt = FilterV2::new(
+        blockcf2::B,
+        blockcf2::M,
+        blockcf2::key(&h2_alt.merkle_root),
+        &[&marker[..]],
+    )
+    .expect("cf2_alt");
+    h2_alt.stake_root = cf2_alt.hash();
+    let h3_alt = make_child_header(&h2_alt, bits, 33, 60);
+
+    let bad_cf = FilterV2::new(
+        blockcf2::B,
+        blockcf2::M,
+        blockcf2::key(&h2_alt.merkle_root),
+        &[&[0x11u8; 20][..]],
+    )
+    .expect("bad_cf");
+
+    // 1. Negative case: backend returning a mismatched filter for filterless
+    //    in-chain parent `h2_alt` must fail `chain_switch` rather than
+    //    committing a resolved birthday block without its filter.
+    let bad_backend = Arc::new(ScriptedBackend::new());
+    bad_backend.script_cfilters_v2(Ok(vec![FilterProof {
+        filter: bad_cf,
+        proof_index: 0,
+        proof: Vec::new(),
+    }]));
+    w.set_network_backend(Some(bad_backend));
+    let err = w
+        .chain_switch(
+            &ctx,
+            &mut forest,
+            &[
+                make_node(h2_alt, false, Some(Vec::new())),
+                make_node(h3_alt, true, Some(Vec::new())),
+            ],
+        )
+        .expect_err("bad proof for in-chain filterless birthday parent must fail chain_switch");
+    assert!(
+        err.is_kind(Kind::Consensus) || err.to_string().contains("cfilter"),
+        "expected commitment verification failure, got: {err}"
+    );
+    assert!(
+        w.birth_state().expect("bs").expect("some bs").set_from_time,
+        "failed chain_switch must leave pending time birthday unresolved"
+    );
+
+    // 2. Positive case: backend serving the valid committed filter for
+    //    filterless in-chain parent `h2_alt` succeeds and persists it.
+    let good_backend = Arc::new(ScriptedBackend::new());
+    good_backend.script_cfilters_v2(Ok(vec![FilterProof {
+        filter: cf2_alt.clone(),
+        proof_index: 0,
+        proof: Vec::new(),
+    }]));
+    w.set_network_backend(Some(good_backend));
+    w.chain_switch(
+        &ctx,
+        &mut forest,
+        &[
+            make_node(h2_alt, false, Some(Vec::new())),
+            make_node(h3_alt, true, Some(Vec::new())),
+        ],
+    )
+    .expect("reorg resolving birthday via filterless in-chain parent must succeed");
+
+    let bs = w.birth_state().expect("bs").expect("some bs");
+    assert!(!bs.set_from_time);
+    assert_eq!(bs.height, 2);
+    assert_eq!(bs.hash, Hash32(h2_alt.block_hash().0));
+
+    // Stored directly in tx_store (persisted, readable even without backend).
+    let (_, stored) = w
+        .cfilter_v2(&h2_alt.block_hash())
+        .expect("resolved birthday block h2_alt must have its cfilter persisted in store");
+    assert_eq!(stored.bytes(), cf2_alt.bytes());
+    let missing = w
+        .store()
+        .view(|mut r| w.tx_store().missing_cfilters_height(&mut r));
+    assert!(
+        matches!(missing, Err(ref e) if e.is_kind(Kind::NotExist)),
+        "expected no missing main-chain cfilters after resolving birthday, got: {missing:?}"
+    );
+}

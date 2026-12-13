@@ -264,28 +264,37 @@ impl Wallet {
             // (ADR-0019 FB12 (a) item 2).
             return Ok(None);
         }
-        // Only needed when the birthday block is ALREADY in the store (i.e.
-        // not itself being connected earlier in `chain` with its own filter).
-        if chain.iter().any(|n| n.hash == res_node.header.prev_block) {
-            return Ok(None);
-        }
-
         let parent_hash = res_node.header.prev_block;
-        let need_fetch: Option<BlockHeader> = self.store().view(|tx| {
-            let mut r = tx;
-            let ph32 = Hash32(parent_hash.0);
-            match self.tx_store().cfilter_v2(&mut r, &ph32) {
-                Ok(_) => Ok(None),
-                Err(err) if err.is_kind(Kind::NotExist) => {
-                    let raw = self.tx_store().get_block_header(&mut r, &ph32)?;
-                    Ok(Some(decode_header(&raw)?))
+        // If the birthday block is being connected earlier in `chain`:
+        // - when it already carries a filter, `extend_main_chain` persists it;
+        // - when it is filterless (e.g., an RPC-mode sidechain node pulled from
+        //   `SidechainForest`), fetch and verify its filter now using its
+        //   in-chain header so `chain_switch_received` persists it via
+        //   `put_cfilter_at` after connecting the node.
+        let parent_header: BlockHeader =
+            if let Some(in_chain_parent) = chain.iter().find(|n| n.hash == parent_hash) {
+                if in_chain_parent.filter_v2.is_some() {
+                    return Ok(None);
                 }
-                Err(err) => Err(err),
-            }
-        })?;
-        let Some(parent_header) = need_fetch else {
-            return Ok(None);
-        };
+                in_chain_parent.header
+            } else {
+                let need_fetch: Option<BlockHeader> = self.store().view(|tx| {
+                    let mut r = tx;
+                    let ph32 = Hash32(parent_hash.0);
+                    match self.tx_store().cfilter_v2(&mut r, &ph32) {
+                        Ok(_) => Ok(None),
+                        Err(err) if err.is_kind(Kind::NotExist) => {
+                            let raw = self.tx_store().get_block_header(&mut r, &ph32)?;
+                            Ok(Some(decode_header(&raw)?))
+                        }
+                        Err(err) => Err(err),
+                    }
+                })?;
+                let Some(hdr) = need_fetch else {
+                    return Ok(None);
+                };
+                hdr
+            };
 
         let Ok(backend) = self.network_backend() else {
             return Ok(None);

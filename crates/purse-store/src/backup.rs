@@ -896,6 +896,43 @@ impl Input {
     }
 }
 
+/// Ensures the verification scratch directory exists as a real directory
+/// (never a symlink or non-directory, and on Unix owned by the current user
+/// and not world-writable) before [`sweep_scratch`] reads and cleans it.
+fn prepare_scratch_dir(dir: &Path) -> Result<()> {
+    let check_dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let meta = match fs::symlink_metadata(check_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            create_private_dirs(dir).map(drop).map_err(Error::io)?;
+            fs::symlink_metadata(check_dir).map_err(Error::io)?
+        }
+        Err(e) => return Err(Error::io(e)),
+        Ok(m) => m,
+    };
+    if !meta.is_dir() {
+        return Err(Error::invalid("the scratch path is not a directory"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (meta.mode() & 0o002) != 0 {
+            return Err(Error::invalid("the scratch directory is world-writable"));
+        }
+        if let Ok(self_meta) = fs::metadata("/proc/self")
+            && meta.uid() != self_meta.uid()
+        {
+            return Err(Error::invalid(
+                "the scratch directory is not owned by the current user",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Removes every file of `dir` whose name begins with
 /// [`VERIFY_COPY_PREFIX`]: copies a killed verification left behind (on
 /// Unix only in the instant between creating a copy and removing its
@@ -1040,7 +1077,7 @@ pub fn verify_backup_with(
     // The handle is authoritative: the path may have changed since.
     let meta = regular_file(src.metadata())?;
     let input = Input::of(file, &meta);
-    create_private_dirs(scratch).map_err(Error::io)?;
+    prepare_scratch_dir(scratch)?;
     sweep_scratch(scratch, input.as_ref());
     let (copy, mut dst) = scratch_file(scratch)?;
     // On Unix the copy loses its name at once: the open handle keeps the

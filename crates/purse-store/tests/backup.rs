@@ -1457,3 +1457,46 @@ fn the_backup_record_round_trips_and_its_layout_is_pinned() {
     assert_ne!(STORE_FILE_NAME, "wallet.db");
     check_backup_name(STORE_FILE_NAME).expect("a portable name");
 }
+
+#[cfg(unix)]
+#[test]
+fn verify_refuses_symlink_or_file_scratch_without_sweeping_target() {
+    let mut rng = SplitMix64::from_env("verify-scratch-symlink");
+    let (store, _) = source(&mut rng, 5);
+    let root = scratch("verify-scratch-symlink");
+    let b = store
+        .backup(&root.join("backups"), "w", &info())
+        .expect("backup");
+
+    let target_dir = root.join("target");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    let canary = target_dir.join(format!("{VERIFY_COPY_PREFIX}canary"));
+    std::fs::write(&canary, b"do-not-delete").unwrap();
+
+    let scratch_link = root.join("scratch-link");
+    std::os::unix::fs::symlink(&target_dir, &scratch_link).unwrap();
+
+    let err = verify_backup(&b.path, &scratch_link, Some(NET))
+        .expect_err("verify_backup must refuse a symlink scratch directory");
+    assert_eq!(
+        err.kind(),
+        Kind::Invalid,
+        "expected Kind::Invalid for symlink scratch, got {err:?}"
+    );
+    assert!(
+        canary.exists(),
+        "symlink scratch must not be followed and swept"
+    );
+
+    let scratch_file = root.join("scratch-file");
+    std::fs::write(&scratch_file, b"not-a-dir").unwrap();
+    let err2 = verify_backup(&b.path, &scratch_file, Some(NET))
+        .expect_err("verify_backup must refuse a regular file scratch path");
+    assert_eq!(
+        err2.kind(),
+        Kind::Invalid,
+        "expected Kind::Invalid for file scratch, got {err2:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

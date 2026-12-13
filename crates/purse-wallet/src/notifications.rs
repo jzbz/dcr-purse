@@ -1148,6 +1148,12 @@ impl NotificationServer {
         cur.detached_blocks.push(header);
     }
 
+    /// Returns `true` if at least one [`TransactionNotifications`] subscriber
+    /// is currently registered.
+    pub fn has_tx_clients(&self) -> bool {
+        !self.inner.lock().tx_clients.is_empty()
+    }
+
     /// Go's `notifyAttachedBlock(header, blockHash)`
     /// (`wallet/notifications.go:288-304`).
     pub fn notify_attached_block(&self, header: BlockHeader, block_hash: Hash) {

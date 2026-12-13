@@ -560,6 +560,12 @@ impl Wallet {
                 detached_blocks: Vec::new(),
                 new_height: new_tip_height,
             });
+        if self.ntfn_server().has_tx_clients() {
+            for n in chain {
+                self.ntfn_server().notify_attached_block(n.header, n.hash);
+            }
+            self.ntfn_server().send_attached_block_notification();
+        }
 
         Ok(Vec::new())
     }

@@ -683,3 +683,50 @@ fn manual_tickets_skips_unknown_mined_sstx_and_updates_imported_sstx() {
         "imported SStx must be updated to mined at block 1"
     );
 }
+
+#[test]
+fn chain_switch_initial_sync_emits_attached_block_transaction_notifications() {
+    let params = simnet_params();
+    let w = support::test_wallet(params.clone(), support::basic_config(), None);
+    let ctx = Ctx::background();
+    let bits = params.pow_limit_bits;
+
+    let h1 = make_child_header(&params.genesis_block.header, bits, 11, 60);
+    let h2 = make_child_header(&h1, bits, 12, 60);
+    let h3 = make_child_header(&h2, bits, 13, 60);
+
+    // Pure extension without relevant_txs (takes the relaxed S3 fast path).
+    let b1 = make_node(h1, true, None);
+    let b2 = make_node(h2, true, None);
+    let b3 = make_node(h3, true, None);
+
+    let tx_client = w.ntfn_server().transaction_notifications();
+    let mut forest = SidechainForest::new();
+    let mut sync_session = w.store().initial_sync();
+    w.chain_switch_initial_sync(&ctx, &mut sync_session, &mut forest, &[b1, b2])
+        .expect("initial sync batch 1");
+
+    let ntfn = tx_client
+        .try_recv()
+        .expect("poll TransactionNotifications")
+        .expect("TransactionNotifications client must receive attached_blocks on chain_switch_initial_sync fast path");
+    assert_eq!(ntfn.attached_blocks.len(), 2);
+    assert_eq!(
+        ntfn.attached_blocks[0].header.expect("hdr1").block_hash(),
+        h1.block_hash()
+    );
+    assert_eq!(
+        ntfn.attached_blocks[1].header.expect("hdr2").block_hash(),
+        h2.block_hash()
+    );
+    assert!(ntfn.detached_blocks.is_empty());
+
+    // Dropping all subscribers keeps zero-subscriber initial sync working cleanly.
+    drop(tx_client);
+    w.chain_switch_initial_sync(&ctx, &mut sync_session, &mut forest, &[b3])
+        .expect("initial sync batch 2 without subscribers");
+    sync_session.finish().expect("finish initial sync");
+    let (tip_hash, tip_height) = w.main_chain_tip();
+    assert_eq!(tip_height, 3);
+    assert_eq!(tip_hash, h3.block_hash());
+}

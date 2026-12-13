@@ -2101,6 +2101,7 @@ impl Syncer {
         // FB1 / S15 birthday filter mask, and feeds `<= 100`-block chunks into
         // the K=40 sliding window immediately without waiting for previous batches!
         let mut resolved_birth_height: Option<u32> = None;
+        let mut last_gen = inv_gen.load(Ordering::Acquire);
         let mut dispatch_err: Option<AnyError> = None;
 
         while let Ok(batch) = in_rx.recv() {
@@ -2118,7 +2119,12 @@ impl Syncer {
                 });
                 break;
             }
-            if inv_gen.load(Ordering::Acquire) != batch.generation {
+            let cur_gen = inv_gen.load(Ordering::Acquire);
+            if cur_gen != last_gen {
+                last_gen = cur_gen;
+                resolved_birth_height = None;
+            }
+            if cur_gen != batch.generation {
                 continue;
             }
 

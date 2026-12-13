@@ -93,15 +93,20 @@ pub fn compute_cfilter_need_mask(
     let mut mask = vec![false; headers.len()];
     if let Some(ri) = resolve_idx {
         let resolved_h = headers[ri].height.saturating_sub(1);
+        let effective_h = if b.set_from_height {
+            resolved_h.min(b.height)
+        } else {
+            resolved_h
+        };
         for (i, h) in headers.iter().enumerate() {
             if i >= ri
-                || (h.height >= resolved_h && h.height > 0)
+                || (h.height >= effective_h && h.height > 0)
                 || (b.set_from_height && h.height >= b.height)
             {
                 mask[i] = true;
             }
         }
-        (mask, Some(resolved_h))
+        (mask, Some(effective_h))
     } else if b.set_from_height {
         for (i, h) in headers.iter().enumerate() {
             if h.height >= b.height {

@@ -1679,3 +1679,130 @@ fn handle_mix_invs_deduplicates_missing_prs() {
     let _ = run_handle.join().unwrap();
     peer.shutdown();
 }
+
+#[test]
+fn stage2_resets_resolved_birth_height_on_pipeline_invalidation() {
+    let params = simnet_params();
+    let tmp = tempfile::tempdir().unwrap();
+    let seed = [0x66u8; 32];
+
+    // 1. Unit check for PendingBoth (set_from_height=true, height=4; set_from_time=true,
+    //    resolves at height 9): updated resolved_birth_height must be capped at b.height (4).
+    let mut pb_headers = Vec::new();
+    let mut prev_pb = params.genesis_block.header;
+    for h in 1..=12u32 {
+        let blk = mine_simnet_block(&prev_pb, 10, Vec::new(), h);
+        prev_pb = blk.header;
+        pb_headers.push(blk.header);
+    }
+    let pb_birth = BirthState {
+        hash: Hash32([0u8; 32]),
+        height: 4,
+        time: i64::from(pb_headers[8].timestamp), // height 10 resolves -> parent is height 9
+        set_from_height: true,
+        set_from_time: true,
+    };
+    let (mask1, rbh1) = purse_spv::compute_cfilter_need_mask(Some(&pb_birth), None, &pb_headers);
+    assert_eq!(
+        rbh1,
+        Some(4),
+        "PendingBoth resolved height must be capped by b.height=4"
+    );
+    assert!(mask1[3], "height 4 must need cfilter in first batch");
+    let (mask2, _) = purse_spv::compute_cfilter_need_mask(Some(&pb_birth), rbh1, &pb_headers);
+    assert!(
+        mask2[3] && mask2[4] && mask2[8],
+        "PendingBoth subsequent batch must not drop cfilters between b.height and time-resolved height"
+    );
+
+    // 2. End-to-end Stage 2 invalidation check:
+    //    Time birthday at genesis + 55.
+    //    - Bad chain A (10 blocks, advertised height 15, corrupt_cfilters=true):
+    //      blocks 1..8 step by 5s (h8 = genesis+40), block 9 steps by 25s (h9 = genesis+65 > b.time)
+    //      -> resolves birthday at height 8! Stage 3 rejects corrupt cfilter, disconnects bad_peer,
+    //      and increments inv_gen.
+    //    - Honest chain B (12 blocks, honest):
+    //      blocks 1..3 step by 10s (h3 = genesis+30), block 4 steps by 35s (h4 = genesis+65 > b.time)
+    //      -> resolves birthday at height 3!
+    //    Stage 2 must reset resolved_birth_height on inv_gen advance so honest_peer is NOT
+    //    disconnected for missing filters 3..7.
+    let birth_time = i64::from(params.genesis_block.header.timestamp) + 55;
+    let mut chain_a = Vec::new();
+    let mut prev_a = params.genesis_block.header;
+    for h in 1..=10u32 {
+        let delta = if h == 9 { 25 } else { 5 };
+        let blk = mine_simnet_block(&prev_a, delta, Vec::new(), h);
+        prev_a = blk.header;
+        chain_a.push(blk);
+    }
+
+    let mut chain_b = Vec::new();
+    let mut prev_b = params.genesis_block.header;
+    for h in 1..=12u32 {
+        let delta = if h == 4 { 35 } else { 10 };
+        let blk = mine_simnet_block(&prev_b, delta, Vec::new(), h);
+        prev_b = blk.header;
+        chain_b.push(blk);
+    }
+
+    let mut bad_peer = FakePeerHandle::spawn(
+        chain_a,
+        PeerBehavior {
+            corrupt_cfilters: true,
+            advertised_height_override: Some(15),
+            ..PeerBehavior::default()
+        },
+    );
+    let mut honest_peer = FakePeerHandle::spawn(chain_b.clone(), PeerBehavior::default());
+
+    let birth = BirthState {
+        hash: Hash32([0u8; 32]),
+        height: 0,
+        time: birth_time,
+        set_from_height: false,
+        set_from_time: true,
+    };
+    let wallet = create_simnet_wallet(tmp.path(), seed, Some(birth));
+    let cfg = SyncerConfig {
+        require_tip_agreement: false,
+        max_backoff_override: Some(Duration::from_millis(50)),
+        ..SyncerConfig::default()
+    };
+    let syncer = fast_syncer(
+        Arc::clone(&wallet),
+        tmp.path(),
+        vec![bad_peer.addr_string(), honest_peer.addr_string()],
+        cfg,
+    );
+
+    let (ctx, cancel) = Ctx::background().with_cancel();
+    let s_bg = Arc::clone(&syncer);
+    let c_bg = ctx.clone();
+    let run_handle = thread::spawn(move || s_bg.run(&c_bg));
+
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            syncer.synced_status().0 && wallet.main_chain_tip().1 == 12
+        }),
+        "syncer did not recover onto honest peer chain B (tip={:?}, bad_dc={}, honest_dc={})",
+        wallet.main_chain_tip(),
+        bad_peer.disconnect_count.load(Ordering::Acquire),
+        honest_peer.disconnect_count.load(Ordering::Acquire),
+    );
+    assert_eq!(
+        honest_peer.disconnect_count.load(Ordering::Acquire),
+        0,
+        "honest peer must not be disconnected due to stale resolved_birth_height"
+    );
+    for h in 3..=12usize {
+        assert!(
+            wallet.cfilter_v2(&chain_b[h - 1].hash).is_ok(),
+            "missing cfilter at honest birthday-or-above height {h}"
+        );
+    }
+
+    cancel.cancel();
+    let _ = run_handle.join().unwrap();
+    bad_peer.shutdown();
+    honest_peer.shutdown();
+}

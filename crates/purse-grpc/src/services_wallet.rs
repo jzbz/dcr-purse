@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 
-use crossbeam_channel::bounded;
 use dcroxide_chainhash::Hash;
 use purse_wallet::RecvError;
 use purse_walletrpc as pb;
@@ -339,7 +338,7 @@ impl pb::wallet_service_server::WalletService for WalletServiceImpl {
         let (out_tx, out_rx) = mpsc::channel::<Result<pb::ConfirmationNotificationsResponse, Status>>(
             STREAM_BRIDGE_CAPACITY,
         );
-        let (watch_tx, watch_rx) = bounded::<(Vec<Hash>, i32)>(STREAM_BRIDGE_CAPACITY);
+        let (watch_tx, mut watch_rx) = mpsc::channel::<(Vec<Hash>, i32)>(STREAM_BRIDGE_CAPACITY);
 
         // Blocking watch worker executing client.watch in strict arrival order.
         let c_watch = Arc::clone(&client);
@@ -347,7 +346,7 @@ impl pb::wallet_service_server::WalletService for WalletServiceImpl {
         std::thread::Builder::new()
             .name("grpc-conf-watch".to_string())
             .spawn(move || {
-                for (hashes, stop_after) in watch_rx {
+                while let Some((hashes, stop_after)) = watch_rx.blocking_recv() {
                     if watch_ctx.is_done() {
                         break;
                     }
@@ -410,7 +409,7 @@ impl pb::wallet_service_server::WalletService for WalletServiceImpl {
                                 .await;
                             break;
                         }
-                        if watch_tx.send((hashes, req.stop_after)).is_err() {
+                        if watch_tx.send((hashes, req.stop_after)).await.is_err() {
                             break;
                         }
                     }

@@ -448,6 +448,11 @@ impl<T> ClientQueue<T> {
         drop(dropped);
     }
 
+    fn is_terminated(&self) -> bool {
+        let st = self.lock();
+        st.closed || st.canceled || st.overflowed.is_some()
+    }
+
     fn mark_closed(&self) {
         let dropped = {
             let mut st = self.lock();
@@ -1615,7 +1620,7 @@ impl ConfirmationNotificationsClient {
     /// enqueueing a [`ConfirmationBatch`] without waiting for [`Self::recv`]
     /// (ADR-0015 Decision item 6).
     pub fn watch(&self, tx_hashes: &[Hash], stop_after: i32) {
-        if tx_hashes.is_empty() || self.inner.ctx.is_done() {
+        if tx_hashes.is_empty() || self.inner.ctx.is_done() || self.inner.queue.is_terminated() {
             return;
         }
         let mut remaining: Vec<Hash> = tx_hashes.to_vec();

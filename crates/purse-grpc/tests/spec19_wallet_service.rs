@@ -331,6 +331,10 @@ struct TestHarness {
 
 impl TestHarness {
     fn start(prefix: &str, params: Params) -> Self {
+        Self::start_with_workers(prefix, params, None)
+    }
+
+    fn start_with_workers(prefix: &str, params: Params, worker_threads: Option<usize>) -> Self {
         let dir = TempDir::new(prefix);
         let db_dir = dir.path().join("db");
         fs::create_dir_all(&db_dir).expect("mkdir db");
@@ -367,7 +371,10 @@ impl TestHarness {
         let readiness = Arc::new(LoaderReadiness::new(loader));
         let router = GrpcRouter::new(Arc::clone(&svc_ctx));
         let lis = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let cfg = GrpcServerConfig::new(params, tls);
+        let mut cfg = GrpcServerConfig::new(params, tls);
+        if let Some(n) = worker_threads {
+            cfg.worker_threads = n;
+        }
         let server = GrpcServer::start(parent_ctx, cfg, readiness, router, vec![lis])
             .expect("start grpc server");
 
@@ -1161,4 +1168,141 @@ async fn test_get_c_filters_fetches_below_birthday_on_demand() {
                 .is_kind(purse_errors::Kind::NotExist)
         );
     }
+}
+
+#[tokio::test]
+async fn test_confirmation_notifications_does_not_block_tokio_worker_on_watch_backpressure() {
+    let params = simnet_params();
+    let h = TestHarness::start_with_workers("p12-wsvc-conf-bp", params, Some(1));
+    let ch1 = h.channel().await;
+    let ch2 = h.channel().await;
+
+    let mut loader = pb::wallet_loader_service_client::WalletLoaderServiceClient::new(ch1.clone());
+    let mut wallet1 = pb::wallet_service_client::WalletServiceClient::new(ch1);
+    let mut wallet2 = pb::wallet_service_client::WalletServiceClient::new(ch2);
+
+    loader
+        .create_wallet(pb::CreateWalletRequest {
+            public_passphrase: Vec::new(),
+            private_passphrase: b"priv123".to_vec(),
+            seed: vec![0x71u8; 32],
+            set_birth_time: false,
+            birth_time: 0,
+            set_birth_height: false,
+            birth_height: 0,
+        })
+        .await
+        .expect("create wallet");
+
+    // Populate TxMined with 500 rows so redb B-tree lookups inside
+    // ConfirmationNotificationsClient::watch traverse real pages (rather than
+    // short-circuiting on an empty table) and back-pressure watch_tx.
+    {
+        let w = h._ctx.loader.loaded_wallet().expect("loaded wallet");
+        w.store()
+            .update(|tx| -> Result<(), purse_errors::AnyError> {
+                let mut h1 = dcroxide_wire::BlockHeader::from_bytes(
+                    &[0u8; dcroxide_wire::MAX_BLOCK_HEADER_PAYLOAD],
+                )
+                .expect("zero header")
+                .0;
+                h1.version = 1;
+                h1.vote_bits = 1;
+                h1.prev_block = simnet_params().genesis_hash;
+                h1.height = 1;
+                h1.timestamp = simnet_params()
+                    .genesis_block
+                    .header
+                    .timestamp
+                    .saturating_add(60);
+                h1.bits = simnet_params().pow_limit_bits;
+                let bh = purse_store::Hash32(h1.block_hash().0);
+                let (_, gen_cf) = w.cfilter_v2(&simnet_params().genesis_hash)?;
+                w.tx_store().extend_main_chain(
+                    tx,
+                    &purse_store::HeaderBytes(h1.serialize()),
+                    &bh,
+                    Some(gen_cf.bytes()),
+                )?;
+                for i in 0u32..500 {
+                    let m = MsgTx {
+                        ser_type: TxSerializeType::Full,
+                        version: 1,
+                        tx_in: vec![TxIn {
+                            previous_out_point: OutPoint {
+                                hash: Hash::from([0x11; 32]),
+                                index: i,
+                                tree: 0,
+                            },
+                            sequence: u32::MAX,
+                            value_in: 100_000,
+                            block_height: 0,
+                            block_index: 0,
+                            signature_script: Vec::new(),
+                        }],
+                        tx_out: vec![TxOut {
+                            value: 90_000,
+                            version: 0,
+                            pk_script: vec![0x6a, 0x04, 0x01, 0x02, 0x03, 0x04],
+                        }],
+                        lock_time: i,
+                        expiry: 0,
+                    };
+                    let rec = purse_udb::txstore::TxRecord::from_msg_tx(m, 1_700_000_000)?;
+                    w.tx_store().insert_mined_tx(tx, &rec, &bh)?;
+                }
+                Ok(())
+            })
+            .expect("populate TxMined");
+    }
+
+    // Pre-build 24 watch batches (25,000 hashes each) BEFORE opening the stream
+    // so client-side allocation/cloning never contends with the Ping measurement.
+    let mut base_hashes = Vec::with_capacity(25_000);
+    for i in 0u32..25_000 {
+        let mut h = [0u8; 32];
+        h[..4].copy_from_slice(&i.to_le_bytes());
+        base_hashes.push(h.to_vec());
+    }
+    let batches: Vec<pb::ConfirmationNotificationsRequest> = (0..24)
+        .map(|_| pb::ConfirmationNotificationsRequest {
+            tx_hashes: base_hashes.clone(),
+            stop_after: 1,
+        })
+        .collect();
+
+    let (tx, rx) = mpsc::channel(32);
+    let _stream = wallet1
+        .confirmation_notifications(ReceiverStream::new(rx))
+        .await
+        .expect("open conf stream")
+        .into_inner();
+
+    for batch in batches {
+        tx.send(batch).await.expect("enqueue watch batch");
+    }
+
+    // Continuously send Ping on a second connection while the watch burst is in
+    // flight. With tokio::sync::mpsc::Sender::send(...).await, the sole Tokio
+    // worker thread yields on watch_tx backpressure so Ping completes promptly.
+    let mut max_ping = Duration::ZERO;
+    let deadline = std::time::Instant::now() + Duration::from_millis(800);
+    while std::time::Instant::now() < deadline {
+        let t0 = std::time::Instant::now();
+        let ping_res =
+            tokio::time::timeout(Duration::from_millis(80), wallet2.ping(pb::PingRequest {})).await;
+        let dt = t0.elapsed();
+        if dt > max_ping {
+            max_ping = dt;
+        }
+        ping_res
+            .expect("concurrent Ping stalled >80ms because ConfirmationNotifications blocked the Tokio worker thread")
+            .expect("Ping must succeed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(tx);
+    assert!(
+        max_ping < Duration::from_millis(80),
+        "max Ping latency during watch backpressure was {max_ping:?}"
+    );
 }

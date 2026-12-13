@@ -387,3 +387,81 @@ fn oracle_addrmgr_v3_parity_and_peers_json_interop() {
     assert!(book3.get_address().is_none());
     book3.stop();
 }
+
+#[test]
+fn addrbook_restart_does_not_reload_or_corrupt_buckets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let book = AddrBook::new(tmp.path(), None);
+
+    let tried_addr = net_addr_from_ip_port(
+        "1.1.1.1".parse().unwrap(),
+        9108,
+        ServiceFlag::NODE_NETWORK,
+        1_760_000_000,
+    );
+    let new_addr_1 = net_addr_from_ip_port(
+        "8.8.8.8".parse().unwrap(),
+        9108,
+        ServiceFlag::NODE_NETWORK,
+        1_760_000_010,
+    );
+    let new_addr_2 = net_addr_from_ip_port(
+        "8.8.4.4".parse().unwrap(),
+        9108,
+        ServiceFlag::NODE_NETWORK,
+        1_760_000_020,
+    );
+
+    // Cycle 1: populate both new and tried tables and persist.
+    book.start();
+    book.add_addresses(&[tried_addr.clone(), new_addr_1, new_addr_2], &tried_addr);
+    book.attempt(&tried_addr);
+    book.connected(&tried_addr);
+    book.good(&tried_addr);
+    book.stop();
+
+    // Cycles 2 & 3: restart on the same AddrBook instance (as spv_sync_loop does).
+    // Reloading peers.json onto a populated AddrManager corrupts new-bucket stats
+    // (causing get_address to panic) and duplicates tried_buckets entries.
+    for cycle in 2..=3u8 {
+        book.start();
+        for _ in 0..100 {
+            assert!(
+                book.get_address().is_some(),
+                "cycle {cycle}: get_address must return an entry without panicking"
+            );
+        }
+        let extra = net_addr_from_ip_port(
+            format!("9.9.9.{cycle}").parse().unwrap(),
+            9108,
+            ServiceFlag::NODE_NETWORK,
+            1_760_000_100 + i64::from(cycle),
+        );
+        book.add_addresses(&[extra], &tried_addr);
+        book.stop();
+    }
+
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(book.peers_file()).unwrap()).unwrap();
+    let tried_buckets = saved["TriedBuckets"]
+        .as_array()
+        .expect("TriedBuckets array in peers.json");
+    let mut tried_entries = Vec::new();
+    for bucket in tried_buckets {
+        for entry in bucket.as_array().unwrap() {
+            tried_entries.push(entry.as_str().unwrap().to_string());
+        }
+    }
+    let unique: std::collections::HashSet<&str> =
+        tried_entries.iter().map(String::as_str).collect();
+    assert_eq!(
+        tried_entries.len(),
+        unique.len(),
+        "tried_buckets must not contain duplicate entries across restarts: {tried_entries:?}"
+    );
+    assert!(
+        unique.contains("1.1.1.1:9108"),
+        "promoted peer must remain in tried_buckets"
+    );
+    assert!(book.need_more_addresses());
+}

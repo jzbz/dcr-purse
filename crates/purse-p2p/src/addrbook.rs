@@ -65,12 +65,13 @@ fn now_unix_secs() -> i64 {
 ///
 /// Unlike Go's `addrmgr.AddrManager` (`Q-02`), [`AddrBook::start`] and
 /// [`AddrBook::stop`] can be called across multiple `Syncer::run` cycles:
-/// `peers.json` is loaded on start and persisted whenever dirty on every
-/// 10-minute tick and on every `stop()`.
+/// `peers.json` is loaded once on first start and persisted whenever dirty on
+/// every 10-minute tick and on every `stop()`.
 pub struct AddrBook {
     data_dir: PathBuf,
     mgr: Arc<Mutex<AddrManager>>,
     dirty: Arc<AtomicBool>,
+    loaded: AtomicBool,
     log: Option<SubsystemLogger>,
     bg: Mutex<Option<(Sender<()>, JoinHandle<()>)>>,
 }
@@ -91,6 +92,7 @@ impl AddrBook {
             data_dir: data_dir.to_path_buf(),
             mgr: Arc::new(Mutex::new(AddrManager::new(data_dir))),
             dirty: Arc::new(AtomicBool::new(false)),
+            loaded: AtomicBool::new(false),
             log,
             bg: Mutex::new(None),
         }
@@ -104,7 +106,7 @@ impl AddrBook {
         if bg.is_some() {
             return;
         }
-        {
+        if !self.loaded.swap(true, Ordering::AcqRel) {
             let mut mgr = self.mgr.lock().unwrap_or_else(PoisonError::into_inner);
             match mgr.load_peers() {
                 PeersLoad::Loaded(n) => {
@@ -182,10 +184,11 @@ impl AddrBook {
         }
         if self.dirty.swap(false, Ordering::AcqRel) {
             let mut mgr = self.mgr.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Err(err) = mgr.save_peers()
-                && let Some(l) = &self.log
-            {
-                l.error(&format!("Failed to save peers.json: {err}"));
+            if let Err(err) = mgr.save_peers() {
+                self.dirty.store(true, Ordering::Release);
+                if let Some(l) = &self.log {
+                    l.error(&format!("Failed to save peers.json: {err}"));
+                }
             }
         }
     }

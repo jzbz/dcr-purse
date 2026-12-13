@@ -2164,19 +2164,13 @@ impl RemotePeer {
         }
 
         // Send all getcfilterv2 requests (pipelined), recording each send time.
-        for (idx, (h, _, sent_at)) in entries.iter_mut().enumerate() {
+        for (h, _, sent_at) in &mut entries {
             *sent_at = Instant::now();
             if let Err(err) = self.send_message(
                 ctx,
                 Message::GetCFilterV2(MsgGetCFilterV2 { block_hash: *h }),
             ) {
-                let mut map = self
-                    .requested_cfilters
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                for (rem_h, _, _) in &entries[idx..] {
-                    map.remove(rem_h);
-                }
+                self.unregister_cfilters(&entries);
                 return Err(err);
             }
         }
@@ -2188,7 +2182,13 @@ impl RemotePeer {
             let remaining = self.lp.cfg.stall_timeout.saturating_sub(sent_at.elapsed());
             let deadline = after(remaining);
             let cf = select! {
-                recv(rx) -> res => res.map_err(|_| self.disconnect_err())?,
+                recv(rx) -> res => match res {
+                    Ok(cf) => cf,
+                    Err(_) => {
+                        self.unregister_cfilters(&entries[idx..]);
+                        return Err(self.disconnect_err());
+                    }
+                },
                 recv(self.done_rx) -> _ => {
                     self.unregister_cfilters(&entries[idx..]);
                     return Err(self.disconnect_err());
@@ -2204,7 +2204,13 @@ impl RemotePeer {
                     return Err(err);
                 }
             };
-            out.push(decode_filter_proof(cf, &op)?);
+            match decode_filter_proof(cf, &op) {
+                Ok(fp) => out.push(fp),
+                Err(err) => {
+                    self.unregister_cfilters(&entries[idx.saturating_add(1)..]);
+                    return Err(err);
+                }
+            }
         }
         Ok(out)
     }

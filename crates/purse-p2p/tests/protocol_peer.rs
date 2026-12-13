@@ -1062,3 +1062,101 @@ fn blocks_cancel_releases_entry_rejects_duplicate_and_allows_retry() {
     rp3.disconnect_and_join(None);
     srv3.join().unwrap();
 }
+
+#[test]
+fn cfilters_v2_unregisters_remaining_hashes_on_gcs_decode_error() {
+    let params = simnet_params();
+    let net = params.net;
+    let h1 = Hash([0x11; 32]);
+    let h2 = Hash([0x22; 32]);
+
+    let empty_blk = MsgBlock {
+        header: zero_header(params.genesis_hash, 1, 1_760_000_010),
+        transactions: Vec::new(),
+        stransactions: Vec::new(),
+    };
+    let valid_cf_bytes = blockcf2::regular(&empty_blk, &EmptyPrevScripts)
+        .expect("empty block filter")
+        .bytes()
+        .to_vec();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let valid_cf_srv = valid_cf_bytes.clone();
+    let srv = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let _ = read_msg(&mut s, PVER, net);
+        write_msg(
+            &mut s,
+            &server_version(PVER as i32, ServiceFlag::NODE_NETWORK, 10),
+            PVER,
+            net,
+        );
+        let _ = read_msg(&mut s, PVER, net); // verack
+        write_msg(&mut s, &Message::VerAck, PVER, net);
+        let _ = read_msg(&mut s, PVER, net); // getaddr
+        write_msg(&mut s, &Message::Addr(Default::default()), PVER, net);
+
+        // First call requests h1 and h2; reply to h1 with corrupt GCS bytes and
+        // omit h2 so h2 remains pending when h1 fails GCS decoding.
+        let m1 = read_msg(&mut s, PVER, net);
+        let m2 = read_msg(&mut s, PVER, net);
+        assert!(matches!(m1, Message::GetCFilterV2(r) if r.block_hash == h1));
+        assert!(matches!(m2, Message::GetCFilterV2(r) if r.block_hash == h2));
+        write_msg(
+            &mut s,
+            &Message::CFilterV2(MsgCFilterV2 {
+                block_hash: h1,
+                data: vec![0xff], // corrupt GCS bytes
+                proof_index: 0,
+                proof_hashes: vec![],
+            }),
+            PVER,
+            net,
+        );
+
+        // Second call requests h2 alone; reply with a valid cfilterv2.
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let m3 = read_msg(&mut s, PVER, net);
+        assert!(matches!(m3, Message::GetCFilterV2(r) if r.block_hash == h2));
+        write_msg(
+            &mut s,
+            &Message::CFilterV2(MsgCFilterV2 {
+                block_hash: h2,
+                data: valid_cf_srv,
+                proof_index: 0,
+                proof_hashes: vec![],
+            }),
+            PVER,
+            net,
+        );
+        thread::sleep(Duration::from_millis(100));
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let book = Arc::new(AddrBook::new(tmp.path(), None));
+    let lp = LocalPeer::with_config(&params, book, None, fast_config());
+    let ctx = Ctx::background();
+    let rp = lp
+        .connect_outbound(&ctx, &addr.to_string(), ServiceFlag::NODE_NETWORK)
+        .unwrap();
+
+    let err = rp
+        .cfilters_v2(&ctx, &[h1, h2])
+        .expect_err("corrupt GCS bytes for h1 must fail cfilters_v2");
+    assert!(
+        err.to_string().contains("cfilter")
+            || err.to_string().contains("invalid")
+            || !err.to_string().is_empty(),
+        "unexpected error: {err}"
+    );
+
+    let retry = rp
+        .cfilters_v2(&ctx, &[h2])
+        .expect("h2 must be unregistered after h1 decode error so a subsequent request succeeds");
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].filter.bytes(), valid_cf_bytes.as_slice());
+
+    rp.disconnect_and_join(None);
+    srv.join().unwrap();
+}

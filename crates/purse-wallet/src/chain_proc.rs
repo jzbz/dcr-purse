@@ -362,7 +362,21 @@ impl Wallet {
 
         let mut watch = Vec::new();
         if let Some(txs) = &node.relevant_txs {
+            let manual_tickets = self.manual_tickets();
             for tx in txs {
+                // In manual ticket mode, tickets are only ever added to the
+                // wallet via AddTransaction. Skip relevant mined tickets unless
+                // they already exist in the wallet (wallet/chainntfns.go:64-69).
+                if manual_tickets && dcroxide_stake::is_sstx(tx) {
+                    let tx_hash = Hash32(tx.tx_hash().0);
+                    if !self
+                        .tx_store()
+                        .exists_tx(dbtx, &tx_hash)
+                        .map_err(|err| e!(op.clone(), err))?
+                    {
+                        continue;
+                    }
+                }
                 let rec = TxRecord::from_msg_tx(tx.clone(), received)
                     .map_err(|err| e!(op.clone(), err))?;
                 let ops = self

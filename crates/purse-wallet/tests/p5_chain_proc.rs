@@ -545,3 +545,141 @@ fn adr_0019_pending_time_birthday_genesis_and_fb11_fb13_filter_writes() {
         let _ = h3_alt;
     }
 }
+
+fn make_sstx_to(addr: &Address, value: i64, lock_time: u32) -> MsgTx {
+    let (_, p2pkh) = addr.payment_script();
+    let hash = *addr.hash160().expect("p2pkh hash160");
+
+    let mut sstx_script = Vec::with_capacity(1 + p2pkh.len());
+    sstx_script.push(dcroxide_txscript::OP_SSTX);
+    sstx_script.extend_from_slice(&p2pkh);
+
+    let mut commit_script = Vec::with_capacity(32);
+    commit_script.push(dcroxide_txscript::OP_RETURN);
+    commit_script.push(30); // OP_DATA_30
+    commit_script.extend_from_slice(&hash);
+    commit_script.extend_from_slice(&value.to_le_bytes());
+    commit_script.extend_from_slice(&0x5800u16.to_le_bytes());
+
+    let mut change_script = Vec::with_capacity(1 + p2pkh.len());
+    change_script.push(dcroxide_txscript::OP_SSTXCHANGE);
+    change_script.extend_from_slice(&p2pkh);
+
+    let tx = MsgTx {
+        ser_type: dcroxide_wire::TxSerializeType::Full,
+        version: 1,
+        tx_in: vec![TxIn {
+            previous_out_point: OutPoint {
+                hash: Hash::from([lock_time as u8; 32]),
+                index: lock_time,
+                tree: 0,
+            },
+            sequence: u32::MAX,
+            value_in: value + 10_000,
+            block_height: 0,
+            block_index: 0,
+            signature_script: vec![],
+        }],
+        tx_out: vec![
+            TxOut {
+                value,
+                version: 0,
+                pk_script: sstx_script,
+            },
+            TxOut {
+                value: 0,
+                version: 0,
+                pk_script: commit_script,
+            },
+            TxOut {
+                value: 0,
+                version: 0,
+                pk_script: change_script,
+            },
+        ],
+        lock_time,
+        expiry: 0,
+    };
+    assert!(
+        dcroxide_stake::is_sstx(&tx),
+        "constructed ticket must satisfy dcroxide_stake::is_sstx"
+    );
+    tx
+}
+
+#[test]
+fn manual_tickets_skips_unknown_mined_sstx_and_updates_imported_sstx() {
+    let params = simnet_params();
+    let mut cfg = support::basic_config();
+    cfg.manual_tickets = true;
+    let w = support::test_wallet(params.clone(), cfg, None);
+    let ctx = Ctx::background();
+    let addr = w
+        .new_external_address(&ctx, DEFAULT_ACCOUNT_NUM, GapPolicy::Wrap)
+        .expect("external address")
+        .address()
+        .clone();
+
+    let unknown_ticket = make_sstx_to(&addr, 100_000, 1);
+    let imported_ticket = make_sstx_to(&addr, 100_000, 2);
+    let regular_pay = pay_tx(&addr, 50_000, 3);
+
+    // Pre-import only `imported_ticket` as an unmined transaction.
+    w.add_transaction(&ctx, &imported_ticket)
+        .expect("import known ticket via add_transaction");
+
+    let bits = params.pow_limit_bits;
+    let h1 = make_child_header(&params.genesis_block.header, bits, 1, 60);
+    let b1 = make_node(
+        h1,
+        true,
+        Some(vec![
+            unknown_ticket.clone(),
+            imported_ticket.clone(),
+            regular_pay.clone(),
+        ]),
+    );
+    let mut forest = SidechainForest::new();
+    assert!(forest.add_block_node(b1));
+    let best = w.evaluate_best_chain(&mut forest).expect("eval b1");
+    w.chain_switch(&ctx, &mut forest, &best)
+        .expect("chain_switch b1");
+
+    let (unknown_exists, imported_exists, regular_exists) = w
+        .store()
+        .view(|mut r| -> Result<_, purse_errors::AnyError> {
+            Ok((
+                w.tx_store()
+                    .exists_tx(&mut r, &Hash32(unknown_ticket.tx_hash().0))?,
+                w.tx_store()
+                    .exists_tx(&mut r, &Hash32(imported_ticket.tx_hash().0))?,
+                w.tx_store()
+                    .exists_tx(&mut r, &Hash32(regular_pay.tx_hash().0))?,
+            ))
+        })
+        .expect("query tx_store");
+
+    assert!(
+        !unknown_exists,
+        "unknown mined SStx must be skipped when manual_tickets is enabled"
+    );
+    assert!(
+        imported_exists,
+        "previously imported SStx must remain recorded when mined"
+    );
+    assert!(
+        regular_exists,
+        "regular mined payment must still be recorded when manual_tickets is enabled"
+    );
+
+    let (summary, height, block_hash) = w
+        .transaction_summary(&imported_ticket.tx_hash())
+        .expect("imported ticket summary");
+    assert_eq!(summary.hash, imported_ticket.tx_hash());
+    assert_eq!(height, 1);
+    assert_eq!(
+        block_hash,
+        Some(h1.block_hash()),
+        "imported SStx must be updated to mined at block 1"
+    );
+}

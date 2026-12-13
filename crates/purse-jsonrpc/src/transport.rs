@@ -80,10 +80,86 @@ impl ReadBuf {
     }
 }
 
+/// Cap per-syscall `SO_SNDTIMEO` so stalled writers notice shutdown (`closed`)
+/// promptly without waiting for a full 2 s or 10 s write deadline.
+const WRITE_POLL_SLICE: Duration = Duration::from_millis(200);
+
+/// Write `buf` completely to `tcp` within an absolute wall-clock `timeout`,
+/// aborting promptly if `closed` is set (unless `ignore_closed` is true for
+/// the final RFC 6455 Close frame).
+fn write_all_deadline(
+    tcp: &mut TcpStream,
+    mut buf: &[u8],
+    timeout: Option<Duration>,
+    closed: &AtomicBool,
+    ignore_closed: bool,
+    last_timeout: &mut Option<Duration>,
+) -> io::Result<()> {
+    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+    while !buf.is_empty() {
+        if !ignore_closed && closed.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection closed",
+            ));
+        }
+        let slice = match deadline {
+            Some(dl) => {
+                let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "write deadline exceeded",
+                    ));
+                };
+                if rem.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "write deadline exceeded",
+                    ));
+                }
+                // Clamp >= 1 ms so sub-microsecond remainders never round down
+                // to {0, 0} (which disables SO_SNDTIMEO on POSIX).
+                Some(rem.min(WRITE_POLL_SLICE).max(Duration::from_millis(1)))
+            }
+            None => Some(WRITE_POLL_SLICE),
+        };
+        if *last_timeout != slice {
+            tcp.set_write_timeout(slice)?;
+            *last_timeout = slice;
+        }
+        match tcp.write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                if let Some(dl) = deadline
+                    && Instant::now() >= dl
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "write deadline exceeded",
+                    ));
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Lock-ordered full-duplex TLS server state.
 pub(crate) struct TlsShared {
     conn: Mutex<ServerConnection>,
     write_state: Mutex<(TcpStream, Option<Duration>, Vec<u8>)>,
+    closed: Arc<AtomicBool>,
 }
 
 impl TlsShared {
@@ -99,7 +175,18 @@ impl TlsShared {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write_plain(&self, plain: &[u8], timeout: Option<Duration>) -> io::Result<()> {
+    fn write_plain(
+        &self,
+        plain: &[u8],
+        timeout: Option<Duration>,
+        ignore_closed: bool,
+    ) -> io::Result<()> {
+        if !ignore_closed && self.closed.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection closed",
+            ));
+        }
         let mut st = self.lock_write_state();
         let (tcp, last_timeout, cipher) = &mut *st;
         cipher.clear();
@@ -113,17 +200,20 @@ impl TlsShared {
             }
         }
         if !cipher.is_empty() {
-            if *last_timeout != timeout {
-                tcp.set_write_timeout(timeout)?;
-                *last_timeout = timeout;
-            }
-            tcp.write_all(cipher)?;
+            write_all_deadline(
+                tcp,
+                cipher,
+                timeout,
+                &self.closed,
+                ignore_closed,
+                last_timeout,
+            )?;
         }
         Ok(())
     }
 
     fn flush_tls_writes(&self) -> io::Result<()> {
-        self.write_plain(&[], Some(WS_WRITE_DEADLINE))
+        self.write_plain(&[], Some(WS_WRITE_DEADLINE), false)
     }
 }
 
@@ -181,6 +271,7 @@ pub(crate) enum TransportWriter {
     Plain {
         tcp: TcpStream,
         last_timeout: Option<Duration>,
+        closed: Arc<AtomicBool>,
     },
     Tls {
         shared: Arc<TlsShared>,
@@ -193,15 +284,30 @@ impl TransportWriter {
         data: &[u8],
         timeout: Option<Duration>,
     ) -> io::Result<()> {
+        self.write_all_timeout_inner(data, timeout, false)
+    }
+
+    fn write_all_timeout_ignore_closed(
+        &mut self,
+        data: &[u8],
+        timeout: Option<Duration>,
+    ) -> io::Result<()> {
+        self.write_all_timeout_inner(data, timeout, true)
+    }
+
+    fn write_all_timeout_inner(
+        &mut self,
+        data: &[u8],
+        timeout: Option<Duration>,
+        ignore_closed: bool,
+    ) -> io::Result<()> {
         match self {
-            Self::Plain { tcp, last_timeout } => {
-                if *last_timeout != timeout {
-                    tcp.set_write_timeout(timeout)?;
-                    *last_timeout = timeout;
-                }
-                tcp.write_all(data)
-            }
-            Self::Tls { shared } => shared.write_plain(data, timeout),
+            Self::Plain {
+                tcp,
+                last_timeout,
+                closed,
+            } => write_all_deadline(tcp, data, timeout, closed, ignore_closed, last_timeout),
+            Self::Tls { shared } => shared.write_plain(data, timeout, ignore_closed),
         }
     }
 }
@@ -545,6 +651,7 @@ pub(crate) fn accept_transport(
         let shared = Arc::new(TlsShared {
             conn: Mutex::new(conn),
             write_state: Mutex::new((write_tcp, None, Vec::with_capacity(16 * 1024))),
+            closed: Arc::clone(&closed),
         });
         let reader = TransportReader::Tls {
             shared: Arc::clone(&shared),
@@ -578,6 +685,7 @@ pub(crate) fn accept_transport(
         let writer = TransportWriter::Plain {
             tcp: write_tcp,
             last_timeout: None,
+            closed: Arc::clone(&closed),
         };
         let closer = SocketCloser {
             tcp: Arc::new(closer_tcp),
@@ -973,11 +1081,12 @@ pub(crate) fn ws_read_next(reader: &mut TransportReader) -> io::Result<WsIncomin
 }
 
 /// Write an unmasked RFC 6455 server frame (text, pong, or close).
-pub(crate) fn ws_write_frame(
+pub(crate) fn ws_write_frame_inner(
     writer: &mut TransportWriter,
     opcode: u8,
     payload: &[u8],
     timeout: Duration,
+    ignore_closed: bool,
 ) -> io::Result<()> {
     let mut frame = Vec::with_capacity(10 + payload.len());
     frame.push(0x80 | (opcode & 0x0f));
@@ -992,7 +1101,11 @@ pub(crate) fn ws_write_frame(
         frame.extend_from_slice(&(len as u64).to_be_bytes());
     }
     frame.extend_from_slice(payload);
-    writer.write_all_timeout(&frame, Some(timeout))
+    if ignore_closed {
+        writer.write_all_timeout_ignore_closed(&frame, Some(timeout))
+    } else {
+        writer.write_all_timeout(&frame, Some(timeout))
+    }
 }
 
 /// Write a WebSocket text message frame (opcode 0x1).
@@ -1001,7 +1114,7 @@ pub(crate) fn ws_write_text(
     payload: &[u8],
     timeout: Duration,
 ) -> io::Result<()> {
-    ws_write_frame(writer, 0x1, payload, timeout)
+    ws_write_frame_inner(writer, 0x1, payload, timeout, false)
 }
 
 /// Write a WebSocket pong control frame (opcode 0xA).
@@ -1010,12 +1123,123 @@ pub(crate) fn ws_write_pong(
     payload: &[u8],
     timeout: Duration,
 ) -> io::Result<()> {
-    ws_write_frame(writer, 0xA, payload, timeout)
+    ws_write_frame_inner(writer, 0xA, payload, timeout, false)
 }
 
 /// Write a WebSocket normal-closure frame (opcode 0x8, status 1000) per
 /// Phase 7 OQ3 (a) (fixing Go Q3).
 pub(crate) fn ws_write_close(writer: &mut TransportWriter, timeout: Duration) -> io::Result<()> {
     let code: [u8; 2] = 1000u16.to_be_bytes();
-    ws_write_frame(writer, 0x8, &code, timeout)
+    ws_write_frame_inner(writer, 0x8, &code, timeout, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    #[test]
+    fn write_all_timeout_enforces_wall_clock_deadline_and_shutdown_interrupt() {
+        // 1. Slow-drip peer reading 1 byte every 50ms against a 250ms total
+        //    write deadline must time out near 250ms rather than resetting
+        //    SO_SNDTIMEO on every partial write.
+        let lis = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = lis.local_addr().expect("addr");
+        let client = TcpStream::connect(addr).expect("connect");
+        let (server, _) = lis.accept().expect("accept");
+        let (_reader, mut writer, closer) =
+            accept_transport(server, None).expect("split plain transport");
+
+        let stop_reader = Arc::new(AtomicBool::new(false));
+        let stop_reader_bg = Arc::clone(&stop_reader);
+        let reader_handle = std::thread::spawn(move || {
+            let mut client = client;
+            let _ = client.set_read_timeout(Some(Duration::from_millis(80)));
+            let mut b = [0u8; 64 * 1024];
+            while !stop_reader_bg.load(Ordering::Relaxed) {
+                let _ = client.read(&mut b);
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        });
+
+        let payload = vec![0xABu8; 16 * 1024 * 1024];
+        let (tx, rx) = mpsc::channel();
+        let writer_handle = std::thread::spawn(move || {
+            let start = Instant::now();
+            let res = writer.write_all_timeout(&payload, Some(Duration::from_millis(250)));
+            let _ = tx.send((res, start.elapsed()));
+        });
+
+        let recv = rx.recv_timeout(Duration::from_millis(1200));
+        stop_reader.store(true, Ordering::Relaxed);
+        closer.close();
+        let _ = reader_handle.join();
+        let _ = writer_handle.join();
+
+        let (res, elapsed) = recv
+            .expect("write_all_timeout must enforce 250ms wall-clock deadline against slow drip");
+        let err = res.expect_err("slow-drip write must fail with TimedOut");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::TimedOut,
+            "expected TimedOut, got {err:?} after {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "wall-clock deadline exceeded too slowly: {elapsed:?}"
+        );
+
+        // 2. Shutdown (`SocketCloser::wake_reader`) must interrupt an active
+        //    stalled write promptly rather than waiting for the 10s timeout.
+        let lis2 = TcpListener::bind("127.0.0.1:0").expect("bind 2");
+        let addr2 = lis2.local_addr().expect("addr 2");
+        let _stalled_client = TcpStream::connect(addr2).expect("connect 2");
+        let (server2, _) = lis2.accept().expect("accept 2");
+        let (_reader2, mut writer2, closer2) =
+            accept_transport(server2, None).expect("split plain transport 2");
+
+        let payload2 = vec![0xCDu8; 16 * 1024 * 1024];
+        let (tx2, rx2) = mpsc::channel();
+        let writer_handle2 = std::thread::spawn(move || {
+            let start = Instant::now();
+            let res = writer2.write_all_timeout(&payload2, Some(Duration::from_secs(10)));
+            let _ = tx2.send((res, start.elapsed()));
+        });
+
+        std::thread::sleep(Duration::from_millis(100));
+        closer2.wake_reader();
+
+        let recv2 = rx2.recv_timeout(Duration::from_millis(1200));
+        closer2.close();
+        drop(_stalled_client);
+        let _ = writer_handle2.join();
+
+        let (res2, elapsed2) =
+            recv2.expect("write_all_timeout must abort promptly after wake_reader() on shutdown");
+        assert!(
+            res2.is_err(),
+            "stalled write must return error on shutdown, got Ok after {elapsed2:?}"
+        );
+
+        // 3. After wake_reader(), ws_write_close still delivers the RFC 6455
+        //    Close frame on a non-stalled peer (preserving OQ3 (a) Q3).
+        let lis3 = TcpListener::bind("127.0.0.1:0").expect("bind 3");
+        let addr3 = lis3.local_addr().expect("addr 3");
+        let mut client3 = TcpStream::connect(addr3).expect("connect 3");
+        let (server3, _) = lis3.accept().expect("accept 3");
+        let (_reader3, mut writer3, closer3) =
+            accept_transport(server3, None).expect("split plain transport 3");
+        closer3.wake_reader();
+        ws_write_close(&mut writer3, Duration::from_millis(500))
+            .expect("ws_write_close must flush Close frame after wake_reader()");
+        let mut close_bytes = [0u8; 4];
+        client3
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("set read timeout");
+        client3
+            .read_exact(&mut close_bytes)
+            .expect("read Close frame");
+        assert_eq!(close_bytes, [0x88, 0x02, 0x03, 0xE8]);
+    }
 }

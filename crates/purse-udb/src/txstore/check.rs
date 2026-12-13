@@ -75,6 +75,7 @@
 //! writes each state Go's reproduced defects leave in these tables and
 //! holds both parts to accept it.
 
+use std::collections::HashMap;
 use std::ops::Bound;
 use std::path::Path;
 
@@ -358,9 +359,11 @@ fn unmined_records<R: TxRead + ?Sized>(r: &mut R) -> purse_store::Result<()> {
     ))
 }
 
-/// Invariant 4, by one walk of `unmined_inputs`.
+/// Invariant 4, by one walk of `unmined_inputs`, plus acyclicity of the
+/// unmined spend graph so `remove_unconfirmed` cannot loop on corrupt stores.
 fn unmined_inputs<R: TxRead + ?Sized>(r: &mut R) -> purse_store::Result<()> {
     let mut last: Option<(Hash32, MsgTx)> = None;
+    let mut edges: HashMap<Hash32, Vec<Hash32>> = HashMap::new();
     each::<UnminedInputs, R, _>(r, |r, op, spender| {
         if last.as_ref().is_none_or(|(h, _)| *h != spender) {
             let Some(row) = r.get::<TxUnmined>(&spender)? else {
@@ -377,16 +380,62 @@ fn unmined_inputs<R: TxRead + ?Sized>(r: &mut R) -> purse_store::Result<()> {
                 i.previous_out_point.hash.0 == op.hash.0 && i.previous_out_point.index == op.index
             })
         });
-        if spends {
-            Ok(())
-        } else {
-            bad(format!(
+        if !spends {
+            return bad(format!(
                 "unmined input {} names {}, which does not spend it",
                 show_op(&op),
                 display(&spender)
-            ))
+            ));
         }
-    })
+        if op.hash == spender {
+            return bad(format!(
+                "cycle in unmined_inputs involving {}",
+                display(&spender)
+            ));
+        }
+        if r.contains::<TxUnmined>(&op.hash)? {
+            edges.entry(op.hash).or_default().push(spender);
+        }
+        Ok(())
+    })?;
+
+    // Iterative 3-color DFS (0 = unvisited, 1 = visiting, 2 = done) over
+    // unmined spend edges to detect cycles of any length without recursing.
+    let mut state: HashMap<Hash32, u8> = HashMap::with_capacity(edges.len());
+    for &start in edges.keys() {
+        if state.get(&start).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        let mut stack: Vec<(Hash32, usize)> = vec![(start, 0)];
+        state.insert(start, 1);
+        while let Some((node, next_idx)) = stack.last_mut() {
+            let cur = *node;
+            let idx = *next_idx;
+            if let Some(nbrs) = edges.get(&cur)
+                && idx < nbrs.len()
+            {
+                *next_idx = idx.saturating_add(1);
+                let next = nbrs[idx];
+                match state.get(&next).copied().unwrap_or(0) {
+                    1 => {
+                        return bad(format!(
+                            "cycle in unmined_inputs involving {}",
+                            display(&next)
+                        ));
+                    }
+                    0 => {
+                        state.insert(next, 1);
+                        stack.push((next, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                state.insert(cur, 2);
+                stack.pop();
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Invariant 5, by one walk of `unspent`.

@@ -7143,3 +7143,121 @@ fn prune_unmined_expiry_boundary_and_stale_vote() {
         })
         .expect("commit");
 }
+
+#[test]
+fn cyclic_unmined_inputs_rejected_by_verify_backup_and_remove_unconfirmed() {
+    let info = purse_store::BackupInfo {
+        network: "testnet3",
+        version: "test",
+        time: 0,
+    };
+
+    // Case 1: 1-node self-loop H -> H in TxUnmined / UnminedInputs.
+    let (store1, ts1, _) = tx_store("testnet3");
+    let h_self = Hash32([0x91; 32]);
+    let tx_self = paying(&[(Hash(h_self.0), 0)], &[50_000], 1);
+    let tx_self_bytes = tx_self.serialize();
+    store1
+        .update(|tx| {
+            tx.put::<TxUnmined>(
+                &h_self,
+                &purse_store::TxUnminedRow {
+                    tx: tx_self_bytes.clone(),
+                    received: 1_700_000_000,
+                },
+            )?;
+            tx.put::<UnminedInputs>(
+                &purse_store::Outpoint {
+                    hash: h_self,
+                    index: 0,
+                },
+                &h_self,
+            )?;
+            Ok::<_, purse_store::Error>(())
+        })
+        .expect("write self-loop");
+
+    // Put verify_backup_on_backend FIRST so unfixed code fails here cleanly
+    // instead of looping infinitely inside remove_unconfirmed.
+    let img1 = Image::default();
+    store1
+        .backup_to_backend(img1.clone(), &info)
+        .expect("backup");
+    let err1 = purse_udb::txstore::verify_backup_on_backend(img1, Some("testnet3"))
+        .expect_err("self-loop unmined_inputs must be rejected by verify_backup");
+    assert!(
+        err1.inconsistency()
+            .is_some_and(|w| w.contains("cycle in unmined_inputs")),
+        "expected cycle inconsistency error, got: {err1}"
+    );
+
+    store1
+        .update(|tx| {
+            let err = ts1
+                .remove_unconfirmed(tx, &tx_self, &h_self)
+                .expect_err("remove_unconfirmed must reject self-loop cycle");
+            assert!(
+                err.is_kind(Kind::Io),
+                "expected Kind::Io on self-loop cycle, got: {err}"
+            );
+            Ok::<_, purse_store::Error>(())
+        })
+        .expect("update1");
+    store1.close().expect("close1");
+
+    // Case 2: 2-node cycle H1 <-> H2 in TxUnmined / UnminedInputs.
+    let (store2, ts2, _) = tx_store("testnet3");
+    let h1 = Hash32([0x92; 32]);
+    let h2 = Hash32([0x93; 32]);
+    let tx1 = paying(&[(Hash(h2.0), 0)], &[50_000], 1);
+    let tx2 = paying(&[(Hash(h1.0), 0)], &[50_000], 1);
+    let tx1_bytes = tx1.serialize();
+    let tx2_bytes = tx2.serialize();
+    store2
+        .update(|tx| {
+            tx.put::<TxUnmined>(
+                &h1,
+                &purse_store::TxUnminedRow {
+                    tx: tx1_bytes.clone(),
+                    received: 1_700_000_000,
+                },
+            )?;
+            tx.put::<TxUnmined>(
+                &h2,
+                &purse_store::TxUnminedRow {
+                    tx: tx2_bytes.clone(),
+                    received: 1_700_000_000,
+                },
+            )?;
+            tx.put::<UnminedInputs>(&purse_store::Outpoint { hash: h2, index: 0 }, &h1)?;
+            tx.put::<UnminedInputs>(&purse_store::Outpoint { hash: h1, index: 0 }, &h2)?;
+            Ok::<_, purse_store::Error>(())
+        })
+        .expect("write 2-node cycle");
+
+    let img2 = Image::default();
+    store2
+        .backup_to_backend(img2.clone(), &info)
+        .expect("backup");
+    let err2 = purse_udb::txstore::verify_backup_on_backend(img2, Some("testnet3"))
+        .expect_err("2-node cycle in unmined_inputs must be rejected by verify_backup");
+    assert!(
+        err2.inconsistency()
+            .is_some_and(|w| w.contains("cycle in unmined_inputs")),
+        "expected cycle inconsistency error, got: {err2}"
+    );
+
+    store2
+        .update(|tx| {
+            let err = ts2
+                .remove_unconfirmed(tx, &tx1, &h1)
+                .expect_err("remove_unconfirmed must reject 2-node cycle");
+            assert!(
+                err.is_kind(Kind::Io),
+                "expected Kind::Io on 2-node cycle, got: {err}"
+            );
+            Ok::<_, purse_store::Error>(())
+        })
+        .expect("update2");
+    store2.close().expect("close2");
+}

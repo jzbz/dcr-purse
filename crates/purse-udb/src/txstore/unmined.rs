@@ -6,7 +6,7 @@
 
 //! Unmined transactions (`wallet/udb/txunmined.go`, `kahnsort.go`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Bound;
 
 use dcroxide_stake::TxType;
@@ -247,6 +247,7 @@ impl TxStore {
         // One emptiness test of the multisig records instead of one lookup
         // per input of every removed transaction.
         let ms = any_multisig(tx)?;
+        let mut active = HashSet::from([*hash]);
         let mut stack = vec![Frame::new(msg_tx.clone(), *hash)];
         while let Some(top) = stack.last_mut() {
             let n_outs = u32::try_from(top.tx.tx_out.len()).unwrap_or(u32::MAX);
@@ -258,6 +259,13 @@ impl TxStore {
                         index: top.out,
                     };
                     if let Some(spender) = tx.get::<UnminedInputs>(&k).map_err(store_err)? {
+                        if !active.insert(spender) {
+                            return Err(e!(
+                                Kind::Io,
+                                format!("cycle in unmined_inputs involving {}", display(&spender))
+                            )
+                            .into());
+                        }
                         let rec = read_unmined(tx, &spender)?;
                         stack.push(Frame::new(rec.into_msg_tx(), spender));
                     }
@@ -285,6 +293,7 @@ impl TxStore {
             let Some(done) = stack.pop() else {
                 break;
             };
+            active.remove(&done.hash);
             if matches!(done.tx_type, TxType::SSGen | TxType::SSRtx) {
                 replace_unmined_spent(tx, done.tx_type, &done.tx, false)?;
             }

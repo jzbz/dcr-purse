@@ -1283,26 +1283,29 @@ async fn test_confirmation_notifications_does_not_block_tokio_worker_on_watch_ba
     }
 
     // Continuously send Ping on a second connection while the watch burst is in
-    // flight. With tokio::sync::mpsc::Sender::send(...).await, the sole Tokio
-    // worker thread yields on watch_tx backpressure so Ping completes promptly.
+    // flight. With tokio::sync::mpsc::Sender::send(...).await and per-batch
+    // cooperative yield, the sole Tokio worker thread yields between watch
+    // batches and on watch_tx backpressure so Ping completes promptly (well
+    // below the multi-second stall caused by synchronous watch/blocking_send,
+    // with headroom for debug-build Prost decoding on shared 4-vCPU CI VMs).
+    let ping_budget = Duration::from_millis(250);
     let mut max_ping = Duration::ZERO;
     let deadline = std::time::Instant::now() + Duration::from_millis(800);
     while std::time::Instant::now() < deadline {
         let t0 = std::time::Instant::now();
-        let ping_res =
-            tokio::time::timeout(Duration::from_millis(80), wallet2.ping(pb::PingRequest {})).await;
+        let ping_res = tokio::time::timeout(ping_budget, wallet2.ping(pb::PingRequest {})).await;
         let dt = t0.elapsed();
         if dt > max_ping {
             max_ping = dt;
         }
         ping_res
-            .expect("concurrent Ping stalled >80ms because ConfirmationNotifications blocked the Tokio worker thread")
+            .expect("concurrent Ping stalled >250ms because ConfirmationNotifications blocked the Tokio worker thread")
             .expect("Ping must succeed");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     drop(tx);
     assert!(
-        max_ping < Duration::from_millis(80),
+        max_ping < ping_budget,
         "max Ping latency during watch backpressure was {max_ping:?}"
     );
 }

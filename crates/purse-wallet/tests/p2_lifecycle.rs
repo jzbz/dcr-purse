@@ -909,7 +909,20 @@ fn timeout_after_fires_cancels_and_handles_i64_max_duration() {
 
     // 2. Maximum i64::MAX second duration does not overflow timespec and wakes cleanly on lock().
     #[cfg(target_os = "linux")]
-    let before_threads = std::fs::read_dir("/proc/self/task").unwrap().count();
+    fn count_unlock_timeout_threads() -> usize {
+        // Linux truncates thread comm names to 15 bytes ("wallet-unlock-t").
+        // Filtering by comm isolates Timeout::after threads from sibling tests
+        // running concurrently in the same test binary.
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                std::fs::read_to_string(entry.path().join("comm"))
+                    .is_ok_and(|comm| comm.trim() == "wallet-unlock-t")
+            })
+            .count()
+    }
+
     for _ in 0..15 {
         w.unlock(
             support::PRIV_PASS,
@@ -917,16 +930,25 @@ fn timeout_after_fires_cancels_and_handles_i64_max_duration() {
         )
         .expect("max timed unlock");
         assert!(w.unlocked());
+        #[cfg(target_os = "linux")]
+        assert!(
+            count_unlock_timeout_threads() >= 1,
+            "expected active wallet-unlock-timeout thread while timed unlock is armed"
+        );
         w.lock();
         assert!(w.locked());
     }
     #[cfg(target_os = "linux")]
     {
-        std::thread::sleep(Duration::from_millis(100));
-        let after_threads = std::fs::read_dir("/proc/self/task").unwrap().count();
-        assert!(
-            after_threads.saturating_sub(before_threads) < 3,
-            "cancelled i64::MAX Timeout::after threads leaked: before={before_threads}, after={after_threads}"
+        let reap_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut remaining = count_unlock_timeout_threads();
+        while remaining > 0 && std::time::Instant::now() < reap_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            remaining = count_unlock_timeout_threads();
+        }
+        assert_eq!(
+            remaining, 0,
+            "cancelled i64::MAX Timeout::after threads leaked: remaining={remaining}"
         );
     }
 }

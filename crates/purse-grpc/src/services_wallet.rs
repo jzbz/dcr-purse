@@ -430,6 +430,11 @@ impl pb::wallet_service_server::WalletService for WalletServiceImpl {
                         if !sent {
                             break;
                         }
+                        // Yield between watch batches so multiple pre-buffered
+                        // large ConfirmationNotificationsRequest frames cannot
+                        // monopolize a single Tokio worker thread before
+                        // `watch_tx` reaches capacity.
+                        tokio::task::yield_now().await;
                     }
                     Ok(None) => {
                         // Spec 19 §5.6.25 & Q8: client half-close ends with Unknown / "EOF".

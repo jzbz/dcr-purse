@@ -27,7 +27,7 @@ use dcroxide_wire::{
     MsgInitState, MsgInv, MsgMiningState, MsgPing, MsgPong, MsgTx, ServiceFlag, read_message,
     read_message_header, write_message,
 };
-use purse_ctx::Ctx;
+use purse_ctx::{Cancel, Ctx};
 use purse_errors::{AnyError, Error, Kind, Op};
 use purse_logging::SubsystemLogger;
 
@@ -593,6 +593,11 @@ impl LocalPeer {
             return Err(err_op(op, Kind::Io, ctx_err(ctx).to_string()));
         }
 
+        let total_deadline = Instant::now()
+            .checked_add(HANDSHAKE_TIMEOUT)
+            .unwrap_or_else(Instant::now);
+        let cancel_guard = HandshakeCancelGuard::new(ctx, &stream);
+
         let nonce = random_u64();
         let now_secs = now_unix_secs();
         let ver_msg = build_version_msg(
@@ -607,15 +612,28 @@ impl LocalPeer {
         let ver_bytes = write_message(&Message::Version(ver_msg), PVER, self.net)
             .map_err(|e| err_op(op, Kind::Io, e.to_string()))?;
 
-        let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
-        stream
-            .write_all(&ver_bytes)
-            .and_then(|()| stream.flush())
+        write_all_deadline(&mut stream, &ver_bytes, ctx, total_deadline)
             .map_err(|e| err_op(op, Kind::Io, e.to_string()))?;
 
-        let _ = stream.set_read_timeout(Some(self.cfg.handshake_read_timeout));
-        let first_msg = read_wire_message(&mut stream, PVER, self.net)
-            .map_err(|e| err_op(op, Kind::Io, e.to_string()))?;
+        let read_deadline = Instant::now()
+            .checked_add(self.cfg.handshake_read_timeout)
+            .map_or(total_deadline, |d| d.min(total_deadline));
+        let first_msg = read_wire_message_deadline(
+            &mut stream,
+            PVER,
+            self.net,
+            ctx,
+            read_deadline,
+            Some("version"),
+        )
+        .map_err(|err| match err {
+            HandshakeReadError::UnexpectedCommand => err_op(
+                op,
+                Kind::Protocol,
+                "first received message was not the version message",
+            ),
+            HandshakeReadError::Io(e) => err_op(op, Kind::Io, e.to_string()),
+        })?;
 
         let Message::Version(remote_ver) = first_msg else {
             return Err(err_op(
@@ -636,10 +654,13 @@ impl LocalPeer {
         let negotiated_pver = PVER.min(remote_pver);
         let verack_bytes = write_message(&Message::VerAck, negotiated_pver, self.net)
             .map_err(|e| err_op(op, Kind::Io, e.to_string()))?;
-        stream
-            .write_all(&verack_bytes)
-            .and_then(|()| stream.flush())
+        write_all_deadline(&mut stream, &verack_bytes, ctx, total_deadline)
             .map_err(|e| err_op(op, Kind::Io, e.to_string()))?;
+
+        if ctx.is_done() {
+            return Err(err_op(op, Kind::Io, ctx_err(ctx).to_string()));
+        }
+        cancel_guard.disarm();
 
         // Reset socket timeouts for the steady-state reader/writer loops.
         let _ = stream.set_read_timeout(Some(READ_POLL_SLICE));
@@ -2600,22 +2621,153 @@ fn parse_or_resolve_target(
     Ok((Some(sa.ip()), sa.port(), Some(na)))
 }
 
-fn read_wire_message<R: Read>(r: &mut R, pver: u32, net: CurrencyNet) -> io::Result<Message> {
+struct HandshakeCancelGuard {
+    completed: Arc<AtomicBool>,
+    _cancel: Cancel,
+}
+
+impl HandshakeCancelGuard {
+    fn new(ctx: &Ctx, stream: &TcpStream) -> Self {
+        let (hs_ctx, hs_cancel) = ctx.with_cancel();
+        let completed = Arc::new(AtomicBool::new(false));
+        if let Ok(shutdown_stream) = stream.try_clone() {
+            let completed_cb = Arc::clone(&completed);
+            hs_ctx.after_func(move || {
+                if !completed_cb.load(Ordering::Acquire) {
+                    let _ = shutdown_stream.shutdown(Shutdown::Both);
+                }
+            });
+        }
+        Self {
+            completed,
+            _cancel: hs_cancel,
+        }
+    }
+
+    fn disarm(self) {
+        self.completed.store(true, Ordering::Release);
+        drop(self);
+    }
+}
+
+enum HandshakeReadError {
+    UnexpectedCommand,
+    Io(io::Error),
+}
+
+fn read_wire_message_deadline(
+    stream: &mut TcpStream,
+    pver: u32,
+    net: CurrencyNet,
+    ctx: &Ctx,
+    deadline: Instant,
+    expected_command: Option<&str>,
+) -> Result<Message, HandshakeReadError> {
     let mut hdr = [0u8; MESSAGE_HEADER_SIZE];
-    r.read_exact(&mut hdr)?;
-    let parsed_hdr = read_message_header(&hdr, pver, net)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    let mut full =
-        Vec::with_capacity(MESSAGE_HEADER_SIZE.saturating_add(parsed_hdr.payload_len as usize));
-    full.extend_from_slice(&hdr);
-    full.resize(
-        MESSAGE_HEADER_SIZE.saturating_add(parsed_hdr.payload_len as usize),
-        0,
-    );
-    r.read_exact(&mut full[MESSAGE_HEADER_SIZE..])?;
-    let (msg, _) = read_message(&full, pver, net)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    read_exact_deadline(stream, &mut hdr, ctx, deadline).map_err(HandshakeReadError::Io)?;
+    let parsed_hdr = read_message_header(&hdr, pver, net).map_err(|e| {
+        HandshakeReadError::Io(io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    })?;
+    if expected_command.is_some_and(|cmd| parsed_hdr.command != cmd) {
+        return Err(HandshakeReadError::UnexpectedCommand);
+    }
+    let total = MESSAGE_HEADER_SIZE.saturating_add(parsed_hdr.payload_len as usize);
+    let mut full = vec![0u8; total];
+    full[..MESSAGE_HEADER_SIZE].copy_from_slice(&hdr);
+    read_exact_deadline(stream, &mut full[MESSAGE_HEADER_SIZE..], ctx, deadline)
+        .map_err(HandshakeReadError::Io)?;
+    let (msg, _) = read_message(&full, pver, net).map_err(|e| {
+        HandshakeReadError::Io(io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    })?;
     Ok(msg)
+}
+
+fn read_exact_deadline(
+    stream: &mut TcpStream,
+    mut buf: &mut [u8],
+    ctx: &Ctx,
+    deadline: Instant,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        if ctx.is_done() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                ctx_err(ctx).to_string(),
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "handshake read deadline exceeded",
+            ));
+        }
+        let _ = stream.set_read_timeout(Some(remaining.min(READ_POLL_SLICE)));
+        match stream.read(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF",
+                ));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn write_all_deadline(
+    stream: &mut TcpStream,
+    mut buf: &[u8],
+    ctx: &Ctx,
+    deadline: Instant,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        if ctx.is_done() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                ctx_err(ctx).to_string(),
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "handshake write deadline exceeded",
+            ));
+        }
+        let _ = stream.set_write_timeout(Some(remaining.min(READ_POLL_SLICE)));
+        match stream.write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => {
+                buf = &buf[n..];
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    stream.flush()
 }
 
 fn read_wire_message_interruptible<R: Read>(

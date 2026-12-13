@@ -601,3 +601,144 @@ fn seeder_http_gzip_concatenated_json_and_non_200_rejection() {
 
     h.join().unwrap();
 }
+
+#[test]
+fn handshake_enforces_total_deadline_command_check_and_ctx_cancel() {
+    use std::time::Instant;
+
+    let params = simnet_params();
+    let net = params.net;
+
+    // 1. Slow-drip version message: 1 byte every 50 ms must still fail at the
+    //    total handshake_read_timeout (250 ms), not reset SO_RCVTIMEO on every byte.
+    let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    let stop1 = Arc::new(AtomicBool::new(false));
+    let stop1_srv = Arc::clone(&stop1);
+    let ver_bytes = write_message(
+        &server_version(PVER as i32, ServiceFlag::NODE_NETWORK, 10),
+        PVER,
+        net,
+    )
+    .unwrap();
+    let srv1 = thread::spawn(move || {
+        let (mut s, _) = listener1.accept().unwrap();
+        let _ = read_msg(&mut s, PVER, net);
+        for &b in &ver_bytes {
+            if stop1_srv.load(Ordering::Acquire) {
+                break;
+            }
+            if s.write_all(&[b]).is_err() {
+                break;
+            }
+            let _ = s.flush();
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+
+    let tmp1 = tempfile::tempdir().unwrap();
+    let book1 = Arc::new(AddrBook::new(tmp1.path(), None));
+    let mut cfg1 = fast_config();
+    cfg1.handshake_read_timeout = Duration::from_millis(250);
+    let lp1 = LocalPeer::with_config(&params, book1, None, cfg1);
+    let t0 = Instant::now();
+    let res1 = lp1.connect_outbound(
+        &Ctx::background(),
+        &addr1.to_string(),
+        ServiceFlag::NODE_NETWORK,
+    );
+    let elapsed1 = t0.elapsed();
+    stop1.store(true, Ordering::Release);
+    let _ = srv1.join();
+    assert!(
+        res1.is_err(),
+        "slow-drip handshake must fail on total deadline, got Ok in {elapsed1:?}"
+    );
+    assert!(
+        elapsed1 < Duration::from_millis(900),
+        "slow-drip handshake must fail near 250 ms total deadline, took {elapsed1:?}"
+    );
+
+    // 2. Non-version header claiming a large 1 MiB payload must be rejected
+    //    immediately without waiting for payload bytes or allocating the payload.
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let stop2_srv = Arc::clone(&stop2);
+    let srv2 = thread::spawn(move || {
+        let (mut s, _) = listener2.accept().unwrap();
+        let _ = read_msg(&mut s, PVER, net);
+        let mut hdr = [0u8; MESSAGE_HEADER_SIZE];
+        hdr[0..4].copy_from_slice(&net.0.to_le_bytes());
+        hdr[4..9].copy_from_slice(b"block");
+        hdr[16..20].copy_from_slice(&1_000_000u32.to_le_bytes());
+        let _ = s.write_all(&hdr);
+        let _ = s.flush();
+        let start = Instant::now();
+        while !stop2_srv.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let tmp2 = tempfile::tempdir().unwrap();
+    let book2 = Arc::new(AddrBook::new(tmp2.path(), None));
+    let mut cfg2 = fast_config();
+    cfg2.handshake_read_timeout = Duration::from_secs(3);
+    let lp2 = LocalPeer::with_config(&params, book2, None, cfg2);
+    let t1 = Instant::now();
+    let err2 = lp2
+        .connect_outbound(
+            &Ctx::background(),
+            &addr2.to_string(),
+            ServiceFlag::NODE_NETWORK,
+        )
+        .expect_err("non-version pre-handshake header must fail");
+    let elapsed2 = t1.elapsed();
+    stop2.store(true, Ordering::Release);
+    let _ = srv2.join();
+    assert!(
+        err2.to_string()
+            .contains("first received message was not the version message"),
+        "expected protocol error for non-version header, got: {err2}"
+    );
+    assert!(
+        elapsed2 < Duration::from_millis(500),
+        "non-version header must fail immediately without waiting for payload, took {elapsed2:?}"
+    );
+
+    // 3. Cancelling ctx during a stalled handshake must abort promptly.
+    let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr3 = listener3.local_addr().unwrap();
+    let stop3 = Arc::new(AtomicBool::new(false));
+    let stop3_srv = Arc::clone(&stop3);
+    let srv3 = thread::spawn(move || {
+        let (mut s, _) = listener3.accept().unwrap();
+        let _ = read_msg(&mut s, PVER, net);
+        let start = Instant::now();
+        while !stop3_srv.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(4) {
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let tmp3 = tempfile::tempdir().unwrap();
+    let book3 = Arc::new(AddrBook::new(tmp3.path(), None));
+    let mut cfg3 = fast_config();
+    cfg3.handshake_read_timeout = Duration::from_secs(4);
+    let lp3 = LocalPeer::with_config(&params, book3, None, cfg3);
+    let (ctx3, cancel3) = Ctx::background().with_cancel();
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(120));
+        cancel3.cancel();
+    });
+    let t2 = Instant::now();
+    let res3 = lp3.connect_outbound(&ctx3, &addr3.to_string(), ServiceFlag::NODE_NETWORK);
+    let elapsed3 = t2.elapsed();
+    let _ = canceller.join();
+    stop3.store(true, Ordering::Release);
+    let _ = srv3.join();
+    assert!(res3.is_err(), "cancelled handshake must fail");
+    assert!(
+        elapsed3 < Duration::from_millis(800),
+        "cancelled handshake must abort promptly, took {elapsed3:?}"
+    );
+}

@@ -780,3 +780,104 @@ fn oq10_detached_start_block_and_coin_type_auto_upgrade_and_exists_variant() {
         3
     );
 }
+
+#[test]
+fn validate_pre_dcp0005_cfilters_fetches_below_birthday_when_connected() {
+    use std::sync::Arc;
+
+    let params = dcroxide_chaincfg::testnet3_params();
+    let w = support::test_wallet(params.clone(), support::basic_config(), None);
+    let bits = params.pow_limit_bits;
+
+    let mut backend = MockDiscoveryBackend::new();
+    let mut prev = params.genesis_block.header;
+    let mut headers = Vec::new();
+    let mut cfs = Vec::new();
+    for h in 1..=5u32 {
+        let mut hdr = make_child_header(&prev, bits, h + 300, 60);
+        let cf = FilterV2::new(
+            blockcf2::B,
+            blockcf2::M,
+            blockcf2::key(&hdr.merkle_root),
+            &[],
+        )
+        .expect("empty cf");
+        hdr.stake_root = cf.hash();
+        let bh = hdr.block_hash();
+        backend.filters.insert(
+            bh,
+            FilterProof {
+                filter: cf.clone(),
+                proof_index: 0,
+                proof: Vec::new(),
+            },
+        );
+        headers.push(hdr);
+        cfs.push(cf);
+        prev = hdr;
+    }
+
+    // Set resolved birthday at height 4 so heights 1..=3 are stored without filters.
+    w.set_birth_state(&BirthState {
+        hash: Hash32(headers[3].block_hash().0),
+        time: i64::from(headers[3].timestamp),
+        height: 4,
+        set_from_time: false,
+        set_from_height: false,
+    })
+    .expect("set birth");
+
+    w.store()
+        .update(|dbtx| -> Result<(), AnyError> {
+            for (i, hdr) in headers.iter().enumerate() {
+                let bh = hdr.block_hash();
+                let cf_opt = if i + 1 >= 4 {
+                    Some(cfs[i].bytes())
+                } else {
+                    None
+                };
+                w.tx_store().extend_main_chain(
+                    dbtx,
+                    &HeaderBytes(hdr.serialize()),
+                    &Hash32(bh.0),
+                    cf_opt,
+                )?;
+            }
+            Ok(())
+        })
+        .expect("extend below/above birthday");
+
+    // 1. Disconnected: must fail with Kind::NotExist on the first missing below-birthday filter.
+    let offline_err = w
+        .validate_pre_dcp0005_cfilters()
+        .expect_err("offline validate must fail");
+    assert!(
+        offline_err.is_kind(Kind::NotExist),
+        "expected NotExist when disconnected, got: {offline_err}"
+    );
+
+    // 2. Connected: must fetch filters 1..=3 on demand without persisting them,
+    //    advancing past NotExist to the pre-DCP0005 digest check.
+    let backend = Arc::new(backend);
+    w.set_network_backend(Some(Arc::clone(&backend) as Arc<dyn NetworkBackend>));
+    let connected_err = w
+        .validate_pre_dcp0005_cfilters()
+        .expect_err("5-block synthetic chain must fail digest check, not NotExist");
+    assert!(
+        !connected_err.is_kind(Kind::NotExist),
+        "connected validate_pre_dcp0005_cfilters must fetch below-birthday filters on demand instead of failing with NotExist: {connected_err}"
+    );
+    assert!(
+        connected_err.to_string().contains("cfilter"),
+        "expected pre-DCP0005 digest mismatch error, got: {connected_err}"
+    );
+
+    // Below-birthday filters 1..=3 must NOT have been persisted.
+    for hdr in &headers[0..3] {
+        assert!(
+            w.cfilter_v2(&hdr.block_hash())
+                .expect_err("must remain unpersisted")
+                .is_kind(Kind::NotExist)
+        );
+    }
+}

@@ -550,8 +550,13 @@ pub(crate) async fn get_c_filters(
         &ctx.parent_ctx,
         STREAM_BRIDGE_CAPACITY,
         move |stream_ctx, sender: StreamSender<pb::GetCFiltersResponse>| {
-            let res =
-                wallet.range_cfilters_v2(start_block, end_block, |block_hash, key, filter| {
+            let backend = wallet.network_backend().ok();
+            let res = wallet.range_cfilters_v2_or_fetch(
+                &stream_ctx,
+                backend.as_deref(),
+                start_block,
+                end_block,
+                |block_hash, key, filter| {
                     // Spec 19 §5.6.19: Send BEFORE checking ctx cancellation.
                     let msg = pb::GetCFiltersResponse {
                         key: key.to_vec(),
@@ -565,7 +570,8 @@ pub(crate) async fn get_c_filters(
                         return Err(err);
                     }
                     Ok(false)
-                });
+                },
+            );
             if let Err(err) = res {
                 let _ = sender.send(Err(translate_error(&err)));
             }

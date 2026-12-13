@@ -1551,3 +1551,129 @@ fn getpeerinfo_dcrdrpc_projects_schema_and_rejects_malformed_json() {
         "malformed dcrd getpeerinfo JSON must return -32603"
     );
 }
+
+#[test]
+fn getcfilterv2_fetches_below_birthday_on_demand_and_builds_genesis_offline() {
+    let dir = temp_test_dir("getcfilterv2-below-birthday");
+    let w = simnet_test_wallet(&dir);
+    let params = simnet_params();
+    let bits = params.pow_limit_bits;
+
+    let mut prev = params.genesis_block.header;
+    let mut headers = Vec::new();
+    let mut cfs = Vec::new();
+    for h in 1..=5u32 {
+        let mut hdr =
+            dcroxide_wire::BlockHeader::from_bytes(&[0u8; dcroxide_wire::MAX_BLOCK_HEADER_PAYLOAD])
+                .expect("zero header")
+                .0;
+        hdr.version = 1;
+        hdr.vote_bits = 1;
+        hdr.prev_block = prev.block_hash();
+        hdr.height = h;
+        hdr.timestamp = prev.timestamp + 60;
+        hdr.bits = bits;
+        hdr.nonce = h + 100;
+        let marker = [u8::try_from(h).expect("h"); 20];
+        let cf = FilterV2::new(
+            dcroxide_gcs::blockcf2::B,
+            dcroxide_gcs::blockcf2::M,
+            dcroxide_gcs::blockcf2::key(&hdr.merkle_root),
+            &[&marker[..]],
+        )
+        .expect("cf with item");
+        hdr.stake_root = cf.hash();
+        headers.push(hdr);
+        cfs.push(cf);
+        prev = hdr;
+    }
+
+    w.set_birth_state(&purse_store::BirthState {
+        hash: Hash32(headers[3].block_hash().0),
+        time: i64::from(headers[3].timestamp),
+        height: 4,
+        set_from_time: false,
+        set_from_height: false,
+    })
+    .expect("set birth");
+
+    w.store()
+        .update(|dbtx| -> Result<(), purse_errors::AnyError> {
+            for (i, hdr) in headers.iter().enumerate() {
+                let bh = hdr.block_hash();
+                let cf_opt = if i + 1 >= 4 {
+                    Some(cfs[i].bytes())
+                } else {
+                    None
+                };
+                w.tx_store().extend_main_chain(
+                    dbtx,
+                    &HeaderBytes(hdr.serialize()),
+                    &Hash32(bh.0),
+                    cf_opt,
+                )?;
+            }
+            Ok(())
+        })
+        .expect("extend chain");
+
+    let b2_hash = headers[1].block_hash();
+    let b2_params = format!(r#"["{b2_hash}"]"#);
+    let gen_params = format!(r#"["{}"]"#, params.genesis_hash);
+
+    let src = Arc::new(StaticWalletSource::new(Some(Arc::clone(&w))));
+    let srv = Server::start(
+        Ctx::background(),
+        ServerConfig::new(params.clone()),
+        src,
+        vec![bind_ephemeral()],
+    )
+    .expect("start rpc server");
+    let addr = srv.listen_addrs()[0];
+
+    // 1. Disconnected: below-birthday block 2 fails with NotExist; genesis succeeds offline.
+    let (off_code, off_msg) = err_code(addr, "getcfilterv2", &b2_params);
+    assert_ne!(off_code, 0, "offline below-birthday getcfilterv2 must fail");
+    assert!(
+        off_msg.contains("no cfilter saved for block"),
+        "expected NotExist message offline, got: {off_msg}"
+    );
+    let gen_res = ok_result(addr, "getcfilterv2", &gen_params);
+    assert_eq!(
+        gen_res["blockhash"].as_str(),
+        Some(params.genesis_hash.to_string().as_str())
+    );
+
+    // 2. Connected: below-birthday block 2 succeeds on demand and is NOT persisted.
+    let backend = Arc::new(purse_wallet::ScriptedBackend::new());
+    backend.script_cfilters_v2(Ok(vec![FilterProof {
+        filter: cfs[1].clone(),
+        proof_index: 0,
+        proof: Vec::new(),
+    }]));
+    w.set_network_backend(Some(backend));
+
+    let res = ok_result(addr, "getcfilterv2", &b2_params);
+    assert_eq!(
+        res["blockhash"].as_str(),
+        Some(b2_hash.to_string().as_str())
+    );
+    let expected_hex: String = cfs[1].bytes().iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        res["filter"].as_str(),
+        Some(expected_hex.as_str()),
+        "expected exact fetched filter hex in getcfilterv2 response: {res}"
+    );
+    assert_eq!(
+        res["key"].as_str().map(str::len),
+        Some(32),
+        "expected 16-byte (32 hex char) key in getcfilterv2 response: {res}"
+    );
+    assert!(
+        w.cfilter_v2(&b2_hash)
+            .expect_err("below-birthday filter must not be persisted")
+            .is_kind(purse_errors::Kind::NotExist)
+    );
+
+    srv.stop();
+}

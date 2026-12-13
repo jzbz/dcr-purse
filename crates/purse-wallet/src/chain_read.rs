@@ -17,7 +17,7 @@ use purse_chain::{
     BlockNode, DCP0005_ACTIVE_HEIGHT_MAINNET, DCP0005_ACTIVE_HEIGHT_TESTNET3,
     cfilter_v2_header_commitment, pre_dcp0005_cfilter_hash,
 };
-use purse_errors::{AnyError, Kind, Op, e};
+use purse_errors::{AnyError, Kind, Op, e, errorf};
 use purse_store::{BirthState, Hash32};
 use purse_udb::txstore::{
     TxRead, birth_state as udb_birth_state, extract_block_header_height, extract_block_header_time,
@@ -290,6 +290,229 @@ impl Wallet {
             .map_err(wrap(OP))
     }
 
+    /// ADR-0019 FB3 range cfilter reader: invokes `f` for each main-chain
+    /// block's v2 cfilter in `[start_block, end_block]` in bounded chunks
+    /// (up to 1,000 blocks per chunk).
+    ///
+    /// Stored filters are served directly from `tx_store`. When a filter is
+    /// missing because the block lies below a post-genesis birthday:
+    /// - The genesis block's filter is built locally without needing a backend.
+    /// - Other missing filters are fetched on demand in batches from `n`,
+    ///   verified with [`cfilter_v2_header_commitment`] against stored headers,
+    ///   and never persisted.
+    /// - When `n` is `None`, missing non-genesis filters fail with the store's
+    ///   `Kind::NotExist` error (`no cfilter saved for block <hash>`).
+    ///
+    /// Returning `Ok(true)` from `f` stops iteration early.
+    ///
+    /// # Errors
+    ///
+    /// Wrapped in `wallet.RangeCFiltersV2`.
+    pub fn range_cfilters_v2_or_fetch(
+        &self,
+        ctx: &Ctx,
+        n: Option<&dyn NetworkBackend>,
+        start_block: Option<BlockIdentifier>,
+        end_block: Option<BlockIdentifier>,
+        mut f: impl FnMut(Hash, [u8; 16], FilterV2) -> Result<bool, AnyError>,
+    ) -> Result<(), AnyError> {
+        const OP: Op = Op::new("wallet.RangeCFiltersV2");
+        const CHUNK_LEN: u32 = 1000;
+        const CHUNK_SPAN: u32 = CHUNK_LEN.saturating_sub(1);
+
+        enum ChunkEntry {
+            Stored(Hash, [u8; 16], Vec<u8>),
+            Genesis(Hash),
+            Missing(Hash, BlockHeader),
+            MissingOffline(AnyError),
+        }
+
+        let (start, end, tip_height) = self
+            .store()
+            .view(|tx| -> Result<_, AnyError> {
+                let mut r = tx;
+                let (start, end) = self.block_range(&mut r, start_block, end_block)?;
+                let (_, tip_height) = self.tx_store().main_chain_tip(&mut r)?;
+                Ok((start, end, tip_height))
+            })
+            .map_err(wrap(OP))?;
+
+        let max_h = i32::MAX.unsigned_abs();
+        let begin_u = if start < 0 {
+            max_h
+        } else {
+            start.unsigned_abs()
+        };
+        let end_u = if end < 0 { max_h } else { end.unsigned_abs() };
+        let (lo, raw_hi, rev) = if begin_u < end_u {
+            (begin_u, end_u, false)
+        } else {
+            (end_u, begin_u, true)
+        };
+        let tip = u32::try_from(tip_height).unwrap_or(0);
+        let hi = raw_hi.min(tip);
+        if lo > hi {
+            return Ok(());
+        }
+
+        let genesis_hash = self.chain_params().genesis_hash;
+        let net = self.chain_params().net;
+
+        let mut cur = if rev { hi } else { lo };
+        loop {
+            let (win_begin, win_end, done_after) = if !rev {
+                let chunk_hi = cur.saturating_add(CHUNK_SPAN).min(hi);
+                (
+                    i32::try_from(cur).unwrap_or(i32::MAX),
+                    i32::try_from(chunk_hi).unwrap_or(i32::MAX),
+                    chunk_hi == hi,
+                )
+            } else {
+                let chunk_lo = cur.saturating_sub(CHUNK_SPAN).max(lo);
+                (
+                    i32::try_from(cur).unwrap_or(i32::MAX),
+                    i32::try_from(chunk_lo).unwrap_or(i32::MAX),
+                    chunk_lo == lo,
+                )
+            };
+
+            let mut entries: Vec<ChunkEntry> = self
+                .store()
+                .view(|tx| -> Result<_, AnyError> {
+                    let mut r = tx;
+                    let mut hashes = Vec::new();
+                    self.tx_store()
+                        .range_blocks(&mut r, win_begin, win_end, |b| {
+                            hashes.push(b.hash);
+                            Ok(false)
+                        })?;
+                    let mut out = Vec::with_capacity(hashes.len());
+                    for bh in hashes {
+                        let hash = Hash(bh.0);
+                        match self.tx_store().cfilter_v2(&mut r, &bh) {
+                            Ok((key, raw)) => out.push(ChunkEntry::Stored(hash, key, raw)),
+                            Err(err) if err.is_kind(Kind::NotExist) => {
+                                if hash == genesis_hash {
+                                    out.push(ChunkEntry::Genesis(hash));
+                                } else if n.is_some() {
+                                    let raw_hdr = self.tx_store().get_block_header(&mut r, &bh)?;
+                                    let hdr = decode_header(&raw_hdr.0)?;
+                                    out.push(ChunkEntry::Missing(hash, hdr));
+                                } else {
+                                    out.push(ChunkEntry::MissingOffline(err));
+                                }
+                            }
+                            Err(err) => out.push(ChunkEntry::MissingOffline(err)),
+                        }
+                    }
+                    Ok(out)
+                })
+                .map_err(wrap(OP))?;
+
+            let mut fetched: Vec<Option<([u8; 16], FilterV2)>> = Vec::new();
+            for idx in 0..entries.len() {
+                match &entries[idx] {
+                    ChunkEntry::Stored(hash, key, raw) => {
+                        let filter = decode_filter(raw).map_err(wrap(OP))?;
+                        if f(*hash, *key, filter).map_err(wrap(OP))? {
+                            return Ok(());
+                        }
+                    }
+                    ChunkEntry::Genesis(hash) => {
+                        let (key, filter) = self.genesis_cfilter_v2().map_err(wrap(OP))?;
+                        if f(*hash, key, filter).map_err(wrap(OP))? {
+                            return Ok(());
+                        }
+                    }
+                    ChunkEntry::MissingOffline(_) => {
+                        let ChunkEntry::MissingOffline(err) =
+                            std::mem::replace(&mut entries[idx], ChunkEntry::Genesis(genesis_hash))
+                        else {
+                            unreachable!()
+                        };
+                        return Err(e!(OP, err).into());
+                    }
+                    ChunkEntry::Missing(hash, _) => {
+                        let hash = *hash;
+                        if fetched.is_empty() {
+                            if let Some(err) = ctx.err() {
+                                return Err(e!(OP, err).into());
+                            }
+                            let Some(backend) = n else {
+                                return Err(e!(
+                                    OP,
+                                    Kind::Bug,
+                                    "missing backend for on-demand cfilter fetch"
+                                )
+                                .into());
+                            };
+                            let missing_indices: Vec<usize> = (idx..entries.len())
+                                .filter(|&j| matches!(entries[j], ChunkEntry::Missing(_, _)))
+                                .collect();
+                            let req_hashes: Vec<Hash> = missing_indices
+                                .iter()
+                                .map(|&j| match &entries[j] {
+                                    ChunkEntry::Missing(h, _) => *h,
+                                    _ => unreachable!(),
+                                })
+                                .collect();
+                            let fps = backend.cfilters_v2(ctx, &req_hashes).map_err(wrap(OP))?;
+                            if fps.len() != req_hashes.len() {
+                                return Err(e!(
+                                    OP,
+                                    Kind::Protocol,
+                                    errorf!(
+                                        "cfilters_v2 returned {} filters for {} requested blocks",
+                                        fps.len(),
+                                        req_hashes.len()
+                                    )
+                                )
+                                .into());
+                            }
+                            fetched.resize_with(entries.len(), || None);
+                            for (&j, fp) in missing_indices.iter().zip(fps) {
+                                let ChunkEntry::Missing(_, hdr) = &entries[j] else {
+                                    unreachable!()
+                                };
+                                cfilter_v2_header_commitment(
+                                    net,
+                                    hdr,
+                                    &fp.filter,
+                                    fp.proof_index,
+                                    &fp.proof,
+                                )
+                                .map_err(wrap(OP))?;
+                                let key = blockcf2::key(&hdr.merkle_root);
+                                fetched[j] = Some((key, fp.filter));
+                            }
+                        }
+                        let (key, filter) = fetched[idx].take().ok_or_else(|| {
+                            AnyError::from(e!(
+                                OP,
+                                Kind::Bug,
+                                errorf!("missing filter after on-demand fetch for block {hash}")
+                            ))
+                        })?;
+                        if f(hash, key, filter).map_err(wrap(OP))? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+
+            if done_after {
+                break;
+            }
+            cur = if !rev {
+                cur.saturating_add(CHUNK_LEN)
+            } else {
+                cur.saturating_sub(CHUNK_LEN)
+            };
+        }
+
+        Ok(())
+    }
+
     /// Go's `ImportCFiltersV2` (`wallet/wallet.go:5278-5287`): imports raw v2
     /// committed filters starting at `start_block_height`.
     ///
@@ -311,14 +534,27 @@ impl Wallet {
     }
 
     /// Go's `ValidatePreDCP0005CFilters` (`wallet/wallet.go:5230-5268`):
-    /// hashes all stored v2 cfilters prior to DCP0005 activation on mainnet or
-    /// testnet3 and verifies the digest against
-    /// [`purse_chain::pre_dcp0005_cfilter_hash`].
+    /// hashes all v2 cfilters prior to DCP0005 activation on mainnet or
+    /// testnet3 (fetching missing below-birthday filters on demand when a
+    /// [`NetworkBackend`] is connected per ADR-0019 FB3) and verifies the
+    /// digest against [`purse_chain::pre_dcp0005_cfilter_hash`].
     ///
     /// # Errors
     ///
     /// Wrapped in `wallet.ValidatePreDCP0005CFilters`.
     pub fn validate_pre_dcp0005_cfilters(&self) -> Result<(), AnyError> {
+        self.validate_pre_dcp0005_cfilters_ctx(&Ctx::background())
+    }
+
+    /// Context-aware variant of
+    /// [`validate_pre_dcp0005_cfilters`](Self::validate_pre_dcp0005_cfilters)
+    /// that forwards `ctx` to on-demand below-birthday cfilter fetches
+    /// (ADR-0019 FB3).
+    ///
+    /// # Errors
+    ///
+    /// Wrapped in `wallet.ValidatePreDCP0005CFilters`.
+    pub fn validate_pre_dcp0005_cfilters_ctx(&self, ctx: &Ctx) -> Result<(), AnyError> {
         const OP: Op = Op::new("wallet.ValidatePreDCP0005CFilters");
         let net = self.chain_params().net;
         let end = match net {
@@ -339,11 +575,18 @@ impl Wallet {
             }
         };
 
+        let backend = self.network_backend().ok();
         let mut hasher = Blake256::new();
-        self.range_cfilters_v2(None, Some(end), |_, _, filter| {
-            hasher.update(filter.bytes());
-            Ok(false)
-        })
+        self.range_cfilters_v2_or_fetch(
+            ctx,
+            backend.as_deref(),
+            None,
+            Some(end),
+            |_, _, filter| {
+                hasher.update(filter.bytes());
+                Ok(false)
+            },
+        )
         .map_err(wrap(OP))?;
 
         let digest = Hash(hasher.finalize());

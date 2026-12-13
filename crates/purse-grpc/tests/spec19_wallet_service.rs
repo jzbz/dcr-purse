@@ -1014,3 +1014,151 @@ async fn test_confirmation_notifications_bidi_watch_and_half_close_q8() {
     assert_eq!(neg_err.message(), "stop_after must be non-negative");
     drop(tx2);
 }
+
+#[tokio::test]
+async fn test_get_c_filters_fetches_below_birthday_on_demand() {
+    let params = simnet_params();
+    let h = TestHarness::start("p12-wsvc-cf-below-birth", params.clone());
+    let ch = h.channel().await;
+
+    let mut loader = pb::wallet_loader_service_client::WalletLoaderServiceClient::new(ch.clone());
+    let mut wallet_client = pb::wallet_service_client::WalletServiceClient::new(ch.clone());
+
+    loader
+        .create_wallet(pb::CreateWalletRequest {
+            public_passphrase: Vec::new(),
+            private_passphrase: b"priv123".to_vec(),
+            seed: vec![0x61u8; 32],
+            set_birth_time: false,
+            birth_time: 0,
+            set_birth_height: false,
+            birth_height: 0,
+        })
+        .await
+        .expect("create wallet");
+
+    let w = h._ctx.loader.loaded_wallet().expect("loaded wallet");
+    let (_, gen_filter) = w.cfilter_v2(&params.genesis_hash).expect("genesis cfilter");
+
+    let bits = params.pow_limit_bits;
+    let mut prev = params.genesis_block.header;
+    let mut headers = Vec::new();
+    for height in 1..=5u32 {
+        let mut hdr =
+            dcroxide_wire::BlockHeader::from_bytes(&[0u8; dcroxide_wire::MAX_BLOCK_HEADER_PAYLOAD])
+                .expect("zero header")
+                .0;
+        hdr.version = 1;
+        hdr.vote_bits = 1;
+        hdr.prev_block = prev.block_hash();
+        hdr.height = height;
+        hdr.timestamp = prev.timestamp.saturating_add(60);
+        hdr.bits = bits;
+        hdr.nonce = height.saturating_add(200);
+        hdr.stake_root = gen_filter.hash();
+        headers.push(hdr);
+        prev = hdr;
+    }
+
+    w.set_birth_state(&purse_store::BirthState {
+        hash: purse_store::Hash32(headers[3].block_hash().0),
+        time: i64::from(headers[3].timestamp),
+        height: 4,
+        set_from_time: false,
+        set_from_height: false,
+    })
+    .expect("set birth");
+
+    w.store()
+        .update(|dbtx| -> Result<(), purse_errors::AnyError> {
+            for (i, hdr) in headers.iter().enumerate() {
+                let bh = hdr.block_hash();
+                let cf_opt = if i.saturating_add(1) >= 4 {
+                    Some(gen_filter.bytes())
+                } else {
+                    None
+                };
+                w.tx_store().extend_main_chain(
+                    dbtx,
+                    &purse_store::HeaderBytes(hdr.serialize()),
+                    &purse_store::Hash32(bh.0),
+                    cf_opt,
+                )?;
+            }
+            Ok(())
+        })
+        .expect("extend chain");
+
+    // 1. Disconnected: GetCFilters(0..=5) yields genesis then fails with NotFound at block 1.
+    let mut off_stream = wallet_client
+        .get_c_filters(pb::GetCFiltersRequest {
+            starting_block_hash: Vec::new(),
+            starting_block_height: 0,
+            ending_block_hash: Vec::new(),
+            ending_block_height: 5,
+        })
+        .await
+        .expect("open offline GetCFilters")
+        .into_inner();
+    let first_off = off_stream
+        .next()
+        .await
+        .expect("genesis item")
+        .expect("genesis ok");
+    assert_eq!(first_off.block_hash, params.genesis_hash.0.to_vec());
+    let err_off = off_stream
+        .next()
+        .await
+        .expect("block 1 err item")
+        .expect_err("offline block 1 must fail");
+    assert_eq!(err_off.code(), Code::NotFound);
+
+    // 2. Connected: GetCFilters(0..=5) streams all 6 verified filters and keeps 1..=3 unpersisted.
+    let backend = Arc::new(purse_wallet::ScriptedBackend::new());
+    backend.script_cfilters_v2(Ok(vec![
+        purse_wallet::FilterProof {
+            filter: gen_filter.clone(),
+            proof_index: 0,
+            proof: Vec::new(),
+        },
+        purse_wallet::FilterProof {
+            filter: gen_filter.clone(),
+            proof_index: 0,
+            proof: Vec::new(),
+        },
+        purse_wallet::FilterProof {
+            filter: gen_filter.clone(),
+            proof_index: 0,
+            proof: Vec::new(),
+        },
+    ]));
+    w.set_network_backend(Some(backend));
+
+    let mut on_stream = wallet_client
+        .get_c_filters(pb::GetCFiltersRequest {
+            starting_block_hash: Vec::new(),
+            starting_block_height: 0,
+            ending_block_hash: Vec::new(),
+            ending_block_height: 5,
+        })
+        .await
+        .expect("open connected GetCFilters")
+        .into_inner();
+    let mut got_hashes = Vec::new();
+    while let Some(item) = on_stream.next().await {
+        let resp = item.expect("connected GetCFilters must succeed for below-birthday blocks");
+        got_hashes.push(resp.block_hash);
+    }
+    assert_eq!(got_hashes.len(), 6, "expected genesis + blocks 1..=5");
+    assert_eq!(got_hashes[0], params.genesis_hash.0.to_vec());
+    for (i, hdr) in headers.iter().enumerate() {
+        assert_eq!(got_hashes[i.saturating_add(1)], hdr.block_hash().0.to_vec());
+    }
+    for hdr in &headers[0..3] {
+        assert!(
+            w.cfilter_v2(&hdr.block_hash())
+                .expect_err("below-birthday filter must not be persisted")
+                .is_kind(purse_errors::Kind::NotExist)
+        );
+    }
+}

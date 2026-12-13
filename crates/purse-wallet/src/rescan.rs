@@ -202,12 +202,32 @@ pub struct MainChainFilter {
 type StoredRawFilter = ([u8; 16], Vec<u8>);
 type PendingFilterEntry = (Hash, Option<StoredRawFilter>, Option<BlockHeader>);
 
+/// Empty [`blockcf2::PrevScripter`] used to build the genesis block's v2
+/// regular cfilter locally (the genesis block spends no previous outputs).
+struct NoPrevScripts;
+
+impl blockcf2::PrevScripter for NoPrevScripts {
+    fn prev_script(&self, _outpoint: &OutPoint) -> Option<(u16, &[u8])> {
+        None
+    }
+}
+
 impl Wallet {
+    /// Builds the genesis block's v2 committed filter locally without a
+    /// network backend (ADR-0019 FB2 / FB3).
+    pub(crate) fn genesis_cfilter_v2(&self) -> Result<([u8; 16], FilterV2), AnyError> {
+        let gen_block = &self.chain_params().genesis_block;
+        let filter = blockcf2::regular(gen_block, &NoPrevScripts)
+            .map_err(|err| AnyError::new(err.to_string()))?;
+        Ok((blockcf2::key(&gen_block.header.merkle_root), filter))
+    }
+
     /// Reads the version-2 committed filter for `block_hash` from the store,
     /// or — when absent because the block lies below the wallet's birthday
-    /// (ADR-0019 FB2 / FB3) — fetches it on demand from `n`, verifies
-    /// [`cfilter_v2_header_commitment`] against the stored block header, and
-    /// returns it without persisting below-birthday filters.
+    /// (ADR-0019 FB2 / FB3) — builds the genesis filter locally or fetches it
+    /// on demand from `n`, verifies [`cfilter_v2_header_commitment`] against
+    /// the stored block header, and returns it without persisting
+    /// below-birthday filters.
     ///
     /// # Errors
     ///
@@ -219,23 +239,57 @@ impl Wallet {
         n: &dyn NetworkBackend,
         block_hash: &Hash,
     ) -> Result<([u8; 16], FilterV2), AnyError> {
+        self.cfilter_v2_or_fetch_opt(ctx, Some(n), block_hash)
+    }
+
+    /// Like [`cfilter_v2_or_fetch`](Self::cfilter_v2_or_fetch), accepting an
+    /// optional [`NetworkBackend`] (ADR-0019 FB3):
+    ///
+    /// - Returns the stored filter when present in `tx_store`.
+    /// - For the genesis block (when absent in the store), builds the filter
+    ///   locally without requiring a backend.
+    /// - For any other missing filter, fetches and verifies it on demand from
+    ///   `n` without persisting it, or returns the store's `Kind::NotExist`
+    ///   error when `n` is `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Kind::NotExist` when the block header is absent or when the
+    /// filter is missing and `n` is `None`, or any backend / commitment error.
+    pub fn cfilter_v2_or_fetch_opt(
+        &self,
+        ctx: &Ctx,
+        n: Option<&dyn NetworkBackend>,
+        block_hash: &Hash,
+    ) -> Result<([u8; 16], FilterV2), AnyError> {
         let bh32 = Hash32(block_hash.0);
-        let stored: Result<Option<StoredRawFilter>, AnyError> = self.store().view(|tx| {
+        let stored: Result<Result<StoredRawFilter, AnyError>, AnyError> = self.store().view(|tx| {
             let mut r = tx;
             match self.tx_store().cfilter_v2(&mut r, &bh32) {
-                Ok(pair) => Ok(Some(pair)),
-                Err(err) if err.is_kind(Kind::NotExist) => Ok(None),
+                Ok(pair) => Ok(Ok(pair)),
+                Err(err) if err.is_kind(Kind::NotExist) => Ok(Err(err)),
                 Err(err) => Err(err),
             }
         });
-        if let Some((key, raw)) = stored? {
-            return Ok((key, decode_filter(&raw)?));
+        let missing_err = match stored? {
+            Ok((key, raw)) => return Ok((key, decode_filter(&raw)?)),
+            Err(err) => err,
+        };
+
+        if *block_hash == self.chain_params().genesis_hash {
+            // Confirm genesis header is present in the store before building locally.
+            let _ = self.block_header(block_hash)?;
+            return self.genesis_cfilter_v2();
         }
+
+        let Some(backend) = n else {
+            return Err(missing_err);
+        };
 
         // Filter absent in store (below birthday under ADR-0019): verify we
         // hold the header, fetch on demand, check commitment, do NOT persist.
         let header = self.block_header(block_hash)?;
-        let fps = n.cfilters_v2(ctx, &[*block_hash])?;
+        let fps = backend.cfilters_v2(ctx, &[*block_hash])?;
         let Some(fp) = fps.into_iter().next() else {
             return Err(e!(
                 Kind::Protocol,

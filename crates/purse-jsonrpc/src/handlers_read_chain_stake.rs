@@ -402,18 +402,19 @@ pub fn handle_get_tx_out(
     Ok(encode_go(&get_tx_out_result(), &val))
 }
 
-/// `getcfilterv2` (`methods.go:1955-1977`).
+/// `getcfilterv2` (`methods.go:1955-1977`, ADR-0019 FB3).
 pub fn handle_get_cfilter_v2(
     srv: &ServerInner,
-    _ctx: &Ctx,
+    ctx: &Ctx,
     fields: &[GoValue],
 ) -> Result<String, RPCError> {
     let hash_str = req_str(fields, 0)?;
     let block_hash = parse_hash(hash_str)?;
     let w = loaded_wallet(srv)?;
 
+    let backend = w.network_backend().ok();
     let (key, filter) = w
-        .cfilter_v2(&block_hash)
+        .cfilter_v2_or_fetch_opt(ctx, backend.as_deref(), &block_hash)
         .map_err(|err| convert_any_error(&err))?;
 
     // GetCFilterV2Result: 0: BlockHash, 1: Filter, 2: Key
@@ -731,14 +732,14 @@ pub fn handle_sync_status(
     Ok(encode_go(&sync_status_result(), &val))
 }
 
-/// `validatepredcp0005cf` (`methods.go:5392-5400`).
+/// `validatepredcp0005cf` (`methods.go:5392-5400`, ADR-0019 FB3).
 pub fn handle_validate_pre_dcp0005_cf(
     srv: &ServerInner,
-    _ctx: &Ctx,
+    ctx: &Ctx,
     _fields: &[GoValue],
 ) -> Result<String, RPCError> {
     let w = loaded_wallet(srv)?;
-    w.validate_pre_dcp0005_cfilters()
+    w.validate_pre_dcp0005_cfilters_ctx(ctx)
         .map_err(|err| convert_any_error(&err))?;
     Ok(encode_go(&GoType::Bool, &GoValue::Bool(true)))
 }

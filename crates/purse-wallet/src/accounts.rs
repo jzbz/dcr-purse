@@ -550,23 +550,27 @@ impl Wallet {
         if let Ok(n) = self.network_backend() {
             let params = self.chain_params();
             let gap = self.gap_limit();
+            let ext_work = || -> Result<(), AnyError> {
+                let addrs =
+                    derive_child_addresses(&ext_key, 0, gap, params).map_err(AnyError::foreign)?;
+                n.load_tx_filter(ctx, false, &addrs, &[])
+            };
+            let int_work = || -> Result<(), AnyError> {
+                let addrs =
+                    derive_child_addresses(&int_key, 0, gap, params).map_err(AnyError::foreign)?;
+                n.load_tx_filter(ctx, false, &addrs, &[])
+            };
             let (ext_res, int_res) = std::thread::scope(|s| {
-                let h_ext = s.spawn(|| -> Result<(), AnyError> {
-                    let addrs = derive_child_addresses(&ext_key, 0, gap, params)
-                        .map_err(AnyError::foreign)?;
-                    n.load_tx_filter(ctx, false, &addrs, &[])
-                });
-                let h_int = s.spawn(|| -> Result<(), AnyError> {
-                    let addrs = derive_child_addresses(&int_key, 0, gap, params)
-                        .map_err(AnyError::foreign)?;
-                    n.load_tx_filter(ctx, false, &addrs, &[])
-                });
-                let r1 = h_ext
-                    .join()
-                    .unwrap_or_else(|_| Err(e!(Kind::Bug, "filter load thread panicked").into()));
-                let r2 = h_int
-                    .join()
-                    .unwrap_or_else(|_| Err(e!(Kind::Bug, "filter load thread panicked").into()));
+                let spawned_ext = std::thread::Builder::new()
+                    .name("wallet-next-acct-filter".into())
+                    .spawn_scoped(s, ext_work);
+                let r2 = int_work();
+                let r1 = match spawned_ext {
+                    Ok(h) => h.join().unwrap_or_else(|_| {
+                        Err(e!(Kind::Bug, "filter load thread panicked").into())
+                    }),
+                    Err(_) => ext_work(),
+                };
                 (r1, r2)
             });
             ext_res.map_err(wrap(OP))?;

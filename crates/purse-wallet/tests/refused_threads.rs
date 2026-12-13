@@ -447,3 +447,119 @@ fn discovery_and_cfilter_matching_fall_back_inline_when_threads_refused() {
         out.status
     );
 }
+
+#[test]
+fn next_account_falls_back_inline_when_threads_refused() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use dcroxide_chainhash::Hash;
+    use dcroxide_txscript::stdaddr::Address;
+    use dcroxide_wire::{MsgBlock, MsgTx, OutPoint};
+    use purse_ctx::{Cancel, Ctx};
+    use purse_dcrutil::Amount;
+    use purse_errors::{AnyError, Kind, e};
+    use purse_wallet::{FilterProof, MixMessage, NetworkBackend, RescanSave};
+
+    struct FilterCountingBackend {
+        load_calls: AtomicUsize,
+    }
+
+    impl NetworkBackend for FilterCountingBackend {
+        fn blocks(&self, _ctx: &Ctx, _block_hashes: &[Hash]) -> Result<Vec<MsgBlock>, AnyError> {
+            Ok(Vec::new())
+        }
+        fn cfilters_v2(
+            &self,
+            _ctx: &Ctx,
+            _block_hashes: &[Hash],
+        ) -> Result<Vec<FilterProof>, AnyError> {
+            Err(e!(Kind::NotExist, "unused").into())
+        }
+        fn publish_transactions(&self, _ctx: &Ctx, _txs: &[MsgTx]) -> Result<(), AnyError> {
+            Ok(())
+        }
+        fn publish_mix_messages(&self, _ctx: &Ctx, _msgs: &[MixMessage]) -> Result<(), AnyError> {
+            Ok(())
+        }
+        fn load_tx_filter(
+            &self,
+            _ctx: &Ctx,
+            _reload: bool,
+            addrs: &[Address],
+            _outpoints: &[OutPoint],
+        ) -> Result<(), AnyError> {
+            assert!(!addrs.is_empty());
+            self.load_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn rescan(
+            &self,
+            _ctx: &Ctx,
+            _blocks: &[Hash],
+            _save: &mut RescanSave<'_>,
+        ) -> Result<(), AnyError> {
+            Ok(())
+        }
+        fn stake_difficulty(&self, _ctx: &Ctx) -> Result<Amount, AnyError> {
+            Ok(Amount(0))
+        }
+        fn synced(&self, _ctx: &Ctx) -> (bool, i32) {
+            (true, 0)
+        }
+        fn wrap_context(&self, ctx: &Ctx) -> (Ctx, Cancel) {
+            ctx.with_cancel()
+        }
+    }
+
+    if std::env::var_os(CHILD).is_some() {
+        assert!(
+            std::thread::Builder::new().spawn(|| ()).is_err(),
+            "the thread limit is not in effect"
+        );
+        let mut cfg = support::basic_config();
+        cfg.account_gap_limit = 5;
+        cfg.gap_limit = 4;
+        let w = support::test_wallet(dcroxide_chaincfg::simnet_params(), cfg, None);
+        let bg = Ctx::background();
+        w.unlock(PRIV_PASS, None).expect("unlock");
+        let backend = Arc::new(FilterCountingBackend {
+            load_calls: AtomicUsize::new(0),
+        });
+        w.set_network_backend(Some(Arc::clone(&backend) as Arc<dyn NetworkBackend>));
+        let acct = w
+            .next_account(&bg, b"second")
+            .expect("next_account must fall back inline when threads are refused");
+        assert_eq!(acct, 1);
+        assert_eq!(
+            backend.load_calls.load(Ordering::SeqCst),
+            2,
+            "both external and internal branch filters must be loaded"
+        );
+        return;
+    }
+    if is_root() {
+        eprintln!("running as root, which the thread limit does not bind: nothing checked");
+        return;
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = Command::new("prlimit")
+        .arg("--nproc=1")
+        .arg("--")
+        .arg(exe)
+        .args([
+            "--exact",
+            "next_account_falls_back_inline_when_threads_refused",
+            "--test-threads=1",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .expect("run prlimit (util-linux)");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "under the thread limit: {}\n{stdout}\n{stderr}",
+        out.status
+    );
+}

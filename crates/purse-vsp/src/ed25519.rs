@@ -83,45 +83,57 @@ pub fn base64_std_encode(input: &[u8]) -> String {
 /// `encoding/base64.StdEncoding.DecodeString` (ignores `\r` and `\n`, reports
 /// `illegal base64 data at input byte <n>` on invalid data or truncation).
 pub fn base64_std_decode(input: &str) -> Result<Vec<u8>, String> {
-    let bytes = input.as_bytes();
-    let mut clean: Vec<(usize, u8)> = Vec::with_capacity(bytes.len());
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'\r' || b == b'\n' {
-            continue;
-        }
-        clean.push((idx, b));
-    }
-    if clean.is_empty() {
+    let mut iter = input
+        .as_bytes()
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, b)| b != b'\r' && b != b'\n')
+        .peekable();
+
+    if iter.peek().is_none() {
         return Ok(Vec::new());
     }
 
-    let mut out = Vec::with_capacity((clean.len() / 4).saturating_mul(3));
-    let mut i = 0usize;
-    while i < clean.len() {
-        let remaining = clean.len().saturating_sub(i);
-        if remaining < 4 {
+    let initial_cap = (input.len() / 4).saturating_mul(3).min(64 * 1024);
+    let mut out = Vec::with_capacity(initial_cap);
+    let mut grp = [(0usize, 0u8); 4];
+
+    loop {
+        let mut n = 0usize;
+        while n < 4 {
+            let Some(pair) = iter.next() else {
+                break;
+            };
+            grp[n] = pair;
+            n = n.saturating_add(1);
+        }
+        if n == 0 {
+            break;
+        }
+        if n < 4 {
             // Check if any character before truncation is invalid first,
             // matching Go's DecodeString error index.
-            for &(orig_idx, b) in &clean[i..] {
+            for &(orig_idx, b) in &grp[..n] {
                 if decode_b64_char(b).is_none() {
                     return Err(format!("illegal base64 data at input byte {orig_idx}"));
                 }
             }
-            let pos = clean[i].0;
+            let pos = grp[0].0;
             return Err(format!("illegal base64 data at input byte {pos}"));
         }
 
-        let (i0, c0) = clean[i];
-        let (i1, c1) = clean[i.saturating_add(1)];
-        let (i2, c2) = clean[i.saturating_add(2)];
-        let (i3, c3) = clean[i.saturating_add(3)];
+        let (i0, c0) = grp[0];
+        let (i1, c1) = grp[1];
+        let (i2, c2) = grp[2];
+        let (i3, c3) = grp[3];
 
         let v0 =
             decode_b64_char(c0).ok_or_else(|| format!("illegal base64 data at input byte {i0}"))?;
         let v1 =
             decode_b64_char(c1).ok_or_else(|| format!("illegal base64 data at input byte {i1}"))?;
 
-        let is_last = i.saturating_add(4) == clean.len();
+        let is_last = iter.peek().is_none();
         if c2 == b'=' {
             if c3 != b'=' || !is_last {
                 return Err(format!("illegal base64 data at input byte {i2}"));
@@ -144,7 +156,6 @@ pub fn base64_std_decode(input: &str) -> Result<Vec<u8>, String> {
             out.push((v1 << 4) | (v2 >> 2));
             out.push((v2 << 6) | v3);
         }
-        i = i.saturating_add(4);
     }
     Ok(out)
 }
@@ -157,5 +168,105 @@ const fn decode_b64_char(b: u8) -> Option<u8> {
         b'+' => Some(62),
         b'/' => Some(63),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_std_decode_edge_cases_and_byte_offsets() {
+        assert_eq!(base64_std_decode("").unwrap(), Vec::<u8>::new());
+        assert_eq!(base64_std_decode("\r\n\n\r").unwrap(), Vec::<u8>::new());
+        assert_eq!(base64_std_decode("Zg==").unwrap(), b"f");
+        assert_eq!(base64_std_decode("Zm8=").unwrap(), b"fo");
+        assert_eq!(base64_std_decode("Zm9v").unwrap(), b"foo");
+        assert_eq!(base64_std_decode("Z\r\nm\n9\rv\r\n").unwrap(), b"foo");
+
+        // Truncated tails (1, 2, 3 chars) report first char of truncated group.
+        assert_eq!(
+            base64_std_decode("AAAAb").unwrap_err(),
+            "illegal base64 data at input byte 4"
+        );
+        assert_eq!(
+            base64_std_decode("AAAA\r\nbc").unwrap_err(),
+            "illegal base64 data at input byte 6"
+        );
+        assert_eq!(
+            base64_std_decode("abc").unwrap_err(),
+            "illegal base64 data at input byte 0"
+        );
+        // Invalid character inside truncated tail reports its own original byte index.
+        assert_eq!(
+            base64_std_decode("AAAA\nA!").unwrap_err(),
+            "illegal base64 data at input byte 6"
+        );
+        // Mid-stream padding and malformed padding.
+        assert_eq!(
+            base64_std_decode("Zg==AAAA").unwrap_err(),
+            "illegal base64 data at input byte 2"
+        );
+        assert_eq!(
+            base64_std_decode("Zm8=AAAA").unwrap_err(),
+            "illegal base64 data at input byte 3"
+        );
+        assert_eq!(
+            base64_std_decode("AA=A").unwrap_err(),
+            "illegal base64 data at input byte 2"
+        );
+        assert_eq!(
+            base64_std_decode("A===").unwrap_err(),
+            "illegal base64 data at input byte 1"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn base64_std_decode_avoids_16x_heap_amplification() {
+        const CHILD: &str = "PURSE_VSP_B64_MEM_CHILD";
+
+        fn vm_hwm_kb() -> u64 {
+            let status =
+                std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix("VmHWM:"))
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|n| n.parse::<u64>().ok())
+                .expect("parse VmHWM")
+        }
+
+        if std::env::var_os(CHILD).is_some() {
+            let input = "A".repeat(8 * 1024 * 1024);
+            let hwm_before = vm_hwm_kb();
+            let decoded = base64_std_decode(&input).expect("valid 8 MiB base64");
+            let hwm_after = vm_hwm_kb();
+            assert_eq!(decoded.len(), 6 * 1024 * 1024);
+            let delta_kb = hwm_after.saturating_sub(hwm_before);
+            assert!(
+                delta_kb < 24 * 1024,
+                "base64_std_decode peak RSS grew by {delta_kb} KiB (before={hwm_before}, after={hwm_after}), indicating intermediate 16x buffer allocation"
+            );
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "ed25519::tests::base64_std_decode_avoids_16x_heap_amplification",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("spawn child test");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child failed: {}\n{stdout}\n{stderr}",
+            out.status
+        );
     }
 }

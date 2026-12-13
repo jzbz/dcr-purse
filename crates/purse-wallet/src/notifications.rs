@@ -1305,21 +1305,47 @@ impl NotificationServer {
         }
 
         // 2. Evaluate all confirmation clients concurrently (ADR-0015 item 6,
-        // ADR-0008 item 3: scoped thread per client), then push each batch
+        // ADR-0008 items 3 & 4: fallible scoped thread per client with inline
+        // sequential fallback on OS thread refusal), then push each batch
         // under `st` without ever waiting for client delivery.
+        enum Slot<'scope> {
+            Spawned(std::thread::ScopedJoinHandle<'scope, (u64, Option<ConfirmationBatch>)>),
+            Inline(u64, Option<ConfirmationBatch>),
+        }
+
         let clients: Vec<Arc<ConfClientInner>> = st.conf_clients.clone();
         let wallet = &self.inner.wallet;
         let batches: Vec<(u64, Option<ConfirmationBatch>)> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(clients.len());
+            let mut slots = Vec::with_capacity(clients.len());
+            let mut spawn_failed = false;
             for client in &clients {
                 let id = client.id;
-                handles.push(
-                    scope.spawn(move || (id, process_conf_client(wallet, client, tip_height))),
-                );
+                if !spawn_failed {
+                    match std::thread::Builder::new()
+                        .name("conf-ntfn".to_string())
+                        .spawn_scoped(scope, move || {
+                            (id, process_conf_client(wallet, client, tip_height))
+                        }) {
+                        Ok(h) => {
+                            slots.push(Slot::Spawned(h));
+                            continue;
+                        }
+                        Err(_) => {
+                            spawn_failed = true;
+                        }
+                    }
+                }
+                slots.push(Slot::Inline(
+                    id,
+                    process_conf_client(wallet, client, tip_height),
+                ));
             }
-            handles
+            slots
                 .into_iter()
-                .map(|h| h.join().expect("confirmation client worker panicked"))
+                .map(|slot| match slot {
+                    Slot::Spawned(h) => h.join().expect("confirmation client worker panicked"),
+                    Slot::Inline(id, batch) => (id, batch),
+                })
                 .collect()
         });
 

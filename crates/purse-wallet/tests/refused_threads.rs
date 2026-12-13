@@ -94,3 +94,65 @@ fn unlock_timeouts_when_every_thread_is_refused() {
         out.status
     );
 }
+
+#[test]
+fn confirmation_notifications_fall_back_inline_when_threads_refused() {
+    use dcroxide_chainhash::Hash;
+    use purse_ctx::Ctx;
+    use purse_wallet::MainTipChangedNotification;
+
+    if std::env::var_os(CHILD).is_some() {
+        assert!(
+            std::thread::Builder::new().spawn(|| ()).is_err(),
+            "the thread limit is not in effect"
+        );
+        let w = simnet_wallet();
+        let ctx = Ctx::background();
+        let c1 = w.ntfn_server().confirmation_notifications(ctx.clone());
+        let c2 = w.ntfn_server().confirmation_notifications(ctx);
+
+        let h1 = Hash([0x11; 32]);
+        let h2 = Hash([0x22; 32]);
+        c1.watch(&[h1], 2);
+        c2.watch(&[h2], 2);
+        // Drain immediate watch batches.
+        assert!(c1.try_recv().unwrap().is_some());
+        assert!(c2.try_recv().unwrap().is_some());
+
+        // Must fall back to inline sequential evaluation without panicking.
+        w.ntfn_server()
+            .notify_main_chain_tip_changed(MainTipChangedNotification {
+                attached_blocks: Vec::new(),
+                detached_blocks: Vec::new(),
+                new_height: 1,
+            });
+
+        assert!(c1.try_recv().unwrap().is_some());
+        assert!(c2.try_recv().unwrap().is_some());
+        return;
+    }
+    if is_root() {
+        eprintln!("running as root, which the thread limit does not bind: nothing checked");
+        return;
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = Command::new("prlimit")
+        .arg("--nproc=1")
+        .arg("--")
+        .arg(exe)
+        .args([
+            "--exact",
+            "confirmation_notifications_fall_back_inline_when_threads_refused",
+            "--test-threads=1",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .expect("run prlimit (util-linux)");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "under the thread limit: {}\n{stdout}\n{stderr}",
+        out.status
+    );
+}

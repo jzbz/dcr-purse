@@ -1826,6 +1826,7 @@ fn s8_parallel_anchor_header_streams_and_untrusted_anchor_hint_safety() {
     }
 
     let anchor_2500_hash = chain[2_499].hash;
+    let anchor_3100_hash = chain[3_099].hash;
     let bogus_anchor_hash = Hash([0xee; 32]);
 
     let mut peer1 = FakePeerHandle::spawn(chain.clone(), PeerBehavior::default());
@@ -1843,12 +1844,18 @@ fn s8_parallel_anchor_header_streams_and_untrusted_anchor_hint_safety() {
     let wallet = create_simnet_wallet(tmp.path(), seed, Some(birth));
     wallet.unlock(b"priv", None).unwrap();
 
-    // Include one bogus unlinked anchor hint (height 2,100) alongside a valid
-    // anchor hint (height 2,500). S8 must treat anchors strictly as locator
-    // hints: never disconnect honest peers for the bogus hint, and link +
-    // validate the real segment at height 2,500 seamlessly.
+    // Include one bogus unlinked anchor hint (height 2,100) alongside two
+    // valid non-2000-aligned anchor hints (heights 2,500 and 3,100, only 600
+    // blocks apart below peer tip 4,200). S8 must treat anchors strictly as
+    // locator hints, never pass a below-tip `hash_stop` that would trigger
+    // `peer sent too few headers`, never cancel in-flight `GetHeaders` on
+    // Stream 0 completion, and link + validate prefetched segments seamlessly.
     let cfg = SyncerConfig {
-        header_anchors_override: Some(vec![(2_100, bogus_anchor_hash), (2_500, anchor_2500_hash)]),
+        header_anchors_override: Some(vec![
+            (2_100, bogus_anchor_hash),
+            (2_500, anchor_2500_hash),
+            (3_100, anchor_3100_hash),
+        ]),
         max_backoff_override: Some(Duration::from_millis(50)),
         ..SyncerConfig::default()
     };

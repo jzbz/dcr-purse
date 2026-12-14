@@ -7,7 +7,7 @@
 //! §4.21–§4.24, ADR-0014 `S13` & `R3`/`R4`/`R6`/`R7`/`R8`, ADR-0019 `FB2`).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Instant;
@@ -122,16 +122,15 @@ impl Syncer {
         type BlockChunkSlot = Mutex<Option<Result<Vec<MsgBlock>, AnyError>>>;
         let ordered: Vec<BlockChunkSlot> = (0..chunks.len()).map(|_| Mutex::new(None)).collect();
         let next_idx = AtomicUsize::new(0);
-        let (work_ctx, work_cancel) = ctx.with_cancel();
-        let cancel_cell = Mutex::new(Some(work_cancel));
-        let cancel_ref = &cancel_cell;
+        let stop = AtomicBool::new(false);
+        let stop_ref = &stop;
         let peers_ref = &peers;
         let chunks_ref = &chunks;
         let ordered_ref = &ordered;
 
         let work = || {
             loop {
-                if work_ctx.is_done() {
+                if stop_ref.load(Ordering::Acquire) || ctx.is_done() {
                     break;
                 }
                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -142,19 +141,15 @@ impl Syncer {
                     .checked_rem(peers_ref.len())
                     .and_then(|pos| peers_ref.get(pos))
                     .cloned();
-                let res = self.fetch_blocks_single_chunk(&work_ctx, ch, preferred);
+                // Use outer `ctx` for the wire request so an error on one peer
+                // never cancels an in-flight `GetData` on a healthy peer.
+                let res = self.fetch_blocks_single_chunk(ctx, ch, preferred);
                 let failed = res.is_err();
                 *ordered_ref[idx]
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = Some(res);
                 if failed {
-                    if let Some(c) = cancel_ref
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .take()
-                    {
-                        c.cancel();
-                    }
+                    stop_ref.store(true, Ordering::Release);
                     break;
                 }
             }
@@ -617,9 +612,8 @@ impl NetworkBackend for Syncer {
         type FilterChunkSlot = Mutex<Option<Result<Vec<FilterProof>, AnyError>>>;
         let ordered: Vec<FilterChunkSlot> = (0..chunks.len()).map(|_| Mutex::new(None)).collect();
         let next_idx = AtomicUsize::new(0);
-        let (work_ctx, work_cancel) = ctx.with_cancel();
-        let cancel_cell = Mutex::new(Some(work_cancel));
-        let cancel_ref = &cancel_cell;
+        let stop = AtomicBool::new(false);
+        let stop_ref = &stop;
         let chunks_ref = &chunks;
         let meta_ref = &meta;
         let ordered_ref = &ordered;
@@ -627,7 +621,7 @@ impl NetworkBackend for Syncer {
 
         let work = || {
             loop {
-                if work_ctx.is_done() {
+                if stop_ref.load(Ordering::Acquire) || ctx.is_done() {
                     break;
                 }
                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -636,19 +630,15 @@ impl NetworkBackend for Syncer {
                 };
                 let (contiguous, last_h) = meta_ref[idx];
                 let is_tail = idx.saturating_add(2) >= total_chunks;
-                let res = self.fetch_cfilters_chunk(&work_ctx, ch, contiguous, last_h, is_tail);
+                // Use outer `ctx` so a failure on one chunk never cancels an
+                // in-flight `GetCFsV2` on another peer (`received unrequested many cfilter`).
+                let res = self.fetch_cfilters_chunk(ctx, ch, contiguous, last_h, is_tail);
                 let failed = res.is_err();
                 *ordered_ref[idx]
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = Some(res);
                 if failed {
-                    if let Some(c) = cancel_ref
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .take()
-                    {
-                        c.cancel();
-                    }
+                    stop_ref.store(true, Ordering::Release);
                     break;
                 }
             }
@@ -959,16 +949,18 @@ impl NetworkBackend for Syncer {
 
         let (match_tx, match_rx) = bounded::<FilterStageMsg>(2);
         let (blk_tx, blk_rx) = bounded::<BlockStageMsg>(1);
-        let (work_ctx, work_cancel) = ctx.with_cancel();
-        let mut work_cancel = Some(work_cancel);
+        let stop = AtomicBool::new(false);
+        let stop_ref = &stop;
 
         let pipeline_opt = thread::scope(|scope| -> Option<Result<(), AnyError>> {
-            let wctx_blk = work_ctx.clone();
             let chunks_ref = &chunks;
             let Ok(blk_worker) = thread::Builder::new()
                 .name("spv-rescan-blk".into())
                 .spawn_scoped(scope, move || {
                     while let Ok(msg) = match_rx.recv() {
+                        if stop_ref.load(Ordering::Acquire) || ctx.is_done() {
+                            break;
+                        }
                         match msg {
                             Ok((c_idx, matched_indices)) => {
                                 if matched_indices.is_empty() {
@@ -980,11 +972,7 @@ impl NetworkBackend for Syncer {
                                 let ch = chunks_ref[c_idx];
                                 let matched_hashes: Vec<Hash> =
                                     matched_indices.iter().map(|&i| ch[i]).collect();
-                                match self.fetch_blocks_with_cache(
-                                    &wctx_blk,
-                                    &matched_hashes,
-                                    false,
-                                ) {
+                                match self.fetch_blocks_with_cache(ctx, &matched_hashes, false) {
                                     Ok(blocks) => {
                                         let pairs =
                                             matched_indices.into_iter().zip(blocks).collect();
@@ -993,12 +981,14 @@ impl NetworkBackend for Syncer {
                                         }
                                     }
                                     Err(err) => {
+                                        stop_ref.store(true, Ordering::Release);
                                         let _ = blk_tx.send(Err(err));
                                         break;
                                     }
                                 }
                             }
                             Err(err) => {
+                                stop_ref.store(true, Ordering::Release);
                                 let _ = blk_tx.send(Err(err));
                                 break;
                             }
@@ -1009,18 +999,18 @@ impl NetworkBackend for Syncer {
                 return None;
             };
 
-            let wctx_cf = work_ctx.clone();
             let prep_ref = &prepared;
             let Ok(cf_worker) = thread::Builder::new()
                 .name("spv-rescan-cf".into())
                 .spawn_scoped(scope, move || {
                     for (c_idx, &ch) in chunks_ref.iter().enumerate() {
-                        if wctx_cf.is_done() {
+                        if stop_ref.load(Ordering::Acquire) || ctx.is_done() {
                             break;
                         }
-                        let filters = match self.load_rescan_chunk_filters(&wctx_cf, ch) {
+                        let filters = match self.load_rescan_chunk_filters(ctx, ch) {
                             Ok(f) => f,
                             Err(err) => {
+                                stop_ref.store(true, Ordering::Release);
                                 let _ = match_tx.send(Err(err));
                                 break;
                             }
@@ -1033,9 +1023,9 @@ impl NetworkBackend for Syncer {
                 })
             else {
                 // Stage 1 spawn failed before sending anything (`match_tx` was
-                // dropped with the unspawned closure): cancel and join Stage 2,
+                // dropped with the unspawned closure): stop and join Stage 2,
                 // then fall back inline.
-                drop(work_cancel.take());
+                stop_ref.store(true, Ordering::Release);
                 drop(blk_rx);
                 let _ = blk_worker.join();
                 return None;
@@ -1049,13 +1039,13 @@ impl NetworkBackend for Syncer {
                         if let Err(err) =
                             consume_chunk(c_idx.saturating_mul(RESCAN_CHUNK_BLOCKS), ch, &pairs)
                         {
-                            drop(work_cancel.take());
+                            stop_ref.store(true, Ordering::Release);
                             out_res = Err(err);
                             break;
                         }
                     }
                     Err(err) => {
-                        drop(work_cancel.take());
+                        stop_ref.store(true, Ordering::Release);
                         out_res = Err(err);
                         break;
                     }

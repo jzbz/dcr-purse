@@ -931,10 +931,22 @@ fn timeout_after_fires_cancels_and_handles_i64_max_duration() {
         .expect("max timed unlock");
         assert!(w.unlocked());
         #[cfg(target_os = "linux")]
-        assert!(
-            count_unlock_timeout_threads() >= 1,
-            "expected active wallet-unlock-timeout thread while timed unlock is armed"
-        );
+        {
+            // Rust's thread startup sets `pthread_setname_np` inside the child
+            // thread's trampoline after `pthread_create` returns; poll briefly
+            // until the child thread's `/proc/self/task/<tid>/comm` updates and
+            // it enters its wait before cancelling it via `w.lock()`.
+            let arm_deadline = std::time::Instant::now() + Duration::from_millis(500);
+            let mut active = count_unlock_timeout_threads();
+            while active == 0 && std::time::Instant::now() < arm_deadline {
+                std::thread::sleep(Duration::from_millis(2));
+                active = count_unlock_timeout_threads();
+            }
+            assert!(
+                active >= 1,
+                "expected active wallet-unlock-timeout thread while timed unlock is armed"
+            );
+        }
         w.lock();
         assert!(w.locked());
     }

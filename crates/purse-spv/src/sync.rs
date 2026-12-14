@@ -1997,24 +1997,41 @@ impl Syncer {
             ) -> Option<(Arc<RemotePeer>, Vec<BlockHeader>)> {
                 let want_h = cur_height.checked_add(1)?;
                 for seg in &mut self.segments {
-                    if let Some((_, front_hdrs)) = seg.front()
-                        && let Some(first) = front_hdrs.first()
-                    {
-                        if first.height == want_h && first.prev_block == cur_hash {
-                            let pair = seg.pop_front()?;
-                            self.buffered_headers =
-                                self.buffered_headers.saturating_sub(pair.1.len());
-                            return Some(pair);
-                        }
+                    while let Some((_, front_hdrs)) = seg.front() {
                         // Discard stale batches already behind Stream 0's height.
                         if front_hdrs
                             .last()
-                            .is_some_and(|last| last.height <= cur_height)
-                            && let Some(stale) = seg.pop_front()
+                            .is_none_or(|last| last.height <= cur_height)
                         {
-                            self.buffered_headers =
-                                self.buffered_headers.saturating_sub(stale.1.len());
+                            if let Some(stale) = seg.pop_front() {
+                                self.buffered_headers =
+                                    self.buffered_headers.saturating_sub(stale.1.len());
+                            }
+                            continue;
                         }
+                        let Some(first) = front_hdrs.first() else {
+                            break;
+                        };
+                        if first.height > want_h {
+                            break;
+                        }
+                        // `first.height <= want_h && last.height >= want_h`: check
+                        // whether the header at `want_h` cryptographically links
+                        // to Stream 0's `cur_hash`.
+                        let skip = (want_h.saturating_sub(first.height)) as usize;
+                        if front_hdrs
+                            .get(skip)
+                            .is_some_and(|h| h.height == want_h && h.prev_block == cur_hash)
+                        {
+                            let (rp, mut hdrs) = seg.pop_front()?;
+                            self.buffered_headers =
+                                self.buffered_headers.saturating_sub(hdrs.len());
+                            if skip > 0 {
+                                hdrs.drain(..skip);
+                            }
+                            return Some((rp, hdrs));
+                        }
+                        break;
                     }
                 }
                 None
@@ -2072,7 +2089,6 @@ impl Syncer {
                 }
                 let stop_info = active_anchors.get(seg_idx.saturating_add(1)).copied();
                 let stop_h = stop_info.map_or(u32::MAX, |(h, _)| h);
-                let stop_hash = stop_info.map_or(Hash::ZERO, |(_, hash)| hash);
                 let wctx = s8_ctx.clone();
                 let q_ref = &s8_queue;
                 let cv_ref = &s8_cv;
@@ -2138,8 +2154,18 @@ impl Syncer {
 
                             let t0 = Instant::now();
                             let locators = vec![cur_hash, genesis_hash];
-                            let hres = rp.headers(&wctx, locators, stop_hash);
+                            // Always pass `Hash::ZERO` for `hash_stop` (and trim
+                            // locally at `stop_h`): `purse-p2p`'s
+                            // `validate_headers_msg` rejects `< 2,000` header
+                            // replies below `peer.init_height` with `peer sent
+                            // too few headers`. Also pass outer `ctx` (not
+                            // `&wctx`) once on the wire so `s8_cancel` never
+                            // clears `headers_state.pending` mid-reply.
+                            let hres = rp.headers(ctx, locators, Hash::ZERO);
                             drop(hdr_guard);
+                            if wctx.is_done() {
+                                break;
+                            }
 
                             let Ok(mut hdrs) = hres else {
                                 last_failed = Some(rp.id());
@@ -2393,20 +2419,8 @@ impl Syncer {
                     let (locators, locator_height) =
                         self.wallet.block_locators(&likely_best_chain)?;
 
-                    // Stop Stream 0 cleanly at the first anchor boundary if a
-                    // prefetched segment is already waiting at `anchor_h + 1`!
-                    let stop_at_anchor = u32::try_from(tip_height.max(0))
-                        .ok()
-                        .and_then(|cur_u32| {
-                            active_anchors
-                                .iter()
-                                .find(|&&(ah, _)| ah > cur_u32)
-                                .copied()
-                        })
-                        .map_or(Hash::ZERO, |(_, ahash)| ahash);
-
                     let t0 = Instant::now();
-                    let headers_res = rp.headers(ctx, locators, stop_at_anchor);
+                    let headers_res = rp.headers(ctx, locators, Hash::ZERO);
                     drop(hdr_guard);
 
                     let headers = match headers_res {

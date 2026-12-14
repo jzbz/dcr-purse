@@ -1239,9 +1239,18 @@ impl<W: MixWallet> Client<W> {
             Duration::from_secs(epoch_unix.saturating_add(epoch_secs)),
         );
         let now_sys = SystemTime::now();
-        let session_budget = next_epoch_sys
-            .duration_since(now_sys)
-            .unwrap_or(Duration::from_secs(epoch_secs));
+        // When driven by a deterministic simulated `test_tick` channel, grant
+        // the full `epoch_secs` budget rather than subtracting `SystemTime::now()`
+        // from the truncated wall-clock `next_epoch_sys` (which otherwise
+        // shrinks `session_budget` to `< stage_timeout` whenever a test runs
+        // near a 3-minute wall-clock boundary and aborts reruns mid-session).
+        let session_budget = if self.hooks().test_tick.is_some() {
+            Duration::from_secs(epoch_secs)
+        } else {
+            next_epoch_sys
+                .duration_since(now_sys)
+                .unwrap_or(Duration::from_secs(epoch_secs))
+        };
         let (ses_ctx, _ses_cancel) = Ctx::background().with_cancel();
         let ses_deadline = add_instant(Instant::now(), session_budget);
 

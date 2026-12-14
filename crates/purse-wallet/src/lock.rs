@@ -19,7 +19,10 @@ use purse_udb::Manager;
 
 enum TimeoutKind {
     After(Duration),
-    Custom(Box<dyn FnOnce() + Send>),
+    Custom {
+        wait: Box<dyn FnOnce() + Send>,
+        after_lock: Option<Box<dyn FnOnce() + Send>>,
+    },
 }
 
 /// An unlock timeout: what Go passes to `Unlock` as a `<-chan time.Time`.
@@ -61,7 +64,25 @@ impl Timeout {
     /// A timeout that fires when `wait` returns.
     pub fn from_fn(wait: impl FnOnce() + Send + 'static) -> Timeout {
         Timeout {
-            kind: TimeoutKind::Custom(Box::new(wait)),
+            kind: TimeoutKind::Custom {
+                wait: Box::new(wait),
+                after_lock: None,
+            },
+        }
+    }
+
+    /// A timeout that fires when `wait` returns and invokes `after_lock` once
+    /// the timeout task has completed any resulting wallet lock (or been
+    /// drained/cancelled).
+    pub fn from_fn_with_completion(
+        wait: impl FnOnce() + Send + 'static,
+        after_lock: impl FnOnce() + Send + 'static,
+    ) -> Timeout {
+        Timeout {
+            kind: TimeoutKind::Custom {
+                wait: Box::new(wait),
+                after_lock: Some(Box::new(after_lock)),
+            },
         }
     }
 
@@ -322,10 +343,15 @@ impl LockState {
                 // Already unlocked without a limit: duration timeouts need no
                 // drain thread at all; custom channel/callback timeouts are
                 // drained so senders never block (a refused thread drops it).
-                if let TimeoutKind::Custom(wait) = t.kind {
+                if let TimeoutKind::Custom { wait, after_lock } = t.kind {
                     let _ = std::thread::Builder::new()
                         .name("wallet-timeout-drain".into())
-                        .spawn(wait);
+                        .spawn(move || {
+                            wait();
+                            if let Some(done) = after_lock {
+                                done();
+                            }
+                        });
                 }
             }
             new_timeout => {
@@ -343,13 +369,22 @@ impl LockState {
                     let spawned = std::thread::Builder::new()
                         .name("wallet-unlock-timeout".into())
                         .spawn(move || {
-                            match t.kind {
-                                TimeoutKind::After(dur) => cancel.wait_duration(dur),
-                                TimeoutKind::Custom(wait) => wait(),
-                            }
+                            let after_lock = match t.kind {
+                                TimeoutKind::After(dur) => {
+                                    cancel.wait_duration(dur);
+                                    None
+                                }
+                                TimeoutKind::Custom { wait, after_lock } => {
+                                    wait();
+                                    after_lock
+                                }
+                            };
                             if !cancel.is_cancelled() {
                                 state.lock();
                                 state.emit(LockEvent::LockedTimeout);
+                            }
+                            if let Some(done) = after_lock {
+                                done();
                             }
                         });
                     if let Err(refused) = spawned {

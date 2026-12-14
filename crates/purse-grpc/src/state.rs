@@ -10,8 +10,9 @@
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
-use crossbeam_channel::{Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use dcroxide_chaincfg::Params;
 use purse_config::gostd::{join_host_port, split_host_port};
 use purse_ctx::Ctx;
@@ -190,7 +191,7 @@ impl Drop for SyncGuard {
 /// non-empty, triggers the lock channel on [`Self::fire_now`] or drop, and
 /// wipes the passphrase buffer via [`Zeroizing`].
 pub struct TempUnlockGuard {
-    lock_tx: Mutex<Option<Sender<()>>>,
+    lock_ch: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     _secret: Zeroizing<Vec<u8>>,
 }
 
@@ -205,33 +206,41 @@ impl TempUnlockGuard {
         let secret = Zeroizing::new(passphrase);
         if secret.is_empty() {
             return Ok(Self {
-                lock_tx: Mutex::new(None),
+                lock_ch: Mutex::new(None),
                 _secret: secret,
             });
         }
         let (tx, rx) = bounded::<()>(1);
-        let timeout = Timeout::from_fn(move || {
-            let _ = rx.recv();
-        });
+        let (done_tx, done_rx) = bounded::<()>(1);
+        let timeout = Timeout::from_fn_with_completion(
+            move || {
+                let _ = rx.recv();
+            },
+            move || {
+                let _ = done_tx.try_send(());
+            },
+        );
         wallet
             .unlock(secret.as_slice(), Some(timeout))
             .map_err(|err| translate_error(&err))?;
         Ok(Self {
-            lock_tx: Mutex::new(Some(tx)),
+            lock_ch: Mutex::new(Some((tx, done_rx))),
             _secret: secret,
         })
     }
 
-    /// Triggers the lock channel once (idempotent — subsequent calls or `Drop`
-    /// are no-ops).
+    /// Triggers the lock channel once and waits for the timeout task to finish
+    /// locking the wallet before returning (idempotent — subsequent calls or
+    /// `Drop` are no-ops).
     pub fn fire_now(&self) {
-        if let Some(tx) = self
-            .lock_tx
+        if let Some((tx, done_rx)) = self
+            .lock_ch
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
         {
             let _ = tx.try_send(());
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
         }
     }
 }

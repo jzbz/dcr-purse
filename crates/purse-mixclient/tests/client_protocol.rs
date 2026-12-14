@@ -364,14 +364,15 @@ fn run_disruption_test(
 
     let before_run: TestHookFn = Arc::new(|hctx: &mut TestHookContext<'_>| {
         // Match Go `client_test.go:274`: ensure recv_ke is comfortably ahead
-        // of now so both independent clients exchange KEs before timing out.
+        // of now so both independent clients exchange KEs before timing out,
+        // while keeping CT timeout tight (2s) for pool-rejected CT length tests.
         let now = Instant::now();
-        hctx.deadlines.recv_ke = now + Duration::from_secs(5);
-        hctx.deadlines.recv_ct = now + Duration::from_secs(10);
-        hctx.deadlines.recv_sr = now + Duration::from_secs(15);
-        hctx.deadlines.recv_dc = now + Duration::from_secs(20);
+        hctx.deadlines.recv_ke = now + Duration::from_secs(3);
+        hctx.deadlines.recv_ct = now + Duration::from_secs(2);
+        hctx.deadlines.recv_sr = now + Duration::from_secs(6);
+        hctx.deadlines.recv_dc = now + Duration::from_secs(8);
         hctx.deadlines.recv_dcrs = now + Duration::from_millis(1_500);
-        hctx.deadlines.recv_cm = now + Duration::from_secs(25);
+        hctx.deadlines.recv_cm = now + Duration::from_secs(10);
     });
 
     let mut hooks1 = make_hooks();
@@ -420,8 +421,11 @@ fn run_disruption_test(
     }
     assert_eq!(w.mixpool.mix_prs().len(), 5);
 
-    // Fire the epoch tick on both clients simultaneously.
-    tick_both(now_unix_secs());
+    // Fire the epoch tick 1 second before the next 3-minute wall-clock boundary
+    // to regression-test that simulated `test_tick` sessions receive the full
+    // epoch budget rather than aborting reruns at the wall-clock boundary.
+    let near_epoch_end = (now_unix_secs() / 180) * 180 + 179;
+    tick_both(near_epoch_end);
 
     let mut blamed_ids = Vec::new();
     let mut ok_count = 0usize;

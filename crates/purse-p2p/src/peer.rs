@@ -681,6 +681,7 @@ impl LocalPeer {
         let read_stream = stream
             .try_clone()
             .map_err(|e| err_op(op, Kind::Io, e.to_string()))?;
+        let _ = read_stream.set_read_timeout(Some(READ_POLL_SLICE));
 
         if let Some(ref mut addr_entry) = na {
             addr_entry.services = remote_ver.services;

@@ -3,7 +3,7 @@
 dcrwallet links tagged releases of dcrd's modules; dcroxide ports dcrd master. This ledger records, per module, what each side carries, how the two differ, who could observe the difference, and how dcr-purse handles it ([ADR-0009](adr/0009-version-skew-against-dcroxide.md), decision D7). It is redone by the change that moves any pin below, from a dcrd clone and the Go module cache (ADR-0009 item 2). The `crates/purse-testutil` test `skew` and the Go test `tools/oracle/internal/deps` hold the header and the dcrwallet column to the pins (item 3).
 
 - dcrwallet: `54b85b336077587eaf20112dc695355ce06fc76e`
-- dcroxide rev: `1587ca1917c120f18e9be40917b1ebc6f3b197fa`
+- dcroxide rev: `309da9b90c62f978957f2e75382f3f04ad31acc2`
 - dcroxide's dcrd pin: `46e9df48109a167c4a1b5e6fafc4a6926498e7c6`
 - Reference Go, dcr-purse: `go1.27.4`
 - Reference Go, dcroxide: `go1.27.3`
@@ -127,3 +127,9 @@ Open items for the owner:
   - `crates/purse-mixclient/tests/oracle_mixing.rs` against `tools/oracle/cmd/mixing` (linking `github.com/decred/dcrd/mixing@v0.7.5` verbatim) verifies `NewKX`, `Encapsulate`, `SharedSecrets`, `Commitment`, `dcnet` (XOR/vec/exponential/SR/DC), `SortPRsForSession`, `SignMessage`/`VerifyMessage`, UTXO proofs, coinjoin size/limits, and `mixpool` acceptance/orphans/expiry/confirmed-session removal byte-for-byte.
   - `crates/purse-mixclient/tests/go_interop.rs` against `tools/oracle/cmd/mixinterop` runs direct 4-peer CoinShuffle++ sessions between Rust `purse-mixclient` and Go `dcrd/mixing@v0.7.5/mixclient` (honest mixed-solver with Rust `purse-mixsolver` solving FP for Go non-solving peers, plus CT/SR/DC/CM disruption & blame recovery in both directions).
   - `crates/purse-wallet/tests/mixing.rs` verifies `PossibleCoinJoin`, denomination selection, `smallestMixChange`, and `dicemixExpiry` against `tools/oracle/cmd/mixing`.
+
+## 2026-12-13: dcroxide pin moved to `309da9b`
+
+- **Pin:** Root `Cargo.toml`, `fuzz/Cargo.toml`, `tools/mempool-dcroxide/Cargo.toml`, `flake.nix`, and their three lockfiles move from dcroxide `1587ca19` to `309da9b9` (63 commits; spikes keep their original revisions per ADR-0006 rule 1).
+- **Linked-crate commits in `1587ca19..309da9b9`:** `a3741f9` (`curve25519-dalek` past `RUSTSEC-2026-0620`), `8de6b9f` (`stakever::calc_past_median_time` empty-slice guard), `2db9781` (`dcroxide-gotls` `HashSet` duplicate extension/policy OID checks), `a9fbe63` (`dcroxide-mixing` propagate merged `StrikeSet` entries across `self.strikes`), `74eab8b` (`dcroxide-addrmgr` reject duplicate bucket entries in `peers.json`), `87b7174` (`dcroxide-gotls` surface stashed client-cert refusals), `c76a277` (`dcroxide-certgen` zeroize transient private keys and `CertParts::key_der`), `89b6516` (`dcroxide-dcrec` zeroize Ed25519 nonce digest and scalar), `18a2451` (`dcroxide-chainhash` rustdoc fix), `fa7f185` (`dcroxide-certgen` DER TLV / KeyUsage guards), `7ced140` (`dcroxide-rpctypes` checked slice indexing in `marshal_vin`), `ddc4e80` (`dcroxide-dcrec` widen RFC 6979 candidate counter to `u64`), `613ab43` / `ce35208` (`dcroxide-blockchain` for `tools/mempool-dcroxide`), `7eb08e4` / `8c26cf4` (`dcroxide-certgen` strict base64 padding and Go-compatible PEM/KeyUsage loading), `6f4c6d4` / `309da9b` (`dcroxide-tlscrypto` P-521 self-verification and prehash test), and `1022623` (`serde_json` 1.0.157 clearing `RUSTSEC-2026-0649`/`0650`).
+- **dcrd pin and reference Go:** Unchanged (`DCRD_COMMIT` remains `46e9df48109a167c4a1b5e6fafc4a6926498e7c6`, `GO_VERSION` remains `go1.27.3`), so no skew-table Delta or Observable cell changes.

@@ -18,14 +18,14 @@ cargo-fuzz = true
 # networks from, and the script engine it verifies signatures with: already
 # in the graph through purse-txauthor.  The rev is the root workspace's
 # dcroxide pin and moves with it.
-dcroxide-addrmgr = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
-dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
-dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
-dcroxide-dcrec = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
-dcroxide-dcrjson = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
-dcroxide-mixing = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
-dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
-dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
+dcroxide-addrmgr = { git = "https://github.com/jzbz/dcroxide", rev = "309da9b90c62f978957f2e75382f3f04ad31acc2" }
+dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "309da9b90c62f978957f2e75382f3f04ad31acc2" }
+dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "309da9b90c62f978957f2e75382f3f04ad31acc2" }
+dcroxide-dcrec = { git = "https://github.com/jzbz/dcroxide", rev = "309da9b90c62f978957f2e75382f3f04ad31acc2" }
+dcroxide-dcrjson = { git = "https://github.com/jzbz/dcroxide", rev = "309da9b90c62f978957f2e75382f3f04ad31acc2" }
+dcroxide-mixing = { git = "https://github.com/jzbz/dcroxide", rev = "309da9b90c62f978957f2e75382f3f04ad31acc2" }
+dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "309da9b90c62f978957f2e75382f3f04ad31acc2" }
+dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "309da9b90c62f978957f2e75382f3f04ad31acc2" }
 libfuzzer-sys = "0.4"
 prost = "0.14.6"
 purse-boltread = { path = "../crates/purse-boltread" }

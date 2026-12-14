@@ -80,9 +80,11 @@ impl ReadBuf {
     }
 }
 
-/// Cap per-syscall `SO_SNDTIMEO` so stalled writers notice shutdown (`closed`)
-/// promptly without waiting for a full 2 s or 10 s write deadline.
-const WRITE_POLL_SLICE: Duration = Duration::from_millis(200);
+/// Cap per-syscall `SO_SNDTIMEO` and write chunk size (`64 KiB`) so stalled
+/// writers notice shutdown (`closed`) and wall-clock deadlines promptly (and
+/// never lock multi-megabyte user buffers into a single Windows `WSASend` IRP).
+const WRITE_POLL_SLICE: Duration = Duration::from_millis(100);
+const WRITE_CHUNK_CAP: usize = 64 * 1024;
 
 /// Write `buf` completely to `tcp` within an absolute wall-clock `timeout`,
 /// aborting promptly if `closed` is set (unless `ignore_closed` is true for
@@ -127,7 +129,8 @@ fn write_all_deadline(
             tcp.set_write_timeout(slice)?;
             *last_timeout = slice;
         }
-        match tcp.write(buf) {
+        let chunk = &buf[..buf.len().min(WRITE_CHUNK_CAP)];
+        match tcp.write(chunk) {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -1180,14 +1183,16 @@ mod tests {
         let reader_handle = std::thread::spawn(move || {
             let mut client = client;
             let _ = client.set_read_timeout(Some(Duration::from_millis(80)));
-            let mut b = [0u8; 64 * 1024];
+            // Read 1 byte per interval so Windows loopback receive-window
+            // autotuning does not expand the window to absorb the entire write.
+            let mut b = [0u8; 1];
             while !stop_reader_bg.load(Ordering::Relaxed) {
                 let _ = client.read(&mut b);
                 std::thread::sleep(Duration::from_millis(80));
             }
         });
 
-        let payload = vec![0xABu8; 16 * 1024 * 1024];
+        let payload = vec![0xABu8; 64 * 1024 * 1024];
         let (tx, rx) = mpsc::channel();
         let writer_handle = std::thread::spawn(move || {
             let start = Instant::now();
@@ -1223,7 +1228,7 @@ mod tests {
         let (_reader2, mut writer2, closer2) =
             accept_transport(server2, None).expect("split plain transport 2");
 
-        let payload2 = vec![0xCDu8; 16 * 1024 * 1024];
+        let payload2 = vec![0xCDu8; 64 * 1024 * 1024];
         let (tx2, rx2) = mpsc::channel();
         let writer_handle2 = std::thread::spawn(move || {
             let start = Instant::now();

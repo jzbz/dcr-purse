@@ -54,7 +54,7 @@ pub const MAX_SEEDER_ENTRIES: usize = 16;
 pub const SEEDER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Maximum socket timeout slice per I/O call while polling deadline / `Ctx`.
-const SEEDER_POLL_SLICE: Duration = Duration::from_millis(250);
+const SEEDER_POLL_SLICE: Duration = Duration::from_millis(50);
 
 /// Returns the `chaincfg v3.3.0` seeder host list for `net`.
 #[must_use]
@@ -429,10 +429,7 @@ fn fetch_seeder(
         };
 
     let stream = dial(ctx, &dial_addr).map_err(|e| format!("dial {dial_addr}: {e}"))?;
-    let socket_ctrl = stream
-        .try_clone()
-        .map_err(|e| format!("clone seeder socket: {e}"))?;
-    let cancel_guard = SeederCancelGuard::new(ctx, &socket_ctrl);
+    let cancel_guard = SeederCancelGuard::new(ctx, &stream);
 
     let path = format!("/api/addrs?services={}", services.0);
     let req = format!(
@@ -449,13 +446,33 @@ fn fetch_seeder(
         let conn = ClientConnection::new(Arc::clone(tls_cfg), server_name)
             .map_err(|e| format!("tls init: {e}"))?;
         let mut tls_stream = StreamOwned::new(conn, stream);
-        http_exchange(&mut tls_stream, &socket_ctrl, ctx, deadline, &req)
+        http_exchange(&mut tls_stream, ctx, deadline, &req)
     } else {
         let mut plain: TcpStream = stream;
-        http_exchange(&mut plain, &socket_ctrl, ctx, deadline, &req)
+        http_exchange(&mut plain, ctx, deadline, &req)
     };
     cancel_guard.disarm();
     res
+}
+
+/// Accesses the active `TcpStream` handle performing I/O so `SO_RCVTIMEO` /
+/// `SO_SNDTIMEO` are applied directly to that Winsock `SOCKET` handle (on
+/// Windows `WSADuplicateSocketW` / `try_clone()`, user-mode `msafd.dll`
+/// timeouts are per-handle and do not propagate from a cloned control handle).
+trait TimedIo: Read + Write {
+    fn tcp(&self) -> &TcpStream;
+}
+
+impl TimedIo for TcpStream {
+    fn tcp(&self) -> &TcpStream {
+        self
+    }
+}
+
+impl TimedIo for StreamOwned<ClientConnection, TcpStream> {
+    fn tcp(&self) -> &TcpStream {
+        self.get_ref()
+    }
 }
 
 fn apply_io_slice(socket: &TcpStream, ctx: &Ctx, deadline: Instant) -> Result<(), String> {
@@ -466,22 +483,23 @@ fn apply_io_slice(socket: &TcpStream, ctx: &Ctx, deadline: Instant) -> Result<()
     if remaining.is_zero() {
         return Err("seeder request deadline exceeded".to_string());
     }
-    let slice = remaining.min(SEEDER_POLL_SLICE);
+    let slice = remaining
+        .min(SEEDER_POLL_SLICE)
+        .max(Duration::from_millis(1));
     let _ = socket.set_read_timeout(Some(slice));
     let _ = socket.set_write_timeout(Some(slice));
     Ok(())
 }
 
-fn http_exchange<S: Read + Write>(
+fn http_exchange<S: TimedIo>(
     stream: &mut S,
-    socket: &TcpStream,
     ctx: &Ctx,
     deadline: Instant,
     req: &str,
 ) -> Result<Vec<u8>, String> {
     let mut pending = req.as_bytes();
     while !pending.is_empty() {
-        apply_io_slice(socket, ctx, deadline)?;
+        apply_io_slice(stream.tcp(), ctx, deadline)?;
         match stream.write(pending) {
             Ok(0) => return Err("write request: unexpected zero-byte write".to_string()),
             Ok(n) => pending = &pending[n..],
@@ -496,7 +514,7 @@ fn http_exchange<S: Read + Write>(
         }
     }
     loop {
-        apply_io_slice(socket, ctx, deadline)?;
+        apply_io_slice(stream.tcp(), ctx, deadline)?;
         match stream.flush() {
             Ok(()) => break,
             Err(err)
@@ -520,7 +538,7 @@ fn http_exchange<S: Read + Write>(
     let mut header_chunked = false;
 
     while raw.len() < MAX_RAW_HTTP {
-        apply_io_slice(socket, ctx, deadline)?;
+        apply_io_slice(stream.tcp(), ctx, deadline)?;
         let to_read = MAX_RAW_HTTP.saturating_sub(raw.len()).min(buf.len());
         let n = match stream.read(&mut buf[..to_read]) {
             Ok(n) => n,

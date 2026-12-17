@@ -1501,11 +1501,12 @@ fn selection_in_a_write_transaction_and_records_take_the_locks_in_one_order() {
                                 std::thread::sleep(std::time::Duration::from_millis(20));
                                 // `others` concurrently calls `reserve_outputs(0, 0)`
                                 // then `reset_locked_outpoints()`, so `all` may be
-                                // temporarily empty if we acquire `held` in between;
-                                // exercise both queries here and assert eligibility
-                                // once `others` completes.
+                                // temporarily empty (and amount selection may report
+                                // `Kind::InsufficientBalance`) if we acquire `held`
+                                // in between; exercise both queries here and assert
+                                // eligibility once `others` completes.
                                 let _ = f.w.find_eligible_outputs(t, &held, 0, 0, 0)?;
-                                f.w.find_eligible_outputs_amount(
+                                match f.w.find_eligible_outputs_amount(
                                     t,
                                     &held,
                                     0,
@@ -1515,7 +1516,11 @@ fn selection_in_a_write_transaction_and_records_take_the_locks_in_one_order() {
                                     Amount(0),
                                     0,
                                     &mut OsRandom,
-                                )?;
+                                ) {
+                                    Ok(_) => {}
+                                    Err(e) if e.is_kind(Kind::InsufficientBalance) => {}
+                                    Err(e) => return Err(e),
+                                }
                                 Ok(())
                             })
                             .expect("selection");

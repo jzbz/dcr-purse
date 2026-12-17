@@ -964,21 +964,22 @@ impl RemotePeer {
     /// Idempotently disconnects this peer, recording the first reason, closing
     /// the socket, waking all waiters, and unregistering from `LocalPeer`.
     pub fn disconnect(&self, reason: Option<AnyError>) {
-        if self
-            .disconnected
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        let reason_str = reason.map_or_else(|| ERR_DISCONNECTED.to_string(), |e| e.to_string());
+        let reason_str = {
+            let mut guard = self
+                .disconnect_reason
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.is_some() {
+                return;
+            }
+            let reason_str = reason.map_or_else(|| ERR_DISCONNECTED.to_string(), |e| e.to_string());
+            *guard = Some(reason_str.clone());
+            self.disconnected.store(true, Ordering::Release);
+            reason_str
+        };
         if let Some(l) = &self.lp.log {
             l.debug(&format!("Disconnecting {}", self.remote_addr));
         }
-        *self
-            .disconnect_reason
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(reason_str.clone());
         // Drop done_tx to broadcast disconnect immediately to all select! waiters.
         let _ = self
             .done_tx

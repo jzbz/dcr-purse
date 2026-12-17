@@ -1246,3 +1246,62 @@ fn send_message_stall_and_write_deadline_disconnect_peer() {
     rp.disconnect_and_join(None);
     srv.join().unwrap();
 }
+
+#[test]
+fn disconnect_publishes_reason_before_is_disconnected_flag() {
+    use std::sync::Barrier;
+
+    let params = simnet_params();
+    let net = params.net;
+    let tmp = tempfile::tempdir().unwrap();
+    let book = Arc::new(AddrBook::new(tmp.path(), None));
+    let lp = LocalPeer::with_config(&params, book, None, fast_config());
+    let ctx = Ctx::background();
+
+    for _ in 0..24 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(1);
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_msg(&mut s, PVER, net);
+            write_msg(
+                &mut s,
+                &server_version(PVER as i32, ServiceFlag::NODE_NETWORK, 10),
+                PVER,
+                net,
+            );
+            let _ = read_msg(&mut s, PVER, net); // verack
+            write_msg(&mut s, &Message::VerAck, PVER, net);
+            let _ = stop_rx.recv();
+        });
+
+        let rp = lp
+            .connect_outbound(&ctx, &addr.to_string(), ServiceFlag::NODE_NETWORK)
+            .unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let rp_reader = Arc::clone(&rp);
+        let b_reader = Arc::clone(&barrier);
+        let reader = thread::spawn(move || {
+            b_reader.wait();
+            while !rp_reader.is_disconnected() {
+                std::hint::spin_loop();
+            }
+            let got = rp_reader.disconnect_err().to_string();
+            assert_eq!(
+                got, "received unrequested block",
+                "is_disconnected() became true before disconnect_reason was published"
+            );
+        });
+
+        barrier.wait();
+        rp.disconnect(Some(purse_errors::AnyError::new(
+            "received unrequested block",
+        )));
+        rp.disconnect(None);
+        reader.join().unwrap();
+        rp.disconnect_and_join(None);
+        let _ = stop_tx.send(());
+        srv.join().unwrap();
+    }
+}

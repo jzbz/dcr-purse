@@ -197,7 +197,7 @@ pub struct MainChainFilter {
 }
 
 type StoredRawFilter = ([u8; 16], Vec<u8>);
-type PendingFilterEntry = (Hash, Option<StoredRawFilter>, Option<BlockHeader>);
+type MissingFilterSlot = (usize, Hash, BlockHeader);
 
 /// Empty [`blockcf2::PrevScripter`] used to build the genesis block's v2
 /// regular cfilter locally (the genesis block spends no previous outputs).
@@ -335,9 +335,9 @@ impl Wallet {
 
         let start32 = Hash32(start_hash.0);
         // Single read view: validate main-chain membership (OQ10 (b) / QK-0751),
-        // collect main-chain block hashes, read stored filters, and collect
-        // stored headers for any blocks whose filter is missing below birthday.
-        let mut entries: Vec<PendingFilterEntry> =
+        // decode stored filters directly into their output slots, and collect
+        // headers sparsely only for blocks whose filter is missing below birthday.
+        let (mut slots, missing): (Vec<Option<MainChainFilter>>, Vec<MissingFilterSlot>) =
             self.store().view(|tx| -> Result<_, AnyError> {
                 let mut r = tx;
                 let (in_main, _) = self.tx_store().block_in_main_chain(&mut r, &start32)?;
@@ -351,36 +351,35 @@ impl Wallet {
                 let hashes = self
                     .tx_store()
                     .get_main_chain_block_hashes(&mut r, &start32, inclusive, limit)?;
-                let mut out = Vec::with_capacity(hashes.len());
-                for h32 in hashes {
-                    let h = Hash(h32.0);
+                let mut slots = Vec::with_capacity(hashes.len());
+                let mut missing = Vec::new();
+                for (idx, h32) in hashes.into_iter().enumerate() {
+                    let block_hash = Hash(h32.0);
                     match self.tx_store().cfilter_v2(&mut r, &h32) {
-                        Ok(pair) => out.push((h, Some(pair), None)),
+                        Ok((key, raw)) => slots.push(Some(MainChainFilter {
+                            block_hash,
+                            key,
+                            filter: decode_filter(&raw)?,
+                        })),
                         Err(err) if err.is_kind(Kind::NotExist) => {
                             let raw_hdr = self.tx_store().get_block_header(&mut r, &h32)?;
                             let hdr = decode_header(&raw_hdr.0)?;
-                            out.push((h, None, Some(hdr)));
+                            slots.push(None);
+                            missing.push((idx, block_hash, hdr));
                         }
                         Err(err) => return Err(err),
                     }
                 }
-                Ok(out)
+                Ok((slots, missing))
             })?;
 
-        // Collect indices of blocks missing a stored filter and fetch them on
-        // demand in chunks of MAX_CFILTERS_V2_PER_MSG.
-        let missing_indices: Vec<usize> = entries
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, (_, cf, _))| cf.is_none().then_some(idx))
-            .collect();
-
-        let mut fetched: Vec<Option<([u8; 16], FilterV2)>> = vec![None; entries.len()];
-        for chunk in missing_indices.chunks(MAX_CFILTERS_V2_PER_MSG) {
+        // Fetch any missing below-birthday filters on demand in chunks of
+        // MAX_CFILTERS_V2_PER_MSG and fill their slots directly.
+        for chunk in missing.chunks(MAX_CFILTERS_V2_PER_MSG) {
             if let Some(err) = ctx.err() {
                 return Err(err);
             }
-            let req_hashes: Vec<Hash> = chunk.iter().map(|&idx| entries[idx].0).collect();
+            let req_hashes: Vec<Hash> = chunk.iter().map(|(_, h, _)| *h).collect();
             let fps = n.cfilters_v2(ctx, &req_hashes)?;
             if fps.len() != req_hashes.len() {
                 return Err(e!(
@@ -393,10 +392,7 @@ impl Wallet {
                 )
                 .into());
             }
-            for (&idx, fp) in chunk.iter().zip(fps) {
-                let hdr = entries[idx].2.as_ref().ok_or_else(|| {
-                    AnyError::from(e!(Kind::Bug, "missing header for filterless block"))
-                })?;
+            for ((idx, block_hash, hdr), fp) in chunk.iter().zip(fps) {
                 cfilter_v2_header_commitment(
                     self.chain_params().net,
                     hdr,
@@ -405,33 +401,22 @@ impl Wallet {
                     &fp.proof,
                 )?;
                 let key = blockcf2::key(&hdr.merkle_root);
-                fetched[idx] = Some((key, fp.filter));
+                slots[*idx] = Some(MainChainFilter {
+                    block_hash: *block_hash,
+                    key,
+                    filter: fp.filter,
+                });
             }
         }
 
-        let mut result = Vec::with_capacity(entries.len());
-        for (idx, (block_hash, stored_cf, _)) in entries.drain(..).enumerate() {
-            if let Some((key, raw)) = stored_cf {
-                result.push(MainChainFilter {
-                    block_hash,
-                    key,
-                    filter: decode_filter(&raw)?,
-                });
-            } else if let Some((key, filter)) = fetched[idx].take() {
-                result.push(MainChainFilter {
-                    block_hash,
-                    key,
-                    filter,
-                });
-            } else {
-                return Err(e!(
-                    Kind::Bug,
-                    errorf!("missing filter after on-demand fetch for block {block_hash}")
-                )
-                .into());
-            }
-        }
-        Ok(result)
+        slots
+            .into_iter()
+            .map(|slot| {
+                slot.ok_or_else(|| {
+                    AnyError::from(e!(Kind::Bug, "missing filter after on-demand fetch"))
+                })
+            })
+            .collect()
     }
 
     /// Go's `saveRescanned` (`wallet/rescan.go:171-206`): records matching

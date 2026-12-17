@@ -2270,12 +2270,12 @@ impl Syncer {
                             popped
                         };
                         if let Some((src_rp, hdrs)) = prefetched {
-                            agreed_tip_peers.clear();
-                            agreed_tip_peers.insert(src_rp.id());
                             match self
                                 .process_fetched_headers(ctx, &src_rp, hdrs, inv_gen, last_gen)?
                             {
                                 Some(mut batch) => {
+                                    agreed_tip_peers.clear();
+                                    agreed_tip_peers.insert(src_rp.id());
                                     if inv_gen.load(Ordering::Acquire) != last_gen {
                                         last_gen = inv_gen.load(Ordering::Acquire);
                                         likely_best_chain.clear();
@@ -2362,7 +2362,6 @@ impl Syncer {
                                             continue;
                                         }
                                         Ok(hdrs) => {
-                                            agreed_tip_peers.clear();
                                             if let Some(mut batch) = self.process_fetched_headers(
                                                 ctx,
                                                 &check_peer,
@@ -2370,6 +2369,8 @@ impl Syncer {
                                                 inv_gen,
                                                 last_gen,
                                             )? {
+                                                agreed_tip_peers.clear();
+                                                agreed_tip_peers.insert(check_peer.id());
                                                 likely_best_chain = batch.best_chain.clone();
                                                 let new_tip =
                                                     batch.best_chain.last().map(|n| n.hash);
@@ -2397,8 +2398,16 @@ impl Syncer {
                                             }
                                             continue;
                                         }
-                                        Err(_) => {
-                                            agreed_tip_peers.insert(check_peer.id());
+                                        Err(err) => {
+                                            if let Some(cerr) = ctx.err() {
+                                                return Err(cerr);
+                                            }
+                                            // Do not count a failed/stalled peer as agreeing
+                                            // on the tip; disconnect it so another peer can
+                                            // confirm the tip or fall back if only 1 remains.
+                                            check_peer.disconnect(Some(AnyError::new(format!(
+                                                "tip agreement check failed: {err}"
+                                            ))));
                                             continue;
                                         }
                                     }
@@ -2469,14 +2478,14 @@ impl Syncer {
                         continue;
                     }
 
-                    agreed_tip_peers.clear();
-                    agreed_tip_peers.insert(rp.id());
-
                     let Some(mut batch) =
                         self.process_fetched_headers(ctx, &rp, headers, inv_gen, last_gen)?
                     else {
                         continue;
                     };
+
+                    agreed_tip_peers.clear();
+                    agreed_tip_peers.insert(rp.id());
 
                     if inv_gen.load(Ordering::Acquire) != last_gen {
                         last_gen = inv_gen.load(Ordering::Acquire);
@@ -3410,12 +3419,46 @@ impl Syncer {
     }
 
     fn receive_get_data(self: &Arc<Self>, ctx: &Ctx) {
+        const PER_PEER_QUEUE: usize = 64;
+        let mut workers: HashMap<u64, (Arc<RemotePeer>, Sender<Vec<InvVect>>)> = HashMap::new();
         while let Ok((rp, msg)) = self.lp.receive_get_data(ctx) {
-            let s = Arc::clone(self);
-            let c = ctx.clone();
-            let _ = thread::Builder::new()
-                .name("spv-serve-gd".to_string())
-                .spawn(move || s.handle_get_data(&c, &rp, &msg.inv_list));
+            workers.retain(|_, (peer, _)| !peer.is_disconnected());
+            let pid = rp.id();
+            let tx = if let Some((_, existing)) = workers.get(&pid) {
+                existing.clone()
+            } else {
+                let (tx, rx) = bounded::<Vec<InvVect>>(PER_PEER_QUEUE);
+                let s = Arc::clone(self);
+                let c = ctx.clone();
+                let p = Arc::clone(&rp);
+                match thread::Builder::new()
+                    .name("spv-serve-gd".to_string())
+                    .spawn(move || {
+                        while let Ok(inv_list) = rx.recv() {
+                            if c.is_done() || p.is_disconnected() {
+                                break;
+                            }
+                            s.handle_get_data(&c, &p, &inv_list);
+                        }
+                    }) {
+                    Ok(_) => {
+                        workers.insert(pid, (Arc::clone(&rp), tx.clone()));
+                        tx
+                    }
+                    Err(err) => {
+                        rp.disconnect(Some(AnyError::new(format!(
+                            "spv-serve-gd spawn failed: {err}"
+                        ))));
+                        continue;
+                    }
+                }
+            };
+            if let Err(err) = tx.try_send(msg.inv_list) {
+                workers.remove(&pid);
+                rp.disconnect(Some(AnyError::new(format!(
+                    "peer getdata queue saturated: {err}"
+                ))));
+            }
         }
     }
 
@@ -3517,7 +3560,15 @@ impl Syncer {
     }
 
     fn receive_inv(self: &Arc<Self>, ctx: &Ctx) {
+        const PER_PEER_QUEUE: usize = 128;
+        enum PeerInvJob {
+            Blocks(Vec<Hash>),
+            Txs(Vec<Hash>),
+            Mix(Vec<Hash>),
+        }
+        let mut workers: HashMap<u64, (Arc<RemotePeer>, Sender<PeerInvJob>)> = HashMap::new();
         while let Ok((rp, msg)) = self.lp.receive_inv(ctx) {
+            workers.retain(|_, (peer, _)| !peer.is_disconnected());
             let mut block_hashes = Vec::new();
             let mut tx_hashes = Vec::new();
             let mut mix_hashes = Vec::new();
@@ -3533,29 +3584,64 @@ impl Syncer {
                 }
             }
 
-            if !block_hashes.is_empty() {
-                let s = Arc::clone(self);
-                let c = ctx.clone();
-                let p = Arc::clone(&rp);
-                let _ = thread::Builder::new()
-                    .name("spv-inv-blk".to_string())
-                    .spawn(move || s.handle_block_invs(&c, &p, &block_hashes));
+            if block_hashes.is_empty() && tx_hashes.is_empty() && mix_hashes.is_empty() {
+                continue;
             }
-            if !tx_hashes.is_empty() {
+
+            let pid = rp.id();
+            let tx = if let Some((_, existing)) = workers.get(&pid) {
+                existing.clone()
+            } else {
+                let (tx, rx) = bounded::<PeerInvJob>(PER_PEER_QUEUE);
                 let s = Arc::clone(self);
                 let c = ctx.clone();
                 let p = Arc::clone(&rp);
-                let _ = thread::Builder::new()
-                    .name("spv-inv-tx".to_string())
-                    .spawn(move || s.handle_tx_invs(&c, &p, &tx_hashes));
+                match thread::Builder::new()
+                    .name("spv-inv-peer".to_string())
+                    .spawn(move || {
+                        while let Ok(job) = rx.recv() {
+                            if c.is_done() || p.is_disconnected() {
+                                break;
+                            }
+                            match job {
+                                PeerInvJob::Blocks(hashes) => s.handle_block_invs(&c, &p, &hashes),
+                                PeerInvJob::Txs(hashes) => s.handle_tx_invs(&c, &p, &hashes),
+                                PeerInvJob::Mix(hashes) => s.handle_mix_invs(&c, &p, &hashes, None),
+                            }
+                        }
+                    }) {
+                    Ok(_) => {
+                        workers.insert(pid, (Arc::clone(&rp), tx.clone()));
+                        tx
+                    }
+                    Err(err) => {
+                        rp.disconnect(Some(AnyError::new(format!(
+                            "spv-inv-peer spawn failed: {err}"
+                        ))));
+                        continue;
+                    }
+                }
+            };
+
+            let mut overloaded = false;
+            if !block_hashes.is_empty() && tx.try_send(PeerInvJob::Blocks(block_hashes)).is_err() {
+                overloaded = true;
             }
-            if !mix_hashes.is_empty() {
-                let s = Arc::clone(self);
-                let c = ctx.clone();
-                let p = Arc::clone(&rp);
-                let _ = thread::Builder::new()
-                    .name("spv-inv-mix".to_string())
-                    .spawn(move || s.handle_mix_invs(&c, &p, &mix_hashes, None));
+            if !overloaded
+                && !tx_hashes.is_empty()
+                && tx.try_send(PeerInvJob::Txs(tx_hashes)).is_err()
+            {
+                overloaded = true;
+            }
+            if !overloaded
+                && !mix_hashes.is_empty()
+                && tx.try_send(PeerInvJob::Mix(mix_hashes)).is_err()
+            {
+                overloaded = true;
+            }
+            if overloaded {
+                workers.remove(&pid);
+                rp.disconnect(Some(AnyError::new("peer inv queue saturated")));
             }
         }
     }
@@ -3747,22 +3833,54 @@ impl Syncer {
     }
 
     fn receive_headers_announcements(self: &Arc<Self>, ctx: &Ctx) {
+        const PER_PEER_QUEUE: usize = 64;
+        let mut workers: HashMap<u64, (Arc<RemotePeer>, Sender<Vec<BlockHeader>>)> = HashMap::new();
         while let Ok((rp, headers)) = self.lp.receive_headers_announcement(ctx) {
-            let s = Arc::clone(self);
-            let c = ctx.clone();
-            let _ = thread::Builder::new()
-                .name("spv-hdr-ann".to_string())
-                .spawn(move || {
-                    if let Err(err) = s.handle_block_announcements(&c, &rp, &headers, None)
-                        && !c.is_done()
-                    {
-                        s.handle_announcement_error(
-                            &rp,
-                            err,
-                            "Failed to handle headers announced by",
-                        );
+            workers.retain(|_, (peer, _)| !peer.is_disconnected());
+            let pid = rp.id();
+            let tx = if let Some((_, existing)) = workers.get(&pid) {
+                existing.clone()
+            } else {
+                let (tx, rx) = bounded::<Vec<BlockHeader>>(PER_PEER_QUEUE);
+                let s = Arc::clone(self);
+                let c = ctx.clone();
+                let p = Arc::clone(&rp);
+                match thread::Builder::new()
+                    .name("spv-hdr-ann".to_string())
+                    .spawn(move || {
+                        while let Ok(hdrs) = rx.recv() {
+                            if c.is_done() || p.is_disconnected() {
+                                break;
+                            }
+                            if let Err(err) = s.handle_block_announcements(&c, &p, &hdrs, None)
+                                && !c.is_done()
+                            {
+                                s.handle_announcement_error(
+                                    &p,
+                                    err,
+                                    "Failed to handle headers announced by",
+                                );
+                            }
+                        }
+                    }) {
+                    Ok(_) => {
+                        workers.insert(pid, (Arc::clone(&rp), tx.clone()));
+                        tx
                     }
-                });
+                    Err(err) => {
+                        rp.disconnect(Some(AnyError::new(format!(
+                            "spv-hdr-ann spawn failed: {err}"
+                        ))));
+                        continue;
+                    }
+                }
+            };
+            if let Err(err) = tx.try_send(headers) {
+                workers.remove(&pid);
+                rp.disconnect(Some(AnyError::new(format!(
+                    "peer headers-announcement queue saturated: {err}"
+                ))));
+            }
         }
     }
 

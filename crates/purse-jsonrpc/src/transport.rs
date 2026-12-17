@@ -35,6 +35,9 @@ const MAX_HEADER_SIZE: usize = 64 * 1024;
 /// Maximum incoming WebSocket message size (4 MiB, matching `maxRequestSize`).
 pub(crate) const MAX_WS_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
 
+/// Maximum incoming WebSocket message size prior to `authenticate` (64 KiB, RV-007).
+pub(crate) const MAX_PREAUTH_WS_MESSAGE_SIZE: usize = 64 * 1024;
+
 /// Handshake and HTTP request read timeout (Go `rpcAuthTimeoutSeconds = 10`).
 pub(crate) const RPC_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -961,9 +964,15 @@ pub(crate) enum WsIncoming {
 
 /// Read the next complete WebSocket message (handling RFC 6455 client masking,
 /// fragmentation, and ping/pong/close control frames).
-pub(crate) fn ws_read_next(reader: &mut TransportReader) -> io::Result<WsIncoming> {
-    let mut assembled: Option<Vec<u8>> = None;
-
+///
+/// `assembled` is owned by the session loop so RFC 6455 control frames (`Ping`)
+/// interleaved between data fragments do not discard in-progress fragments
+/// (RV-008), and `max_msg_size` enforces a smaller pre-auth cap (RV-007).
+pub(crate) fn ws_read_next(
+    reader: &mut TransportReader,
+    assembled: &mut Option<Vec<u8>>,
+    max_msg_size: usize,
+) -> io::Result<WsIncoming> {
     loop {
         let mut hdr = [0u8; 2];
         reader.read_exact_bytes(&mut hdr)?;
@@ -998,7 +1007,7 @@ pub(crate) fn ws_read_next(reader: &mut TransportReader) -> io::Result<WsIncomin
                 let mut b = [0u8; 8];
                 reader.read_exact_bytes(&mut b)?;
                 let len = u64::from_be_bytes(b);
-                if (len >> 63) != 0 || len > MAX_WS_MESSAGE_SIZE as u64 {
+                if (len >> 63) != 0 || len > max_msg_size as u64 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "websocket frame too large",
@@ -1016,7 +1025,7 @@ pub(crate) fn ws_read_next(reader: &mut TransportReader) -> io::Result<WsIncomin
                 "invalid websocket control frame",
             ));
         }
-        if payload_len > MAX_WS_MESSAGE_SIZE {
+        if payload_len > max_msg_size {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "websocket message exceeds max size",
@@ -1042,7 +1051,7 @@ pub(crate) fn ws_read_next(reader: &mut TransportReader) -> io::Result<WsIncomin
                         "unexpected continuation frame",
                     ));
                 };
-                if buf.len().saturating_add(payload_len) > MAX_WS_MESSAGE_SIZE {
+                if buf.len().saturating_add(payload_len) > max_msg_size {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "fragmented websocket message exceeds max size",
@@ -1090,7 +1099,7 @@ pub(crate) fn ws_read_next(reader: &mut TransportReader) -> io::Result<WsIncomin
                 if fin {
                     return Ok(WsIncoming::Message(payload));
                 }
-                assembled = Some(payload);
+                *assembled = Some(payload);
             }
             // Continuation
             0x0 => {
@@ -1270,5 +1279,57 @@ mod tests {
             .read_exact(&mut close_bytes)
             .expect("read Close frame");
         assert_eq!(close_bytes, [0x88, 0x02, 0x03, 0xE8]);
+    }
+
+    #[test]
+    fn ws_read_next_preserves_fragments_across_interleaved_ping() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        fn masked_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+            let mask = [0x12u8, 0x34, 0x56, 0x78];
+            let mut out = Vec::with_capacity(6 + payload.len());
+            out.push((if fin { 0x80 } else { 0x00 }) | (opcode & 0x0f));
+            assert!(payload.len() <= 125);
+            out.push(0x80 | (payload.len() as u8));
+            out.extend_from_slice(&mask);
+            for (i, &b) in payload.iter().enumerate() {
+                out.push(b ^ mask[i & 3]);
+            }
+            out
+        }
+
+        let lis = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = lis.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).expect("connect");
+        let (server, _) = lis.accept().expect("accept");
+        let (mut reader, _writer, _closer) = accept_transport(server, None).expect("transport");
+
+        // Send: Text(FIN=0) "hel", Ping(FIN=1) "ok", Cont(FIN=1) "lo".
+        client
+            .write_all(&masked_frame(false, 0x1, b"hel"))
+            .expect("write frag 1");
+        client
+            .write_all(&masked_frame(true, 0x9, b"ok"))
+            .expect("write ping");
+        client
+            .write_all(&masked_frame(true, 0x0, b"lo"))
+            .expect("write frag 2");
+        client.flush().expect("flush");
+
+        let mut assembled: Option<Vec<u8>> = None;
+        match ws_read_next(&mut reader, &mut assembled, MAX_WS_MESSAGE_SIZE).expect("read ping") {
+            WsIncoming::Ping(p) => assert_eq!(p, b"ok"),
+            _ => panic!("expected interleaved Ping"),
+        }
+        assert!(
+            assembled.is_some(),
+            "partial fragment buffer must survive interleaved Ping"
+        );
+        match ws_read_next(&mut reader, &mut assembled, MAX_WS_MESSAGE_SIZE).expect("read msg") {
+            WsIncoming::Message(m) => assert_eq!(m, b"hello"),
+            _ => panic!("expected reassembled Message"),
+        }
+        assert!(assembled.is_none());
     }
 }

@@ -954,11 +954,50 @@ pub(crate) fn read_ws_event(
             ));
         }
 
-        let mut payload = vec![0u8; payload_len];
+        // RV-013: Validate opcode and fragmentation state before reading or
+        // allocating any payload bytes, and read large payloads in <= 64 KiB
+        // chunks with fallible allocation (`try_reserve`) so a spoofed 64-bit
+        // length header cannot trigger an aborting OOM allocation.
+        match opcode {
+            OP_PING | OP_PONG | OP_CLOSE => {}
+            OP_TEXT | OP_BINARY => {
+                if pending_msg.is_some() {
+                    return Err(AnyError::new(
+                        "websocket: protocol error (new data frame before FIN)",
+                    ));
+                }
+            }
+            OP_CONT => {
+                if pending_msg.is_none() {
+                    return Err(AnyError::new(
+                        "websocket: protocol error (unexpected continuation frame)",
+                    ));
+                }
+            }
+            _ => {
+                return Err(AnyError::new(format!(
+                    "websocket: protocol error (unknown opcode {opcode})"
+                )));
+            }
+        }
+
+        const WS_READ_CHUNK: usize = 64 * 1024;
+        let mut payload = Vec::new();
         if payload_len > 0 {
-            reader
-                .read_exact_bytes(&mut payload)
-                .map_err(|err| map_read_io_error(&err))?;
+            let mut chunk = [0u8; 8192];
+            let mut read_so_far = 0usize;
+            while read_so_far < payload_len {
+                let take = payload_len.saturating_sub(read_so_far).min(chunk.len());
+                reader
+                    .read_exact_bytes(&mut chunk[..take])
+                    .map_err(|err| map_read_io_error(&err))?;
+                let reserve_n = take.min(WS_READ_CHUNK);
+                payload.try_reserve(reserve_n).map_err(|_| {
+                    AnyError::new("websocket: payload allocation exceeded available memory")
+                })?;
+                payload.extend_from_slice(&chunk[..take]);
+                read_so_far = read_so_far.saturating_add(take);
+            }
         }
 
         match opcode {
@@ -975,33 +1014,23 @@ pub(crate) fn read_ws_event(
                 return Ok(WsEvent::Close { code, reason });
             }
             OP_TEXT | OP_BINARY => {
-                if pending_msg.is_some() {
-                    return Err(AnyError::new(
-                        "websocket: protocol error (new data frame before FIN)",
-                    ));
-                }
                 if fin {
                     return Ok(WsEvent::Message(payload));
                 }
                 *pending_msg = Some(payload);
             }
             OP_CONT => {
-                let Some(buf) = pending_msg.as_mut() else {
-                    return Err(AnyError::new(
-                        "websocket: protocol error (unexpected continuation frame)",
-                    ));
-                };
+                let buf = pending_msg.as_mut().expect("validated above");
+                buf.try_reserve(payload.len()).map_err(|_| {
+                    AnyError::new("websocket: fragmented payload exceeded available memory")
+                })?;
                 buf.extend_from_slice(&payload);
                 if fin {
                     let full = pending_msg.take().unwrap_or_default();
                     return Ok(WsEvent::Message(full));
                 }
             }
-            _ => {
-                return Err(AnyError::new(format!(
-                    "websocket: protocol error (unknown opcode {opcode})"
-                )));
-            }
+            _ => unreachable!("opcode validated above"),
         }
     }
 }

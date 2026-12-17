@@ -32,8 +32,7 @@ SOAK_INTERVAL_SECS=300 \
 2. **Account & balance parity:** compares normalized `listaccounts` and
    `getbalance` (all balance categories across every account) byte-for-byte.
 3. **Recent history parity:** compares the latest 100 transactions from
-   `listtransactions "*" 100` (canonicalized by `txid`, `vout`, `category`,
-   `amount`, `confirmations`, `blockhash`).
+   `listtransactions "*" 100` (normalized via `python3 -m json.tool --sort-keys`).
 4. **Offline periodic logical-export comparison (ADR-0001 / ADR-0019 FB6):**
    at scheduled weekly checkpoints (or after stopping both wallets cleanly),
    compare logical exports under `purse_export_check::Export::project_cfilters_fb6()`

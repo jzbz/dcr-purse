@@ -571,6 +571,28 @@ fn record_position(tx: &mut WriteTx<'_>, key: &TxRecKey) -> Result<Option<u32>, 
         .map(|r| r.position))
 }
 
+/// Batched `acct_history` update scope across multiple
+/// [`TxStore::add_credit_in_batch`] calls for the same write transaction.
+///
+/// Call [`CreditAcctBatch::flush`] before committing the write transaction.
+#[derive(Default)]
+pub struct CreditAcctBatch {
+    tracker: AcctTracker,
+}
+
+impl CreditAcctBatch {
+    /// Creates an empty credit account-history batch.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Flushes all touched records' `acct_history` rows in `tx`.
+    pub fn flush(self, tx: &mut WriteTx<'_>) -> Result<(), AnyError> {
+        self.tracker.flush(tx)
+    }
+}
+
 // ---------------------------------------------------------------- AddCredit
 
 impl TxStore {
@@ -600,6 +622,28 @@ impl TxStore {
         index: u32,
         change: bool,
         account: u32,
+    ) -> Result<(), AnyError> {
+        let mut batch = CreditAcctBatch::new();
+        self.add_credit_in_batch(tx, rec, block, index, change, account, &mut batch)?;
+        batch.flush(tx)
+    }
+
+    /// As [`Self::add_credit`], but defers `acct_history` rewriting into `batch`
+    /// so a caller adding many credits to the same transaction pays the
+    /// `acct_history` scan once at [`CreditAcctBatch::flush`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors add_credit plus caller-owned CreditAcctBatch"
+    )]
+    pub fn add_credit_in_batch(
+        &self,
+        tx: &mut WriteTx<'_>,
+        rec: &TxRecord,
+        block: Option<&BlockMeta>,
+        index: u32,
+        change: bool,
+        account: u32,
+        batch: &mut CreditAcctBatch,
     ) -> Result<(), AnyError> {
         let msg = rec.msg_tx();
         if usize::try_from(index).map_or(true, |i| i >= msg.tx_out.len()) {
@@ -696,26 +740,23 @@ impl TxStore {
         if regular && row.invalid {
             // Go overwrites; the record spending the credit overwritten, if
             // any, loses the account its debit named.
-            let mut acct = AcctTracker::default();
             if let Some(s) = tx
                 .get::<CreditsInvalidated>(&key)
                 .map_err(store_err)?
                 .and_then(|c| c.spender)
             {
-                acct.touch(tx, &s.hash, s.height)?;
+                batch.tracker.touch(tx, &s.hash, s.height)?;
             }
             tx.put::<CreditsInvalidated>(&key, &credit)
                 .map_err(store_err)?;
-            return acct.flush(tx);
+            return Ok(());
         }
         if tx.contains::<Credits>(&key).map_err(store_err)? {
             return Ok(());
         }
-        let mut acct = AcctTracker::default();
-        acct.touch(tx, &hash, height)?;
+        batch.tracker.touch(tx, &hash, height)?;
         tx.put::<Credits>(&key, &credit).map_err(store_err)?;
-        put_unspent(tx, &Outpoint { hash, index }, &unspent_row(height, &credit))?;
-        acct.flush(tx)
+        put_unspent(tx, &Outpoint { hash, index }, &unspent_row(height, &credit))
     }
 }
 

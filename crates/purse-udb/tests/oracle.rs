@@ -8808,48 +8808,67 @@ fn for_unspent_unexpired_tickets_clamps_where_go_walks_backward() {
     );
 }
 
+/// Canonical top-level write operations from `runner::SUPPORTED` that mutate
+/// persistent store state and can be followed by `rt.reopen` outside a wallet
+/// session (ADR-0002 open item 3).
+const REOPENABLE_WRITE_OPS: &[&str] = &[
+    "update",
+    "mgr.upgrade_to_slip0044_coin_type",
+    "mgr.set_account_passphrase",
+    "mgr.change_passphrase",
+    "mgr.convert_to_watching_only",
+    "mgr.new_account",
+    "mgr.rename_account",
+    "mgr.import_xpub_account",
+    "mgr.import_voting_account",
+    "mgr.import_private_key",
+    "mgr.import_public_key",
+    "mgr.import_script",
+    "mgr.sync_account_to_addr_index",
+    "mgr.record_derived_address",
+    "mgr.mark_used",
+    "mgr.mark_used_child_index",
+    "mgr.mark_returned_child_index",
+    "store.extend_main_chain",
+    "store.update_processed_txs_block_marker",
+    "udb.set_birth_state",
+    "store.insert_missing_cfilters",
+    "store.import_cfilters_v2",
+    "store.rollback",
+    "store.insert_mined_tx",
+    "store.insert_mem_pool_tx",
+    "store.set_published",
+    "store.remove_unconfirmed",
+    "store.prune_unmined",
+    "store.add_credit",
+    "store.add_ticket_commitment",
+    "store.redeem_ticket_commitments",
+    "store.add_multisig_out",
+    "store.spend_multisig_out",
+    "udb.set_vsp_ticket",
+    "udb.delete_vsp_ticket",
+    "udb.set_tspend_policy",
+    "udb.set_vsp_tspend_policy",
+    "udb.set_treasury_key_policy",
+    "udb.set_vsp_treasury_key_policy",
+    "udb.set_default_agenda_preference",
+    "udb.set_ticket_agenda_preference",
+];
+
 /// Whether top-level operation `op` mutates persistent store state and can be
 /// followed by `rt.reopen` outside a wallet session (ADR-0002 open item 3).
 fn is_reopenable_write_op(op: &str) -> bool {
-    matches!(
-        op,
-        "update"
-            | "mgr.new_account"
-            | "mgr.rename_account"
-            | "mgr.sync_account_to_addr_index"
-            | "mgr.mark_used"
-            | "mgr.mark_returned"
-            | "mgr.import_private_key"
-            | "mgr.import_script"
-            | "mgr.import_account"
-            | "mgr.import_xpub_account"
-            | "mgr.import_voting_account"
-            | "mgr.upgrade_to_slip0044"
-            | "mgr.set_synced_to"
-            | "mgr.set_birthday"
-            | "mgr.set_birthday_block"
-            | "mgr.set_account_passphrase"
-            | "store.extend_main_chain"
-            | "store.insert_mined_tx"
-            | "store.insert_mempool_tx"
-            | "store.remove_unmined"
-            | "store.add_credit"
-            | "store.rollback"
-            | "store.set_main_chain_block_invalid"
-            | "store.set_birth_state"
-            | "store.set_rescan_from"
-            | "store.add_ticket_commitment"
-            | "store.add_multisig_out"
-            | "store.spend_multisig_out"
-            | "store.set_multisig_out_mined"
-            | "store.rollback_multisig_outs"
-            | "store.update_mined_balance"
-            | "store.delete_mined_tx"
-            | "store.insert_cfilter"
-            | "udb.set_vsp_ticket"
-            | "udb.set_treasury_policy"
-            | "udb.set_agenda_preference"
-    )
+    REOPENABLE_WRITE_OPS.contains(&op)
+}
+
+#[test]
+fn reopenable_write_ops_all_exist_in_supported() {
+    for op in REOPENABLE_WRITE_OPS {
+        assert!(
+            SUPPORTED.contains(op),
+            "REOPENABLE_WRITE_OPS entry {op:?} is not in runner::SUPPORTED"
+        );
+    }
 }
 
 /// Rewrites `script` to insert `rt.reopen` after every top-level mutating

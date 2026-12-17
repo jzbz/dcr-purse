@@ -49,7 +49,14 @@ check_once() {
 
   local tmp
   tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp"' RETURN
+
+  save_divergence() {
+    local out_dir="${SOAK_OUT_DIR:-./soak-diff-${ts}}"
+    mkdir -p "$out_dir"
+    cp "$tmp"/* "$out_dir"/ 2>/dev/null || true
+    echo "[$ts] Snapshots saved to $out_dir" >&2
+    rm -rf "$tmp"
+  }
 
   go_rpc listaccounts | python3 -m json.tool --sort-keys > "$tmp/go-accounts.json"
   rs_rpc listaccounts | python3 -m json.tool --sort-keys > "$tmp/rs-accounts.json"
@@ -63,19 +70,23 @@ check_once() {
   if ! diff -u "$tmp/go-accounts.json" "$tmp/rs-accounts.json" > "$tmp/accounts.diff"; then
     echo "[$ts] DIVERGENCE in listaccounts:" >&2
     cat "$tmp/accounts.diff" >&2
+    save_divergence
     return 1
   fi
   if ! diff -u "$tmp/go-balance.json" "$tmp/rs-balance.json" > "$tmp/balance.diff"; then
     echo "[$ts] DIVERGENCE in getbalance:" >&2
     cat "$tmp/balance.diff" >&2
+    save_divergence
     return 1
   fi
   if ! diff -u "$tmp/go-txs.json" "$tmp/rs-txs.json" > "$tmp/txs.diff"; then
     echo "[$ts] DIVERGENCE in listtransactions:" >&2
     cat "$tmp/txs.diff" >&2
+    save_divergence
     return 1
   fi
 
+  rm -rf "$tmp"
   echo "[$ts] OK tip=$(echo "$go_tip" | tr '\n' ' ')"
 }
 

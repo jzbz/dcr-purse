@@ -27,7 +27,7 @@ use zeroize::Zeroizing;
 
 const MAINNET_RPC_PORT: &str = "9110";
 const TESTNET_RPC_PORT: &str = "19110";
-const READ_BUF_SIZE: usize = 65_536;
+const READ_BUF_SIZE: usize = 65_537;
 
 /// Runs `repaircfilters` against real stdio and default `dcrwallet` appdata.
 pub fn run_repaircfilters_cli(

@@ -818,6 +818,8 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
 
 /// Formats a Go `%q` double-quoted string for printable UTF-8 text.
 fn go_quote(s: &str) -> String {
+    use std::fmt::Write as _;
+
     let mut out = String::with_capacity(s.len().saturating_add(2));
     out.push('"');
     for ch in s.chars() {
@@ -831,17 +833,19 @@ fn go_quote(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\x0b' => out.push_str("\\v"),
-            c if c.is_control() => {
-                let code = u32::from(c);
-                if code < 0x100 {
-                    out.push_str(&format!("\\x{code:02x}"));
-                } else if code < 0x10000 {
-                    out.push_str(&format!("\\u{code:04x}"));
-                } else {
-                    out.push_str(&format!("\\U{code:08x}"));
-                }
+            c if c < ' ' || c == '\x7f' => {
+                let _ = write!(out, "\\x{:02x}", u32::from(c));
             }
-            c => out.push(c),
+            c if (0x80..=0x9f).contains(&u32::from(c)) || c == '\u{00a0}' || c == '\u{00ad}' => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c if !c.is_control() => out.push(c),
+            c if u32::from(c) <= 0xffff => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => {
+                let _ = write!(out, "\\U{:08x}", u32::from(c));
+            }
         }
     }
     out.push('"');

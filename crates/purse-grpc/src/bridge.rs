@@ -69,19 +69,23 @@ where
         .map_err(|err| Status::internal(format!("blocking handler join failed: {err}")))?
 }
 
+/// Channel item carrying an optional RAII guard (such as a notification byte
+/// budget token) that stays alive until [`GuardedStream`] yields the item.
+pub type GuardedStreamItem<T> = Result<(T, Option<Box<dyn Send + 'static>>), Status>;
+
 /// Sender handle passed to an OS-threaded streaming producer.
 ///
 /// Sending blocks when the bounded channel is full, propagating HTTP/2
 /// back-pressure to synchronous producers (used for `RpcSync`, `SpvSync`, and
 /// streaming queries; ADR-0008 / ADR-0015 Decision item 7).
 pub struct StreamSender<T> {
-    tx: mpsc::Sender<Result<T, Status>>,
+    tx: mpsc::Sender<GuardedStreamItem<T>>,
 }
 
 impl<T> StreamSender<T> {
     /// Wraps a tokio bounded `mpsc::Sender` for synchronous OS-thread sending.
     #[must_use]
-    pub fn new(tx: mpsc::Sender<Result<T, Status>>) -> Self {
+    pub fn new(tx: mpsc::Sender<GuardedStreamItem<T>>) -> Self {
         Self { tx }
     }
 
@@ -90,7 +94,17 @@ impl<T> StreamSender<T> {
     ///
     /// Returns `false` if the client stream has closed.
     pub fn send(&self, item: Result<T, Status>) -> bool {
-        self.tx.blocking_send(item).is_ok()
+        self.tx.blocking_send(item.map(|v| (v, None))).is_ok()
+    }
+
+    /// Sends one item paired with an RAII guard that is held in the channel
+    /// until [`GuardedStream::poll_next`] delivers the item to the transport.
+    ///
+    /// Returns `false` if the client stream has closed.
+    pub fn send_guarded(&self, item: T, guard: impl Send + 'static) -> bool {
+        self.tx
+            .blocking_send(Ok((item, Some(Box::new(guard)))))
+            .is_ok()
     }
 }
 
@@ -99,14 +113,14 @@ impl<T> StreamSender<T> {
 /// Holds a [`CancelOnDrop`] guard so that dropping the stream (client cancel
 /// or disconnect) immediately cancels the producer's [`Ctx`].
 pub struct GuardedStream<T> {
-    rx: mpsc::Receiver<Result<T, Status>>,
+    rx: mpsc::Receiver<GuardedStreamItem<T>>,
     _guard: CancelOnDrop,
 }
 
 impl<T> GuardedStream<T> {
     /// Wraps an `mpsc::Receiver` and [`CancelOnDrop`] guard into a [`GuardedStream`].
     #[must_use]
-    pub fn new(rx: mpsc::Receiver<Result<T, Status>>, guard: CancelOnDrop) -> Self {
+    pub fn new(rx: mpsc::Receiver<GuardedStreamItem<T>>, guard: CancelOnDrop) -> Self {
         Self { rx, _guard: guard }
     }
 }
@@ -115,7 +129,12 @@ impl<T> Stream for GuardedStream<T> {
     type Item = Result<T, Status>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(Ok((val, _item_guard)))) => Poll::Ready(Some(Ok(val))),
+            Poll::Ready(Some(Err(st))) => Poll::Ready(Some(Err(st))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
@@ -171,7 +190,7 @@ where
 /// [`CancelOnDrop`] guard (useful for bidirectional streams).
 #[must_use]
 pub fn guarded_stream_from_parts<T>(
-    rx: mpsc::Receiver<Result<T, Status>>,
+    rx: mpsc::Receiver<GuardedStreamItem<T>>,
     guard: CancelOnDrop,
 ) -> GuardedStream<T> {
     GuardedStream { rx, _guard: guard }

@@ -592,6 +592,8 @@ pub(crate) struct ServerInner {
     pub(crate) tls: Option<Arc<GoServerConfigs>>,
     pub(crate) max_post_clients: i64,
     pub(crate) max_ws_clients: i64,
+    pub(crate) max_total_conns: usize,
+    pub(crate) active_conns: AtomicUsize,
     pub(crate) active_post: AtomicI64,
     pub(crate) active_ws: AtomicI64,
     pub(crate) wallet_source: Arc<dyn WalletSource>,
@@ -685,6 +687,10 @@ impl Server {
             addrs.push(addr);
         }
 
+        let max_total_conns = usize::try_from(cfg.max_post_clients.max(0))
+            .unwrap_or(0)
+            .saturating_add(usize::try_from(cfg.max_websocket_clients.max(0)).unwrap_or(0))
+            .saturating_add(64);
         let inner = Arc::new(ServerInner {
             registry: wallet_registry_with_extensions(),
             help_cache: HelpCache::new(),
@@ -692,6 +698,8 @@ impl Server {
             tls,
             max_post_clients: cfg.max_post_clients,
             max_ws_clients: cfg.max_websocket_clients,
+            max_total_conns,
+            active_conns: AtomicUsize::new(0),
             active_post: AtomicI64::new(0),
             active_ws: AtomicI64::new(0),
             wallet_source,
@@ -801,6 +809,14 @@ impl Drop for Server {
     }
 }
 
+struct ConnSlotGuard(Arc<ServerInner>);
+
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        self.0.active_conns.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn accept_loop(srv: Arc<ServerInner>, lis: TcpListener) {
     while !srv.quit.load(Ordering::SeqCst) {
         match lis.accept() {
@@ -809,16 +825,28 @@ fn accept_loop(srv: Arc<ServerInner>, lis: TcpListener) {
                     drop(stream);
                     break;
                 }
+                // RV-006: Cap total concurrent accepted connections (including
+                // pre-classify TLS/HTTP handshakes) so slowloris floods cannot
+                // spawn unbounded overflow threads, while keeping headroom above
+                // max_post_clients + max_ws_clients for HTTP 429 parity.
+                let prev = srv.active_conns.fetch_add(1, Ordering::AcqRel);
+                if prev >= srv.max_total_conns {
+                    srv.active_conns.fetch_sub(1, Ordering::AcqRel);
+                    drop(stream);
+                    continue;
+                }
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_nodelay(true);
                 srv.wg.add(1);
                 let srv_conn = Arc::clone(&srv);
                 let res = srv.workers.execute(Box::new(move || {
+                    let _conn_guard = ConnSlotGuard(Arc::clone(&srv_conn));
                     let _guard = WgGuard(Arc::clone(&srv_conn.wg));
                     handle_connection(srv_conn, stream);
                 }));
                 if res.is_err() {
                     // ADR-0008 item 3/4: OS refused thread -> drop connection.
+                    srv.active_conns.fetch_sub(1, Ordering::AcqRel);
                     srv.wg.done();
                 }
             }
@@ -1071,7 +1099,9 @@ fn handle_ws_route(
 
     // Reader/responder loop runs directly on the connection thread (zero extra
     // reader/sender threads or channel hops per WebSocket message).
+    // RV-008: Keep partial fragment state across control frames (e.g. mid-message Ping).
     let mut is_authed = authenticated;
+    let mut assembled: Option<Vec<u8>> = None;
     loop {
         if srv.quit.load(Ordering::SeqCst)
             || write_failed.load(Ordering::SeqCst)
@@ -1079,7 +1109,13 @@ fn handle_ws_route(
         {
             break;
         }
-        match ws_read_next(&mut reader) {
+        // RV-007: Enforce a tight 64 KiB frame limit before WebSocket authentication.
+        let max_msg_size = if is_authed {
+            crate::transport::MAX_WS_MESSAGE_SIZE
+        } else {
+            crate::transport::MAX_PREAUTH_WS_MESSAGE_SIZE
+        };
+        match ws_read_next(&mut reader, &mut assembled, max_msg_size) {
             Ok(WsIncoming::Close) | Err(_) => break,
             Ok(WsIncoming::Ping(payload)) => {
                 let mut guard = writer.lock().unwrap_or_else(PoisonError::into_inner);

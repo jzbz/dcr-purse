@@ -535,10 +535,10 @@ pub use notifications::{
     AccountBalance, AccountNotification, AccountNotificationsClient, ConfirmationBatch,
     ConfirmationNotification, ConfirmationNotificationsClient, DEFAULT_CLIENT_QUEUE_CAP_BYTES,
     DEFAULT_GLOBAL_QUEUE_BUDGET_BYTES, MainTipChangedNotification,
-    MainTipChangedNotificationsClient, NotificationItem, NotificationLimits, NotificationServer,
-    OverflowReason, RecvError, RemovedTransactionNotification,
-    RemovedTransactionNotificationsClient, TransactionNotifications,
-    TransactionNotificationsClient,
+    MainTipChangedNotificationsClient, NotificationBudgetGuard, NotificationItem,
+    NotificationLimits, NotificationServer, OverflowReason, RecvError,
+    RemovedTransactionNotification, RemovedTransactionNotificationsClient,
+    TransactionNotifications, TransactionNotificationsClient,
 };
 pub use notify::{Notification, NotificationSink, RecordingSink, TxView};
 pub use policies::{TreasuryKeyPolicy, VoteBits, current_agendas, vote_version};

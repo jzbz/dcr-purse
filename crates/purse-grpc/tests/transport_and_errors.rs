@@ -627,7 +627,7 @@ fn grpc_timeout_enforced_across_stream_and_handler_semaphore() {
         }
     }
 
-    type StreamTx = mpsc::Sender<Result<Bytes, Status>>;
+    type StreamTx = mpsc::Sender<bridge::GuardedStreamItem<Bytes>>;
 
     #[derive(Clone)]
     struct MockService {
@@ -777,5 +777,29 @@ fn grpc_timeout_enforced_across_stream_and_handler_semaphore() {
 
         mock.unary_release.notify_one();
         let _ = first_task.await.unwrap().unwrap();
+
+        // 3. RV-010: Active streaming RPC must hold its handler_sem permit
+        //    inside ParityBody until the response body is dropped.
+        let active_stream_req = Request::builder()
+            .method(Method::POST)
+            .uri("/walletrpc.WalletService/TransactionNotifications")
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .body(TonicBody::empty())
+            .unwrap();
+        let active_stream_resp = cap1_svc.call(active_stream_req).await.unwrap();
+        let blocked_req = Request::builder()
+            .method(Method::POST)
+            .uri("/walletrpc.VersionService/Version")
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .header("grpc-timeout", "40m")
+            .body(TonicBody::empty())
+            .unwrap();
+        let blocked_resp = cap1_svc.call(blocked_req).await.unwrap();
+        assert_eq!(
+            blocked_resp.headers().get("grpc-status").unwrap(),
+            "4",
+            "active stream must hold handler_sem permit until body drops"
+        );
+        drop(active_stream_resp);
     });
 }

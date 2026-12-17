@@ -14,8 +14,7 @@ use std::sync::{Mutex, PoisonError};
 use dcroxide_chainhash::Hash;
 use dcroxide_dcrec::secp256k1::PublicKey;
 use dcroxide_mixing::{
-    ChaCha20Prng, FieldInt, MixMessage, SEED_SIZE, dc_mix, dc_mix_pads, in_field_be_bytes, sr_mix,
-    sr_mix_pads,
+    ChaCha20Prng, FieldInt, MixMessage, SEED_SIZE, dc_mix, in_field_be_bytes, sr_mix, sr_mix_pads,
 };
 use dcroxide_wire::{
     MsgMixCiphertexts, MsgMixDCNet, MsgMixKeyExchange, MsgMixPairReq, MsgMixSecrets,
@@ -540,18 +539,21 @@ pub(crate) fn verify_revealed_secrets(
             ciphertexts: cts_for_peer,
             my_index: p.my_vk,
         };
-        let shared_secrets = match recovered_kxs[i].shared_secrets(&revealed, &sid, mcounts) {
-            Ok(ss) => ss,
-            // Quirk Q12 (blame.go:371-377): blame `p.id` (decapsulating peer).
-            Err(KeyAgreementError::Decapsulate(_)) => return Stage4Outcome::UnrecoverableSecrets,
-            Err(e) => {
-                return Stage4Outcome::Failed(format!("blame shared secrets error: {e}"));
-            }
-        };
+        let (sr_secrets, dc_pads) =
+            match recovered_kxs[i].shared_pads(&revealed, &sid, mcounts, !roots.is_empty()) {
+                Ok(sp) => sp,
+                // Quirk Q12 (blame.go:371-377): blame `p.id` (decapsulating peer).
+                Err(KeyAgreementError::Decapsulate(_)) => {
+                    return Stage4Outcome::UnrecoverableSecrets;
+                }
+                Err(e) => {
+                    return Stage4Outcome::Failed(format!("blame shared secrets error: {e}"));
+                }
+            };
 
         for (j, &m) in peer_sr_msgs[i].iter().enumerate() {
             let my_pos = starts[i].saturating_add(j as u32);
-            let pads = sr_mix_pads(&shared_secrets.sr_secrets[j], my_pos);
+            let pads = sr_mix_pads(&sr_secrets[j], my_pos);
             let expected_sr = sr_mix(&m, &pads);
             for (k, &exp_val) in expected_sr.iter().enumerate() {
                 // Quirk Q35: unreduced wire comparison.
@@ -577,9 +579,7 @@ pub(crate) fn verify_revealed_secrets(
             let Some(&slot) = root_slots.get(&sr_bytes) else {
                 return Stage4Outcome::Ok(Stage5Outcome::NoSlot(hex_bytes(dc_msg)));
             };
-            let my_pos = starts[i].saturating_add(j as u32);
-            let pads = dc_mix_pads(&shared_secrets.dc_secrets[j], my_pos);
-            let expected_dc = dc_mix(&pads, dc_msg, slot);
+            let expected_dc = dc_mix(&dc_pads[j], dc_msg, slot);
             if expected_dc != dc.dc_net[j] {
                 return Stage4Outcome::Ok(Stage5Outcome::BadDcMix);
             }

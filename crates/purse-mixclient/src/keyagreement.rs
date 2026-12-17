@@ -276,6 +276,9 @@ impl Drop for SharedSecrets {
     }
 }
 
+/// Compact XOR-folded DC-net and slot-reservation pads computed for one peer.
+pub type SharedPads = (Vec<Vec<Vec<u8>>>, Vec<Vec<[u8; 20]>>);
+
 impl Kx {
     /// Generate a mixing identity's ECDH and `sntrup4591761` key pairs from
     /// `csprng` in Go's exact byte order (`dcrd/mixing@v0.7.5/keyagreement.go:56-74`).
@@ -495,6 +498,130 @@ impl Kx {
             sr_secrets,
             dc_secrets,
         })
+    }
+
+    /// Compute SR shared secrets and (when `compute_dc` is true) pre-folded
+    /// DC-net XOR pads without materializing the `O(mtot^3)` 3D `dc_secrets`
+    /// matrix (RV-030).
+    pub(crate) fn shared_pads(
+        &self,
+        k: &RevealedKeys,
+        sid: &[u8],
+        mcounts: &[u32],
+        compute_dc: bool,
+    ) -> Result<SharedPads, KeyAgreementError> {
+        let peer_count = mcounts.len();
+        let my_idx = k.my_index as usize;
+        if my_idx >= peer_count {
+            return Err(KeyAgreementError::MyIndexOutOfRange {
+                my_index: k.my_index,
+                peer_count,
+            });
+        }
+        if self.pq_cleartexts.len() != peer_count {
+            return Err(KeyAgreementError::CleartextCountMismatch {
+                got: self.pq_cleartexts.len(),
+                want: peer_count,
+            });
+        }
+
+        let mcount = mcounts[my_idx];
+        let mtot: u32 = mcounts.iter().copied().sum();
+        let mtot_usize = mtot as usize;
+
+        let mut sr_secrets = vec![vec![Vec::new(); mtot_usize]; mcount as usize];
+        let mut dc_pads = if compute_dc {
+            vec![vec![[0u8; 20]; mtot_usize]; mcount as usize]
+        } else {
+            Vec::new()
+        };
+
+        let sid_len = sid.len();
+        let key_end = sid_len.saturating_add(32);
+        let total_len = key_end.saturating_add(4);
+        let mut preimage = Zeroizing::new(vec![0u8; total_len]);
+        preimage[..sid_len].copy_from_slice(sid);
+
+        let mut peer_shared_keys: Vec<Option<Zeroizing<[u8; 32]>>> = Vec::with_capacity(peer_count);
+        if mcount > 0 {
+            for peer_usize in 0..peer_count {
+                let peer = peer_usize as u32;
+                if peer == k.my_index && mcount == 1 {
+                    peer_shared_keys.push(None);
+                    continue;
+                }
+
+                let ct = SntrupCiphertext::from_bytes(k.ciphertexts[peer_usize]);
+                let (pq_sk, ok) = decapsulate(&ct, &self.pq_private_key);
+                if ok.unwrap_u8() != 1 {
+                    return Err(KeyAgreementError::Decapsulate(DecapsulateError {
+                        submitting_index: peer,
+                    }));
+                }
+
+                let mut shared_key =
+                    ecdh_shared_key(&self.ecdh_private_key, &k.ecdh_public_keys[peer_usize]);
+                for (dst, &src) in shared_key.iter_mut().zip(pq_sk.as_bytes().iter()) {
+                    *dst ^= src;
+                }
+                if peer != k.my_index {
+                    for (dst, &src) in shared_key
+                        .iter_mut()
+                        .zip(self.pq_cleartexts[peer_usize].as_bytes().iter())
+                    {
+                        *dst ^= src;
+                    }
+                }
+                peer_shared_keys.push(Some(shared_key));
+            }
+        }
+
+        let mut tmp_msg = Zeroizing::new([0u8; 20]);
+        for i in 0..mcount {
+            let mut m = 0usize;
+            for (peer_usize, &peer_mcount) in mcounts.iter().enumerate() {
+                let peer = peer_usize as u32;
+                let Some(shared_key) = &peer_shared_keys[peer_usize] else {
+                    m = m.saturating_add(1);
+                    continue;
+                };
+
+                preimage[sid_len..key_end].copy_from_slice(&**shared_key);
+
+                for j in 0..peer_mcount {
+                    if k.my_index == peer && j == i {
+                        m = m.saturating_add(1);
+                        continue;
+                    }
+
+                    let (seed_counter, nonce) =
+                        if k.my_index > peer || (k.my_index == peer && j > i) {
+                            (j, i)
+                        } else {
+                            (i, j)
+                        };
+                    preimage[key_end..total_len].copy_from_slice(&seed_counter.to_le_bytes());
+
+                    let mut prng_seed = Zeroizing::new(blake256::sum256(&preimage));
+                    let mut prng = ChaCha20Prng::new(&*prng_seed, nonce);
+                    prng_seed.zeroize();
+
+                    sr_secrets[i as usize][m] = prng.next_bytes(32);
+                    if compute_dc {
+                        let pads = &mut dc_pads[i as usize];
+                        for slot_pad in pads.iter_mut() {
+                            prng.read(&mut *tmp_msg);
+                            for (dst, &src) in slot_pad.iter_mut().zip(tmp_msg.iter()) {
+                                *dst ^= src;
+                            }
+                        }
+                    }
+                    m = m.saturating_add(1);
+                }
+            }
+        }
+
+        Ok((sr_secrets, dc_pads))
     }
 }
 

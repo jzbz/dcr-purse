@@ -26,6 +26,15 @@ pub(crate) struct WsUrl {
 impl WsUrl {
     /// Parses a `ws://` or `wss://` URL.
     pub(crate) fn parse(raw: &str) -> Result<Self, AnyError> {
+        // RV-014: Reject ASCII control characters (CR/LF/NUL/etc.) and whitespace
+        // so malformed URLs cannot inject HTTP request headers during upgrade.
+        if raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(e!(
+                Kind::Invalid,
+                "invalid control or whitespace character in websocket URL"
+            )
+            .into());
+        }
         let (is_tls, rest, default_port) = if let Some(r) = raw.strip_prefix("wss://") {
             (true, r, 443u16)
         } else if let Some(r) = raw.strip_prefix("ws://") {
@@ -143,5 +152,7 @@ mod tests {
         assert!(WsUrl::parse("wss:///ws").is_err());
         assert!(WsUrl::parse("ws://[::1/ws").is_err());
         assert!(WsUrl::parse("ws://localhost:99999/ws").is_err());
+        assert!(WsUrl::parse("ws://localhost:9109/ws\r\nX-Injected: 1").is_err());
+        assert!(WsUrl::parse("ws://localhost:9109/ws bad").is_err());
     }
 }

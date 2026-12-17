@@ -356,6 +356,7 @@ impl Wallet {
         }
 
         let mut watch = Vec::new();
+        let mut credit_batch = purse_udb::txstore::CreditAcctBatch::new();
         for (i, output) in msg.tx_out.iter().enumerate() {
             let index = index_u32(i);
             let (mut class, mut addrs) =
@@ -391,7 +392,15 @@ impl Wallet {
                 if is_ticket_commit {
                     ts.add_ticket_commitment(dbtx, rec, index, ma.account())
                 } else {
-                    ts.add_credit(dbtx, rec, block_meta, index, ma.internal(), ma.account())
+                    ts.add_credit_in_batch(
+                        dbtx,
+                        rec,
+                        block_meta,
+                        index,
+                        ma.internal(),
+                        ma.account(),
+                        &mut credit_batch,
+                    )
                 }
                 .map_err(wrap)?;
                 self.mark_used_address(&PROCESS_OP, dbtx, &ma)?;
@@ -421,6 +430,7 @@ impl Wallet {
                 }
             }
         }
+        credit_batch.flush(dbtx).map_err(wrap)?;
 
         if matches!(rec.tx_type(), TxType::SSGen | TxType::SSRtx) {
             // Go logs "Error redeeming ticket commitments" and goes on.

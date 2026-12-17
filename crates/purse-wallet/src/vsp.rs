@@ -728,8 +728,41 @@ impl VspFeePayment {
             .take()
     }
 
+    fn unlock_unbuilt_fee_tx(&self) {
+        let Some(client) = self.client.upgrade() else {
+            return;
+        };
+        let Some(wallet) = client.wallet.upgrade() else {
+            return;
+        };
+        let unbuilt_inputs: Vec<OutPoint> = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if st
+                .fee_tx
+                .as_ref()
+                .is_some_and(|tx| tx.tx_out.is_empty() && !tx.tx_in.is_empty())
+            {
+                st.fee_tx
+                    .take()
+                    .map(|tx| {
+                        tx.tx_in
+                            .into_iter()
+                            .map(|inp| inp.previous_out_point)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+        for op in unbuilt_inputs {
+            wallet.unlock_outpoint(&op.hash, op.index);
+        }
+    }
+
     fn remove(&self, reason: &str) {
         self.stop_timer_only();
+        self.unlock_unbuilt_fee_tx();
         if let Some(client) = self.client.upgrade() {
             if let Some(l) = &client.log {
                 l.info(&format!(
@@ -824,6 +857,11 @@ impl VspFeePayment {
         let fee_addr = decode_address(&resp.fee_address, wallet.chain_params())
             .map_err(|err| AnyError::new(format!("server fee address invalid: {err}")))?;
         let fee = Amount(resp.fee_amount);
+        if fee.0 <= 0 {
+            return Err(AnyError::new(format!(
+                "server fee amount must be positive: {fee}"
+            )));
+        }
         if let Some(l) = &client.log {
             l.info(&format!("VSP requires fee {fee}"));
         }
@@ -877,21 +915,32 @@ impl VspFeePayment {
         let fee_addr = fee_addr
             .ok_or_else(|| AnyError::new("server fee address missing after feeaddress request"))?;
 
-        wallet
-            .create_vsp_payment(
-                ctx,
-                &mut tx,
-                fee,
-                &fee_addr,
-                self.policy.fee_acct,
-                self.policy.change_acct,
-            )
-            .map_err(|err| {
-                AnyError::new(format!(
-                    "unable to create VSP fee tx for ticket {}: {err}",
-                    self.ticket.hash()
-                ))
-            })?;
+        let had_prereserved_inputs = !tx.tx_in.is_empty();
+        if let Err(err) = wallet.create_vsp_payment(
+            ctx,
+            &mut tx,
+            fee,
+            &fee_addr,
+            self.policy.fee_acct,
+            self.policy.change_acct,
+        ) {
+            if had_prereserved_inputs {
+                for inp in &tx.tx_in {
+                    wallet.unlock_outpoint(
+                        &inp.previous_out_point.hash,
+                        inp.previous_out_point.index,
+                    );
+                }
+                let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if st.fee_tx.as_ref().is_some_and(|t| t.tx_out.is_empty()) {
+                    st.fee_tx = None;
+                }
+            }
+            return Err(AnyError::new(format!(
+                "unable to create VSP fee tx for ticket {}: {err}",
+                self.ticket.hash()
+            )));
+        }
 
         let fee_hash = tx.tx_hash();
         self.ticket
@@ -1357,6 +1406,7 @@ impl VspClient {
         let mut handles = Vec::new();
         for job in jobs {
             job.stop_timer_only();
+            job.unlock_unbuilt_fee_tx();
             if let Some(h) = job.take_worker_handle() {
                 handles.push(h);
             }
@@ -1965,6 +2015,11 @@ impl Wallet {
         change_acct: u32,
         rng: &mut (impl RandomSource + ?Sized),
     ) -> Result<(), AnyError> {
+        if fee.0 <= 0 {
+            return Err(AnyError::new(format!(
+                "invalid VSP fee amount: {fee} (must be positive)"
+            )));
+        }
         let log = self.wallet_logger();
         let mut _unlock_guard = None;
         if tx.tx_in.is_empty() {

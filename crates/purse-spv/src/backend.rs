@@ -958,11 +958,21 @@ impl NetworkBackend for Syncer {
                 .name("spv-rescan-blk".into())
                 .spawn_scoped(scope, move || {
                     while let Ok(msg) = match_rx.recv() {
-                        if stop_ref.load(Ordering::Acquire) || ctx.is_done() {
-                            break;
-                        }
                         match msg {
+                            Err(err) => {
+                                stop_ref.store(true, Ordering::Release);
+                                let _ = blk_tx.send(Err(err));
+                                break;
+                            }
                             Ok((c_idx, matched_indices)) => {
+                                if stop_ref.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if let Some(err) = ctx.err() {
+                                    stop_ref.store(true, Ordering::Release);
+                                    let _ = blk_tx.send(Err(err));
+                                    break;
+                                }
                                 if matched_indices.is_empty() {
                                     if blk_tx.send(Ok((c_idx, Vec::new()))).is_err() {
                                         break;
@@ -987,11 +997,6 @@ impl NetworkBackend for Syncer {
                                     }
                                 }
                             }
-                            Err(err) => {
-                                stop_ref.store(true, Ordering::Release);
-                                let _ = blk_tx.send(Err(err));
-                                break;
-                            }
                         }
                     }
                 })
@@ -1004,14 +1009,20 @@ impl NetworkBackend for Syncer {
                 .name("spv-rescan-cf".into())
                 .spawn_scoped(scope, move || {
                     for (c_idx, &ch) in chunks_ref.iter().enumerate() {
-                        if stop_ref.load(Ordering::Acquire) || ctx.is_done() {
+                        if stop_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Some(err) = ctx.err() {
+                            let _ = match_tx.send(Err(err));
                             break;
                         }
                         let filters = match self.load_rescan_chunk_filters(ctx, ch) {
                             Ok(f) => f,
                             Err(err) => {
-                                stop_ref.store(true, Ordering::Release);
+                                // Send the error before signaling stop so Stage 2
+                                // forwards it instead of breaking early on `stop_ref`.
                                 let _ = match_tx.send(Err(err));
+                                stop_ref.store(true, Ordering::Release);
                                 break;
                             }
                         };
@@ -1032,6 +1043,7 @@ impl NetworkBackend for Syncer {
             };
 
             let mut out_res = Ok(());
+            let mut completed_chunks = 0usize;
             while let Ok(item) = blk_rx.recv() {
                 match item {
                     Ok((c_idx, pairs)) => {
@@ -1043,6 +1055,7 @@ impl NetworkBackend for Syncer {
                             out_res = Err(err);
                             break;
                         }
+                        completed_chunks = completed_chunks.saturating_add(1);
                     }
                     Err(err) => {
                         stop_ref.store(true, Ordering::Release);
@@ -1054,6 +1067,16 @@ impl NetworkBackend for Syncer {
             drop(blk_rx);
             let _ = cf_worker.join();
             let _ = blk_worker.join();
+            if out_res.is_ok() {
+                if let Some(err) = ctx.err() {
+                    out_res = Err(err);
+                } else if completed_chunks != chunks.len() {
+                    out_res = Err(AnyError::new(format!(
+                        "spv.rescan: pipeline terminated after {completed_chunks}/{} chunks",
+                        chunks.len()
+                    )));
+                }
+            }
             Some(out_res)
         });
 
@@ -1101,5 +1124,68 @@ impl NetworkBackend for Syncer {
 
     fn wrap_context(&self, ctx: &Ctx) -> (Ctx, Cancel) {
         ctx.with_cancel_on(&self.done_ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dcroxide_chaincfg::simnet_params;
+    use purse_p2p::{AddrBook, LocalPeer};
+    use purse_snacl::{Limits, OsRandom};
+    use purse_store::OpenOptions;
+    use purse_wallet::{Config as WalletConfig, NetworkBackend, Wallet};
+
+    #[test]
+    fn rescan_pipeline_propagates_stage1_error_across_multiple_chunks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let params = simnet_params();
+        let store = Arc::new(
+            OpenOptions::new()
+                .create(&tmp.path().join("wallet.redb"))
+                .expect("create store"),
+        );
+        purse_wallet::create(
+            &store,
+            &params,
+            b"public",
+            b"private",
+            Some(&[0x33u8; 32]),
+            &mut OsRandom,
+            &Limits::DEFAULT,
+        )
+        .expect("create wallet");
+        let wallet = Arc::new(
+            Wallet::open(
+                store,
+                params,
+                b"public",
+                WalletConfig::default(),
+                Box::new(OsRandom),
+                Limits::DEFAULT,
+            )
+            .expect("open wallet"),
+        );
+        let addr_book = Arc::new(AddrBook::new(tmp.path(), None));
+        let lp = LocalPeer::new(wallet.chain_params(), addr_book, None);
+        let syncer = Syncer::new(wallet, lp, None);
+
+        // Request > RESCAN_CHUNK_BLOCKS (2 chunks) of unknown hashes with no
+        // peers connected so Stage 1 (`cf_worker`) errors out; Stage 3 MUST
+        // propagate the error instead of returning Ok(()).
+        let mut hashes = Vec::with_capacity(RESCAN_CHUNK_BLOCKS + 4);
+        for i in 0..(RESCAN_CHUNK_BLOCKS + 4) {
+            let mut b = [0u8; 32];
+            b[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            hashes.push(Hash(b));
+        }
+        let ctx = Ctx::background();
+        let err = syncer
+            .rescan_with_progress(&ctx, &hashes, &mut |_, _| Ok(()), &mut |_| Ok(()))
+            .expect_err("multi-chunk rescan must propagate Stage-1 error");
+        assert!(
+            !err.to_string().is_empty(),
+            "returned error should carry diagnostic detail"
+        );
     }
 }

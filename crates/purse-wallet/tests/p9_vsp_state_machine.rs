@@ -1219,3 +1219,134 @@ fn concurrent_process_calls_serialize_and_create_single_fee_tx() {
 
     w.stop_vsp_clients();
 }
+
+#[test]
+fn vsp_rejects_non_positive_fee_and_unlocks_prereserved_inputs_on_error_or_stop() {
+    let sdiff = 200_000_000;
+    let (w, backend) =
+        setup_funded_simnet_wallet(150, sdiff, &[300_000_000, 300_000_000, 100_000], false);
+    let ctx = Ctx::background();
+
+    let fee_addr = Address::PubKeyHashEcdsaSecp256k1V0 {
+        net_id: w.chain_params().pub_key_hash_addr_id,
+        hash: [0x44; 20],
+    };
+    let fee_addr_str = fee_addr.encode();
+
+    // W1-RV-113: create_vsp_payment must reject zero and negative fees directly.
+    for bad_fee in [Amount(0), Amount(-100)] {
+        let mut tx = MsgTx::default();
+        let err = w
+            .create_vsp_payment(&ctx, &mut tx, bad_fee, &fee_addr, 0, 0)
+            .expect_err("non-positive VSP fee must be rejected");
+        assert!(
+            err.to_string().contains("positive"),
+            "unexpected error for {bad_fee}: {err}"
+        );
+    }
+
+    // Buy a solo ticket so we have a real ticket to test VSP fee handling.
+    let mut solo_req = PurchaseTicketsRequest {
+        count: 1,
+        min_conf: 1,
+        ..PurchaseTicketsRequest::default()
+    };
+    let solo_resp = w
+        .purchase_tickets(&ctx, &*backend, &mut solo_req)
+        .expect("solo ticket purchase");
+    let ticket_hash = solo_resp.ticket_hashes[0];
+    let ticket = w.new_vsp_ticket(ticket_hash).expect("new_vsp_ticket");
+
+    // Pre-reserve an output that is smaller than a 500_000 atom VSP fee, and
+    // test two failure modes:
+    // 1) Server returns feeamount <= 0 -> receive_fee_address fails -> stop()
+    //    MUST unlock the pre-reserved input still sitting in `st.fee_tx`.
+    let fee_addr_zero = fee_addr_str.clone();
+    let zero_fee_server = MockVspServer::start([12; 32], move |req| match req.path.as_str() {
+        "/api/v3/feeaddress" => MockResponse::ok_signed(
+            json!({
+                "timestamp": 1,
+                "feeaddress": fee_addr_zero,
+                "feeamount": 0,
+                "expiration": 9999999999i64,
+                "request": base64_std_encode(&req.body),
+            })
+            .to_string(),
+        ),
+        _ => MockResponse::status(404, b""),
+    });
+
+    let small_op = OutPoint {
+        hash: dcroxide_chainhash::Hash([0xaa; 32]),
+        index: 0,
+        tree: 0,
+    };
+    w.lock_outpoint(&small_op.hash, small_op.index);
+    let mut prereserved_tx = MsgTx::default();
+    prereserved_tx.tx_in.push(dcroxide_wire::TxIn {
+        previous_out_point: small_op,
+        value_in: 10_000,
+        ..dcroxide_wire::TxIn::default()
+    });
+
+    let client_zero = w
+        .vsp(VspClientConfig {
+            url: zero_fee_server.url(),
+            pub_key: zero_fee_server.pub_key_base64(),
+            policy: VspPolicy {
+                max_fee: Amount(20_000_000),
+                change_acct: 0,
+                fee_acct: 0,
+            },
+        })
+        .unwrap();
+    client_zero.set_jitter_override(Some(Duration::from_secs(60)));
+    client_zero
+        .process(&ctx, Arc::clone(&ticket), Some(prereserved_tx.clone()))
+        .expect("process records errored status on zero fee");
+    // Stopping the client MUST unlock the pre-reserved unbuilt fee input.
+    w.stop_vsp_clients();
+    assert!(
+        w.locked_outpoints("*").unwrap().is_empty(),
+        "stop_vsp_clients must unlock pre-reserved unbuilt fee_tx inputs"
+    );
+
+    // 2) Server returns feeamount = 500_000 (> pre-reserved 10_000) ->
+    //    make_fee_tx fails with insufficient input -> MUST immediately unlock
+    //    the pre-reserved input and clear st.fee_tx so retries don't loop on it.
+    let fee_addr_high = fee_addr_str;
+    let high_fee_server = MockVspServer::start([13; 32], move |req| match req.path.as_str() {
+        "/api/v3/feeaddress" => MockResponse::ok_signed(
+            json!({
+                "timestamp": 2,
+                "feeaddress": fee_addr_high,
+                "feeamount": 500_000,
+                "expiration": 9999999999i64,
+                "request": base64_std_encode(&req.body),
+            })
+            .to_string(),
+        ),
+        _ => MockResponse::status(404, b""),
+    });
+    w.lock_outpoint(&small_op.hash, small_op.index);
+    let client_high = w
+        .vsp(VspClientConfig {
+            url: high_fee_server.url(),
+            pub_key: high_fee_server.pub_key_base64(),
+            policy: VspPolicy {
+                max_fee: Amount(20_000_000),
+                change_acct: 0,
+                fee_acct: 0,
+            },
+        })
+        .unwrap();
+    client_high.set_jitter_override(Some(Duration::from_secs(60)));
+    client_high
+        .process(&ctx, ticket, Some(prereserved_tx))
+        .expect("process records errored status on insufficient pre-reserved input");
+    assert!(
+        w.locked_outpoints("*").unwrap().is_empty(),
+        "make_fee_tx failure must immediately unlock pre-reserved inputs"
+    );
+    w.stop_vsp_clients();
+}

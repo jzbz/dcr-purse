@@ -179,6 +179,13 @@ pub fn needed_per_ticket(ticket_price: Amount, relay_fee: Amount) -> Amount {
     Amount(ticket_fee.0.wrapping_add(ticket_price.0))
 }
 
+/// Safety ceiling on requested split outputs before allocating `TxOut` vectors
+/// (`W1-RV-115`). Kept above 30,000 so Go oracle vectors verifying PRNG draws on
+/// oversize splits (`89-wallet-split`, `a_split_past_the_size_limit_is_refused`)
+/// reach `author_tx` identically to Go while `u32::MAX`/`i64::MAX` RPC inputs
+/// cannot trigger OOM.
+pub(crate) const MAX_SPLIT_OUTPUTS: usize = 65_536;
+
 impl Wallet {
     /// Go's `individualSplit` (`wallet/createtx.go:1095-1150`): creates a
     /// transaction with `req.count` outputs of `needed_per_ticket` each,
@@ -238,21 +245,29 @@ impl Wallet {
         let split_addr = self.new_internal_address(ctx, req.source_account, GapPolicy::Wrap)?;
         let (version, split_pk_script) = split_addr.payment_script();
 
-        let mut split_outs = Vec::new();
-        let mut out_indexes = Vec::new();
-        for i in 0..req.count {
+        const OP: Op = Op::new("individualSplit");
+        let count_usize = match usize::try_from(req.count.max(0)) {
+            Ok(c) if c <= MAX_SPLIT_OUTPUTS => c,
+            _ => {
+                return Err(e!(
+                    OP,
+                    purse_errors::Kind::Invalid,
+                    "signed tx size exceeds allowed maximum"
+                )
+                .into());
+            }
+        };
+
+        let mut split_outs = Vec::with_capacity(count_usize);
+        let mut out_indexes = Vec::with_capacity(count_usize);
+        for i in 0..count_usize {
             split_outs.push(TxOut {
                 value: needed_per_ticket.0,
                 version,
                 pk_script: split_pk_script.clone(),
             });
-            // Below the count, a non-negative `i64` that was allocated
-            // for: it fits a `usize` on every target that could hold the
-            // outputs.
-            out_indexes.push(usize::try_from(i).unwrap_or(usize::MAX));
+            out_indexes.push(i);
         }
-
-        const OP: Op = Op::new("individualSplit");
         let a = AuthorTx {
             outputs: &split_outs,
             account: req.source_account,

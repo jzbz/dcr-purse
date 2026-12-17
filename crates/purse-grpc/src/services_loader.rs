@@ -187,9 +187,12 @@ impl pb::wallet_loader_service_server::WalletLoaderService for WalletLoaderServi
         &self,
         _request: Request<pb::CloseWalletRequest>,
     ) -> Result<Response<pb::CloseWalletResponse>, Status> {
-        let loader = Arc::clone(&self.ctx.loader);
+        let ctx = Arc::clone(&self.ctx);
         run_blocking(&self.ctx.parent_ctx, move |_rpc_ctx| {
-            if let Err(err) = loader.unload_wallet() {
+            // RV-011: Cancel any active RpcSync/SpvSync stream and wait briefly
+            // for SyncGuard release before unloading the wallet.
+            ctx.cancel_and_wait_active_sync(std::time::Duration::from_secs(5));
+            if let Err(err) = ctx.loader.unload_wallet() {
                 if err.is_kind(Kind::Invalid) {
                     return Err(Status::failed_precondition("Wallet is not loaded"));
                 }
@@ -265,9 +268,12 @@ impl pb::wallet_loader_service_server::WalletLoaderService for WalletLoaderServi
         let username = req.username;
         let certificate = req.certificate;
 
+        let (sync_parent_ctx, sync_cancel) = self.ctx.parent_ctx.with_cancel();
+        sync_guard.register_cancel(sync_cancel);
+
         let stream = spawn_stream_thread(
             "grpc-rpcsync",
-            &self.ctx.parent_ctx,
+            &sync_parent_ctx,
             STREAM_BRIDGE_CAPACITY,
             move |stream_ctx, sender: StreamSender<pb::RpcSyncResponse>| {
                 let _sync_guard = sync_guard;
@@ -375,9 +381,12 @@ impl pb::wallet_loader_service_server::WalletLoaderService for WalletLoaderServi
 
         let unlock_guard = Arc::new(unlock_guard);
         let ctx = Arc::clone(&self.ctx);
+        let (sync_parent_ctx, sync_cancel) = self.ctx.parent_ctx.with_cancel();
+        sync_guard.register_cancel(sync_cancel);
+
         let stream = spawn_stream_thread(
             "grpc-spvsync",
-            &self.ctx.parent_ctx,
+            &sync_parent_ctx,
             STREAM_BRIDGE_CAPACITY,
             move |stream_ctx, sender: StreamSender<pb::SpvSyncResponse>| {
                 let _sync_guard = sync_guard;

@@ -394,6 +394,7 @@ impl SidechainForest {
     /// Returns `true` iff `n` was not already present in the forest.
     pub fn add_block_node(&mut self, n: BlockNode) -> bool {
         let added_hash = n.hash;
+        let added_height = n.header.height;
         let mut target_idx: Option<usize> = None;
 
         for (i, t) in self.trees.iter_mut().enumerate() {
@@ -413,10 +414,16 @@ impl SidechainForest {
             }
         };
 
-        // Re-root any orphan trees whose root's parent is `added_hash`.
+        // Re-root any orphan trees whose root's parent is `added_hash` and
+        // whose height immediately follows `added_height` (ADR-0012 Rule 2 /
+        // QK-0238: avoid debug panic or dropping height-mismatched orphans).
+        let expected_child_height = added_height.checked_add(1);
         let mut i = 0;
         while i < self.trees.len() {
-            if i == target_idx || self.trees[i].root.header.prev_block != added_hash {
+            if i == target_idx
+                || self.trees[i].root.header.prev_block != added_hash
+                || Some(self.trees[i].root.header.height) != expected_child_height
+            {
                 i = i.saturating_add(1);
                 continue;
             }
@@ -632,5 +639,29 @@ impl SidechainForest {
         }
 
         Ok(new_best.map(|(c, _)| c).unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_block_node_keeps_height_mismatched_orphan_without_panicking() {
+        let (mut parent_hdr, _) = BlockHeader::from_bytes(&[0u8; 180]).expect("zero header");
+        parent_hdr.height = 10;
+        let parent = BlockNode::new(parent_hdr, None, None);
+
+        let (mut bad_orphan_hdr, _) = BlockHeader::from_bytes(&[0u8; 180]).expect("zero header");
+        bad_orphan_hdr.prev_block = parent.hash;
+        bad_orphan_hdr.height = 99; // does not match parent.height + 1
+        let bad_orphan = BlockNode::new(bad_orphan_hdr, None, None);
+
+        let mut forest = SidechainForest::new();
+        assert!(forest.add_block_node(bad_orphan));
+        // Previously triggered `debug_assert!(attached)` in debug builds and
+        // silently dropped the orphan tree in release builds.
+        assert!(forest.add_block_node(parent));
+        assert_eq!(forest.trees().len(), 2);
     }
 }

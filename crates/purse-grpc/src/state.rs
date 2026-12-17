@@ -8,14 +8,13 @@
 //! and address helpers (`is_loopback`, `normalize_spv_address`).
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 use dcroxide_chaincfg::Params;
 use purse_config::gostd::{join_host_port, split_host_port};
-use purse_ctx::Ctx;
+use purse_ctx::{Cancel, Ctx};
 use purse_loader::Loader;
 use purse_logging::SubsystemLogger;
 use purse_rpcsync::{SyncLogger, Syncer as RpcSyncer};
@@ -36,6 +35,11 @@ pub trait ActiveSyncHook: Send + Sync {
 
     /// Called when a gRPC `SpvSync` syncer becomes active (`Some`) or exits (`None`).
     fn set_spv_syncer(&self, syncer: Option<Weak<SpvSyncer>>);
+}
+
+struct SyncSlotState {
+    in_progress: bool,
+    cancel: Option<Cancel>,
 }
 
 /// Shared runtime state held by all 11 gRPC service implementations.
@@ -66,8 +70,10 @@ pub struct GrpcServiceContext {
     pub amgr_log: Option<SubsystemLogger>,
     /// Optional `TKBY` logger for `RunTicketBuyer` / `RunAccountMixer`.
     pub tkby_log: Option<SubsystemLogger>,
-    /// Atomic exclusion guard for concurrent `RpcSync`/`SpvSync` (Phase 12 OQ4 (a)).
-    sync_in_progress: AtomicBool,
+    /// Exclusive sync slot state and cancellation handle for active
+    /// `RpcSync`/`SpvSync` streams (Phase 12 OQ4 (a) + RV-011).
+    sync_state: Mutex<SyncSlotState>,
+    sync_cv: Condvar,
     /// Weak reference to the active `dcrd` JSON-RPC syncer (for `GetPeerInfo`,
     /// `StakeInfo`, `GetTicket`, `GetTickets`).
     active_rpc_syncer: Mutex<Option<Weak<RpcSyncer>>>,
@@ -98,7 +104,11 @@ impl GrpcServiceContext {
             spv_sync_log: None,
             amgr_log: None,
             tkby_log: None,
-            sync_in_progress: AtomicBool::new(false),
+            sync_state: Mutex::new(SyncSlotState {
+                in_progress: false,
+                cancel: None,
+            }),
+            sync_cv: Condvar::new(),
             active_rpc_syncer: Mutex::new(None),
             active_spv_syncer: Mutex::new(None),
         }
@@ -160,18 +170,49 @@ impl GrpcServiceContext {
     /// Returns `FailedPrecondition: wallet is loaded and already synchronizing`
     /// if a sync is already active.
     pub fn try_acquire_sync(self: &Arc<Self>) -> Result<SyncGuard, Status> {
-        if self
-            .sync_in_progress
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+        let mut st = self
+            .sync_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if st.in_progress {
             return Err(Status::failed_precondition(
                 "wallet is loaded and already synchronizing",
             ));
         }
+        st.in_progress = true;
+        st.cancel = None;
         Ok(SyncGuard {
             ctx: Arc::clone(self),
         })
+    }
+
+    /// Cancels any active `RpcSync`/`SpvSync` stream and waits up to `timeout`
+    /// for its [`SyncGuard`] to release (RV-011, used by `CloseWallet`).
+    pub fn cancel_and_wait_active_sync(&self, timeout: Duration) {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut st = self
+            .sync_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cancel) = st.cancel.take() {
+            cancel.cancel();
+        }
+        while st.in_progress {
+            let Some(rem) = deadline.and_then(|d| d.checked_duration_since(Instant::now())) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            let (guard, wait_res) = self
+                .sync_cv
+                .wait_timeout(st, rem)
+                .unwrap_or_else(PoisonError::into_inner);
+            st = guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
     }
 }
 
@@ -180,9 +221,31 @@ pub struct SyncGuard {
     ctx: Arc<GrpcServiceContext>,
 }
 
+impl SyncGuard {
+    /// Registers a child [`Cancel`] handle for the active sync stream so
+    /// `CloseWallet` can cancel and drain it before unloading the wallet.
+    pub fn register_cancel(&self, cancel: Cancel) {
+        let mut st = self
+            .ctx
+            .sync_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if st.in_progress {
+            st.cancel = Some(cancel);
+        }
+    }
+}
+
 impl Drop for SyncGuard {
     fn drop(&mut self) {
-        self.ctx.sync_in_progress.store(false, Ordering::SeqCst);
+        let mut st = self
+            .ctx
+            .sync_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        st.in_progress = false;
+        st.cancel = None;
+        self.ctx.sync_cv.notify_all();
     }
 }
 

@@ -19,7 +19,7 @@ use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
 use purse_logging::SubsystemLogger;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::body::Body as TonicBody;
 use tonic::{Code, Status};
 use tower_service::Service;
@@ -225,10 +225,15 @@ fn service_methods(svc: &str) -> Option<(&'static str, bool, &'static [(&'static
 ///
 /// Returns `Err` if the syntax is invalid or the integer overflows.
 pub fn parse_grpc_timeout(raw: &str) -> Result<Duration, String> {
-    if raw.len() < 2 {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 {
         return Err(format!("timeout {raw:?} is too short"));
     }
-    let (digits, unit) = raw.split_at(raw.len().saturating_sub(1));
+    let unit_byte = *bytes.last().expect("len >= 2");
+    if !unit_byte.is_ascii() {
+        return Err(format!("invalid timeout unit in {raw:?}"));
+    }
+    let (digits, unit) = raw.split_at(bytes.len().saturating_sub(1));
     if digits.len() > 8 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("invalid timeout digits in {raw:?}"));
     }
@@ -305,6 +310,7 @@ pub struct ParityBody {
     peer_addr: SocketAddr,
     streaming: bool,
     logged_error: bool,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl ParityBody {
@@ -320,6 +326,7 @@ impl ParityBody {
             peer_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             streaming: false,
             logged_error: true,
+            _permit: None,
         })
     }
 
@@ -379,7 +386,8 @@ impl ParityBody {
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or(""),
                 );
-                let status = Status::new(code, decoded);
+                let redacted = redact_grpc_log_message(&self.full_method, &decoded);
+                let status = Status::new(code, redacted);
                 let formatted = format_grpc_status(&status);
                 if self.streaming {
                     if code == Code::Cancelled {
@@ -492,6 +500,7 @@ where
                     peer_addr,
                     streaming: false,
                     logged_error: true,
+                    _permit: None,
                 });
                 *resp.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
                 return Ok(resp);
@@ -515,6 +524,7 @@ where
                     peer_addr,
                     streaming: false,
                     logged_error: true,
+                    _permit: None,
                 });
                 *resp.status_mut() = StatusCode::UNSUPPORTED_MEDIA_TYPE;
                 return Ok(resp);
@@ -622,7 +632,7 @@ where
             } else {
                 handler_sem.acquire_owned().await
             };
-            let Ok(_permit) = permit_res else {
+            let Ok(permit) = permit_res else {
                 return Ok(ParityBody::from_status(
                     Status::unavailable("connection closing"),
                     echo_ct,
@@ -706,7 +716,8 @@ where
                                 .and_then(|v| v.to_str().ok())
                                 .unwrap_or(""),
                         );
-                        let status = Status::new(code, decoded);
+                        let redacted = redact_grpc_log_message(&full_method, &decoded);
+                        let status = Status::new(code, redacted);
                         let formatted = format_grpc_status(&status);
                         if streaming && code == Code::Cancelled {
                             log.debug(&format!(
@@ -725,12 +736,21 @@ where
                 }
             }
 
-            let stream_deadline =
-                if resp.headers().contains_key("grpc-status") || resp.body().is_end_stream() {
-                    None
-                } else {
-                    deadline.map(|dl| Box::pin(tokio::time::sleep_until(dl)))
-                };
+            let ended_immediately =
+                resp.headers().contains_key("grpc-status") || resp.body().is_end_stream();
+            let stream_deadline = if ended_immediately {
+                None
+            } else {
+                deadline.map(|dl| Box::pin(tokio::time::sleep_until(dl)))
+            };
+            // RV-010: Keep the per-connection concurrency permit alive on the
+            // response body until streaming RPCs complete or drop.
+            let body_permit = if ended_immediately {
+                drop(permit);
+                None
+            } else {
+                Some(permit)
+            };
 
             Ok(resp.map(|body| ParityBody {
                 inner: body,
@@ -740,6 +760,7 @@ where
                 peer_addr,
                 streaming,
                 logged_error,
+                _permit: body_permit,
             }))
         })
     }
@@ -797,11 +818,62 @@ pub fn percent_decode_grpc_msg(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Redacts sensitive seed words from `GRPC` error logs for `DecodeSeed`
+/// (RV-009 / `QK-0729`). The wire status returned to the caller is untouched.
+fn redact_grpc_log_message(full_method: &str, msg: &str) -> String {
+    if full_method != "/walletrpc.SeedService/DecodeSeed" {
+        return msg.to_owned();
+    }
+    let mut out = String::with_capacity(msg.len());
+    let mut chars = msg.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '\\' {
+                let _ = chars.next();
+            } else if ch == '"' {
+                in_quotes = false;
+                out.push('"');
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+            out.push('"');
+            out.push_str("<REDACTED>");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 const fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b.saturating_sub(b'0')),
         b'a'..=b'f' => Some(b.saturating_sub(b'a').saturating_add(10)),
         b'A'..=b'F' => Some(b.saturating_sub(b'A').saturating_add(10)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_grpc_timeout_rejects_multibyte_utf8_without_panicking() {
+        assert_eq!(parse_grpc_timeout("5S").unwrap(), Duration::from_secs(5));
+        assert!(parse_grpc_timeout("5\u{00e9}").is_err());
+        assert!(parse_grpc_timeout("\u{1f600}").is_err());
+    }
+
+    #[test]
+    fn redact_grpc_log_message_scrubs_decode_seed_words_only() {
+        let err_msg = r#"word "aardvark" is not in the wordlist"#;
+        let scrubbed = redact_grpc_log_message("/walletrpc.SeedService/DecodeSeed", err_msg);
+        assert!(!scrubbed.contains("aardvark"));
+        assert!(scrubbed.contains("\"<REDACTED>\""));
+
+        let other = redact_grpc_log_message("/walletrpc.WalletService/Balance", err_msg);
+        assert_eq!(other, err_msg);
     }
 }

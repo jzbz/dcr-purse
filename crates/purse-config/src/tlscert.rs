@@ -194,7 +194,7 @@ pub fn generate_server_keypair(curve: CurveId) -> Result<RpcKeyPair, String> {
                 &hosts,
                 SERVER_CERT_ORG,
                 CERT_VALIDITY_YEARS,
-                false,
+                true,
             )?;
             let key_der = key.marshal_pkcs8()?;
             let key_pem = pem_private_key(&key_der);
@@ -458,5 +458,53 @@ mod tests {
         let pair_dbg = format!("{pair:?}");
         assert!(pair_dbg.contains("<redacted>"));
         assert!(!pair_dbg.contains("BEGIN PRIVATE KEY"));
+    }
+
+    #[test]
+    fn p384_server_cert_sets_key_cert_sign_extension() {
+        let pair = generate_server_keypair(CurveId::P384).expect("generate P-384 server cert");
+        // Verify the self-signed P-384 cert loads as both a server KeyPair and a
+        // trust-anchor CA cert (requires KeyUsage::keyCertSign, RV-020).
+        let _kp = KeyPair::from_pem(&pair.cert_pem, &pair.key_pem).expect("load P-384 KeyPair");
+        let _verifier =
+            GoClientCertVerifier::from_pem(&pair.cert_pem).expect("load P-384 cert as CA");
+        // DER KeyUsage extension OID 2.5.29.15 (`55 1d 0f`) must carry the
+        // keyCertSign bit (bit 5 -> 0x04 in the bitstring value byte).
+        let mut der = Vec::new();
+        let mut acc: u32 = 0;
+        let mut bits: u32 = 0;
+        for line in String::from_utf8(pair.cert_pem).unwrap().lines() {
+            if line.starts_with("-----") {
+                continue;
+            }
+            for b in line.bytes() {
+                let v: u32 = match b {
+                    b'A'..=b'Z' => u32::from(b - b'A'),
+                    b'a'..=b'z' => u32::from(b - b'a' + 26),
+                    b'0'..=b'9' => u32::from(b - b'0' + 52),
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => continue,
+                };
+                acc = (acc << 6) | v;
+                bits += 6;
+                if bits >= 8 {
+                    bits -= 8;
+                    der.push(((acc >> bits) & 0xff) as u8);
+                }
+            }
+        }
+        let ku_oid = [0x06, 0x03, 0x55, 0x1d, 0x0f];
+        let pos = der
+            .windows(ku_oid.len())
+            .position(|w| w == ku_oid)
+            .expect("KeyUsage extension present");
+        let window = &der[pos..der.len().min(pos + 16)];
+        assert!(
+            window
+                .windows(4)
+                .any(|w| w[0] == 0x03 && w[1] == 0x02 && (w[3] & 0x04) != 0),
+            "KeyUsage extension in P-384 cert must set keyCertSign bit (0x04)"
+        );
     }
 }

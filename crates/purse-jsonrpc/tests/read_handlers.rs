@@ -1677,3 +1677,115 @@ fn getcfilterv2_fetches_below_birthday_on_demand_and_builds_genesis_offline() {
 
     srv.stop();
 }
+
+#[test]
+fn syncstatus_zero_denominator_q14_returns_zero() {
+    let params = simnet_params();
+    let dir = temp_test_dir("q14");
+    let db_path = dir.join("wallet.redb");
+    let store = Arc::new(OpenOptions::new().create(&db_path).expect("create store"));
+    purse_wallet::create(
+        &store,
+        &params,
+        PUB_PASS,
+        PRIV_PASS,
+        Some(&[0x77u8; 32]),
+        &mut OsRandom,
+        &Limits::DEFAULT,
+    )
+    .expect("create wallet");
+
+    // Extend main chain to height 2 before opening the wallet so
+    // `w.initial_height() == 2`.
+    let hdr1 = BlockHeader {
+        version: 1,
+        prev_block: params.genesis_hash,
+        merkle_root: Hash([0x11; 32]),
+        stake_root: Hash([0x12; 32]),
+        vote_bits: 1,
+        final_state: [0; 6],
+        voters: 0,
+        fresh_stake: 0,
+        revocations: 0,
+        pool_size: 0,
+        bits: params.pow_limit_bits,
+        sbits: 0,
+        height: 1,
+        size: 180,
+        timestamp: 1_700_000_000,
+        nonce: 1,
+        extra_data: [0; 32],
+        stake_version: 0,
+    };
+    let hdr2 = BlockHeader {
+        prev_block: hdr1.block_hash(),
+        height: 2,
+        timestamp: 1_700_000_060,
+        nonce: 2,
+        ..hdr1
+    };
+    {
+        let w_seed = Wallet::open(
+            Arc::clone(&store),
+            params.clone(),
+            PUB_PASS,
+            WalletConfig::default(),
+            Box::new(OsRandom),
+            Limits::DEFAULT,
+        )
+        .expect("open seed wallet");
+        let cf = sample_cfilter_bytes();
+        w_seed
+            .store()
+            .update(|dbtx| {
+                for hdr in [&hdr1, &hdr2] {
+                    let bh = hdr.block_hash();
+                    w_seed.tx_store().extend_main_chain(
+                        dbtx,
+                        &HeaderBytes(hdr.serialize()),
+                        &Hash32(bh.0),
+                        Some(&cf),
+                    )?;
+                }
+                Ok::<(), purse_errors::AnyError>(())
+            })
+            .expect("extend to height 2");
+    }
+
+    // Reopen at height 2 -> `initial_height() == 2`, then roll back tip to 1 so
+    // `best_height = 1 < target_height = 2` while `target_height - initial_height == 0`.
+    let w = Arc::new(
+        Wallet::open(
+            Arc::clone(&store),
+            params.clone(),
+            PUB_PASS,
+            WalletConfig::default(),
+            Box::new(OsRandom),
+            Limits::DEFAULT,
+        )
+        .expect("reopen at height 2"),
+    );
+    assert_eq!(w.initial_height(), 2);
+    w.store()
+        .update(|dbtx| w.tx_store().rollback(dbtx, 2).map(|_| ()))
+        .expect("rollback block 2");
+    assert_eq!(w.main_chain_tip().1, 1);
+
+    let backend = Arc::new(MockBackend::new(false, 2));
+    w.set_network_backend(Some(backend));
+
+    let src = Arc::new(StaticWalletSource::new(Some(Arc::clone(&w))));
+    let cfg = ServerConfig::new(params);
+    let lis = bind_ephemeral();
+    let srv = Server::start(Ctx::background(), cfg, src, vec![lis]).expect("start server");
+    let addr = srv.listen_addrs()[0];
+
+    let ss = ok_result(addr, "syncstatus", "[]");
+    assert_eq!(ss["synced"], Value::Bool(false));
+    assert_eq!(
+        ss["headersfetchprogress"].as_f64().unwrap(),
+        0.0,
+        "Q14 zero-denominator branch (target_height == initial_height, best_height < target_height) must return 0.0, got {ss}"
+    );
+    srv.stop();
+}

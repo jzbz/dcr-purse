@@ -40,7 +40,7 @@ fuzz_target!(|data: &[u8]| {
         2 => {
             if let Ok(s) = std::str::from_utf8(body) {
                 let mut sink = DiscardSink;
-                let _ = parse_ini(s, "fuzz.conf", &GROUPS, &OPTIONS, &mut sink);
+                let _ = parse_ini("fuzz.conf", s, &GROUPS, &OPTIONS, &mut sink);
             }
         }
         3 => {

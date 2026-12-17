@@ -711,168 +711,191 @@ impl Syncer {
         let hash_stop = Hash::default();
 
         self.cb_headers_started();
-        loop {
-            if let Some(err) = ctx.err() {
-                return Err(err);
-            }
-            if !started_synced {
-                let info = rpc.get_blockchain_info(ctx)?;
-                let target = i32::try_from(info.headers).unwrap_or(i32::MAX);
-                self.target_sync_height.store(target, Ordering::Release);
-            }
-
-            let headers = rpc.headers(ctx, &locators, &hash_stop)?;
-            if headers.is_empty() {
-                break;
-            }
-
-            // ADR-0019 FB1: skip getcfilterv2 for headers strictly below the
-            // wallet's birthday (while fetching the birthday block itself if a
-            // pending time birthday resolves inside this batch).
-            let birth = self.wallet.birth_state()?;
-            let need_cf_mask = compute_cfilter_need_mask(birth.as_ref(), &headers);
-
-            let mut need_indices = Vec::new();
-            let mut need_hashes = Vec::new();
-            let mut header_hashes = Vec::with_capacity(headers.len());
-            for (i, hdr) in headers.iter().enumerate() {
-                let h = hdr.block_hash();
-                header_hashes.push(h);
-                if need_cf_mask[i] {
-                    need_indices.push(i);
-                    need_hashes.push(h);
+        let mut initial_sync = (!started_synced).then(|| self.wallet.store().initial_sync());
+        let loop_res: Result<(), AnyError> = (|| {
+            loop {
+                if let Some(err) = ctx.err() {
+                    return Err(err);
                 }
-            }
+                if !started_synced {
+                    let info = rpc.get_blockchain_info(ctx)?;
+                    let target = i32::try_from(info.headers).unwrap_or(i32::MAX);
+                    self.target_sync_height.store(target, Ordering::Release);
+                }
 
-            let fetched = if need_hashes.is_empty() {
-                Vec::new()
-            } else {
-                rpc.cfilters_v2(ctx, &need_hashes)?
-            };
+                let headers = rpc.headers(ctx, &locators, &hash_stop)?;
+                if headers.is_empty() {
+                    break;
+                }
 
-            let mut filters: Vec<Option<dcroxide_gcs::FilterV2>> = vec![None; headers.len()];
-            for (idx, fp) in need_indices.into_iter().zip(fetched) {
-                cfilter_v2_header_commitment(
-                    cnet,
-                    &headers[idx],
-                    &fp.filter,
-                    fp.proof_index,
-                    &fp.proof,
-                )?;
-                filters[idx] = Some(fp.filter);
-            }
+                // ADR-0019 FB1: skip getcfilterv2 for headers strictly below the
+                // wallet's birthday (while fetching the birthday block itself if a
+                // pending time birthday resolves inside this batch).
+                let birth = self.wallet.birth_state()?;
+                let need_cf_mask = compute_cfilter_need_mask(birth.as_ref(), &headers);
 
-            let mut nodes = Vec::with_capacity(headers.len());
-            for ((hdr, hash), filter) in headers.iter().copied().zip(header_hashes).zip(filters) {
-                let mut node = BlockNode::new(hdr, filter, None);
-                if i32::try_from(hdr.height)
-                    .ok()
-                    .is_some_and(|h| bad_checkpoint(cnet, &hash, h))
+                let mut need_indices = Vec::new();
+                let mut need_hashes = Vec::new();
+                let mut header_hashes = Vec::with_capacity(headers.len());
+                for (i, hdr) in headers.iter().enumerate() {
+                    let h = hdr.block_hash();
+                    header_hashes.push(h);
+                    if need_cf_mask[i] {
+                        need_indices.push(i);
+                        need_hashes.push(h);
+                    }
+                }
+
+                let fetched = if need_hashes.is_empty() {
+                    Vec::new()
+                } else {
+                    rpc.cfilters_v2(ctx, &need_hashes)?
+                };
+
+                let mut filters: Vec<Option<dcroxide_gcs::FilterV2>> = vec![None; headers.len()];
+                for (idx, fp) in need_indices.into_iter().zip(fetched) {
+                    cfilter_v2_header_commitment(
+                        cnet,
+                        &headers[idx],
+                        &fp.filter,
+                        fp.proof_index,
+                        &fp.proof,
+                    )?;
+                    filters[idx] = Some(fp.filter);
+                }
+
+                let mut nodes = Vec::with_capacity(headers.len());
+                for ((hdr, hash), filter) in headers.iter().copied().zip(header_hashes).zip(filters)
                 {
-                    node.bad_checkpoint();
-                }
-                nodes.push(node);
-            }
-
-            let last_header = headers[headers.len().saturating_sub(1)];
-            let node_hashes: Vec<Hash> = nodes.iter().map(|n| n.hash).collect();
-            let in_main = self
-                .wallet
-                .blocks_in_main_chain(&node_hashes)
-                .unwrap_or_else(|_| vec![false; nodes.len()]);
-            let mut added: i32 = 0;
-            {
-                let mut sc = self
-                    .sidechains
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                for (node, have_block) in nodes.into_iter().zip(in_main) {
-                    if have_block {
-                        continue;
+                    let mut node = BlockNode::new(hdr, filter, None);
+                    if i32::try_from(hdr.height)
+                        .ok()
+                        .is_some_and(|h| bad_checkpoint(cnet, &hash, h))
+                    {
+                        node.bad_checkpoint();
                     }
-                    if sc.add_block_node(node) {
-                        added = added.saturating_add(1);
+                    nodes.push(node);
+                }
+
+                let last_header = headers[headers.len().saturating_sub(1)];
+                let node_hashes: Vec<Hash> = nodes.iter().map(|n| n.hash).collect();
+                let in_main = self
+                    .wallet
+                    .blocks_in_main_chain(&node_hashes)
+                    .unwrap_or_else(|_| vec![false; nodes.len()]);
+                let mut added: i32 = 0;
+                {
+                    let mut sc = self
+                        .sidechains
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    for (node, have_block) in nodes.into_iter().zip(in_main) {
+                        if have_block {
+                            continue;
+                        }
+                        if sc.add_block_node(node) {
+                            added = added.saturating_add(1);
+                        }
                     }
                 }
-            }
 
-            self.cb_headers_progress(added, i64::from(last_header.timestamp));
-            self.log(
-                LogLevel::Info,
-                format!(
-                    "Fetched {added} new header(s) ending at height {} from {rpc}",
-                    last_header.height
-                ),
-            );
-
-            if added == 0 {
-                break;
-            }
-
-            let best_chain = {
-                let mut sc = self
-                    .sidechains
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                self.wallet.evaluate_best_chain(&mut sc)?
-            };
-            if best_chain.is_empty() {
-                continue;
-            }
-
-            self.wallet
-                .validate_header_chain_difficulties(&best_chain, 0)
-                .map_err(|vf| vf.err)?;
-
-            let prev_chain = {
-                let mut sc = self
-                    .sidechains
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                self.wallet.chain_switch(ctx, &mut sc, &best_chain)?
-            };
-
-            let tip = &best_chain[best_chain.len().saturating_sub(1)];
-            if !prev_chain.is_empty() {
-                let old_tip = &prev_chain[prev_chain.len().saturating_sub(1)];
+                self.cb_headers_progress(added, i64::from(last_header.timestamp));
                 self.log(
                     LogLevel::Info,
                     format!(
-                        "Reorganize from {} to {} (total {} block(s) reorged)",
-                        old_tip.hash,
-                        tip.hash,
-                        prev_chain.len()
+                        "Fetched {added} new header(s) ending at height {} from {rpc}",
+                        last_header.height
                     ),
                 );
-                let mut sc = self
-                    .sidechains
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                for n in prev_chain {
-                    sc.add_block_node(n);
+
+                if added == 0 {
+                    break;
                 }
-            }
 
-            if best_chain.len() == 1 {
-                self.log(
-                    LogLevel::Info,
-                    format!("Connected block {}, height {}", tip.hash, tip.header.height),
-                );
-            } else {
-                self.log(
-                    LogLevel::Info,
-                    format!(
-                        "Connected {} blocks, new tip block {}, height {}, date {}",
-                        best_chain.len(),
-                        tip.hash,
-                        tip.header.height,
-                        tip.header.timestamp
-                    ),
-                );
-            }
+                let best_chain = {
+                    let mut sc = self
+                        .sidechains
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    self.wallet.evaluate_best_chain(&mut sc)?
+                };
+                if best_chain.is_empty() {
+                    continue;
+                }
 
-            locators = self.wallet.block_locators(&[])?.0;
+                self.wallet
+                    .validate_header_chain_difficulties(&best_chain, 0)
+                    .map_err(|vf| vf.err)?;
+
+                let prev_chain = {
+                    let mut sc = self
+                        .sidechains
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(sync_session) = initial_sync.as_mut() {
+                        self.wallet.chain_switch_initial_sync(
+                            ctx,
+                            sync_session,
+                            &mut sc,
+                            &best_chain,
+                        )?
+                    } else {
+                        self.wallet.chain_switch(ctx, &mut sc, &best_chain)?
+                    }
+                };
+
+                let tip = &best_chain[best_chain.len().saturating_sub(1)];
+                if !prev_chain.is_empty() {
+                    let old_tip = &prev_chain[prev_chain.len().saturating_sub(1)];
+                    self.log(
+                        LogLevel::Info,
+                        format!(
+                            "Reorganize from {} to {} (total {} block(s) reorged)",
+                            old_tip.hash,
+                            tip.hash,
+                            prev_chain.len()
+                        ),
+                    );
+                    let mut sc = self
+                        .sidechains
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    for n in prev_chain {
+                        sc.add_block_node(n);
+                    }
+                }
+
+                if best_chain.len() == 1 {
+                    self.log(
+                        LogLevel::Info,
+                        format!("Connected block {}, height {}", tip.hash, tip.header.height),
+                    );
+                } else {
+                    self.log(
+                        LogLevel::Info,
+                        format!(
+                            "Connected {} blocks, new tip block {}, height {}, date {}",
+                            best_chain.len(),
+                            tip.hash,
+                            tip.header.height,
+                            tip.header.timestamp
+                        ),
+                    );
+                }
+
+                locators = self.wallet.block_locators(&[])?.0;
+            }
+            Ok(())
+        })();
+        if let Some(sync_session) = initial_sync {
+            let flush_res = sync_session
+                .finish()
+                .map_err(|e| AnyError::new(format!("initial sync durable flush: {e}")));
+            if loop_res.is_ok() {
+                flush_res?;
+            }
         }
+        loop_res?;
         self.cb_headers_finished();
 
         let rescan_point = self.wallet.rescan_point()?;

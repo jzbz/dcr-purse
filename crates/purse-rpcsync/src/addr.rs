@@ -68,6 +68,15 @@ fn join_host_port(host: &str, port: &str) -> String {
 /// with `SplitHostPort`, returning `Kind::Invalid` wrapping the original split
 /// error on failure.
 pub fn normalize_address(addr: &str, default_port: &str) -> Result<String, AnyError> {
+    if addr.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || default_port.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(e!(
+            Kind::Invalid,
+            format!("address {addr}: invalid control or whitespace character")
+        )
+        .into());
+    }
     match split_host_port(addr) {
         Ok((host, port)) => Ok(join_host_port(host, port)),
         Err(orig_err) => {

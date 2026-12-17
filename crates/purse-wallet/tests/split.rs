@@ -991,6 +991,21 @@ fn a_split_past_the_size_limit_is_refused() {
     assert!(f.published().is_empty());
 }
 
+#[test]
+fn a_huge_split_count_is_refused_before_allocating() {
+    let mut f = Fx::new(&[6; 32]);
+    f.fund_mined(0, &[1_000_000_000_000]);
+    let r = req(i64::MAX, 0, 0, 1);
+    let mut p = Prng::from_seed([6; 32]);
+    let (got, _) = f.split(&mut p, &r, Amount(10_000));
+    let err = got.unwrap_err();
+    assert_eq!(
+        render(&err),
+        "individualSplit: invalid operation: signed tx size exceeds allowed maximum"
+    );
+    assert!(f.published().is_empty());
+}
+
 /// The output totals for which Go's authoring loop never ends: those above
 /// `math.MaxInt64` less the fee of a transaction without inputs, whose
 /// target wraps (QK-0744), and exactly `math.MinInt64`, whose remaining

@@ -348,6 +348,8 @@ impl<'a> Scanner<'a> {
     }
 
     fn parse_raw_array(&mut self) -> Result<Vec<String>, String> {
+        /// Maximum JSON-RPC positional parameters accepted per request (RV-007).
+        const MAX_RPC_PARAMS: usize = 64;
         if self.bump() != Some(b'[') {
             return Err("expected '['".to_string());
         }
@@ -358,6 +360,9 @@ impl<'a> Scanner<'a> {
             return Ok(items);
         }
         loop {
+            if items.len() >= MAX_RPC_PARAMS {
+                return Err("too many parameters".to_string());
+            }
             self.skip_ws();
             let start = self.pos;
             self.skip_value()?;
@@ -553,5 +558,15 @@ mod tests {
         let ok = parse_raw_request(br#"{"method":"\uD83D\uDE00","id":1}"#)
             .expect("valid surrogate pair");
         assert_eq!(ok.method, "😀");
+    }
+
+    #[test]
+    fn parse_raw_request_rejects_excessive_params_array() {
+        let many = format!(
+            "{{\"method\":\"getinfo\",\"params\":[{}],\"id\":1}}",
+            std::iter::repeat_n("0", 65).collect::<Vec<_>>().join(",")
+        );
+        let err = parse_raw_request(many.as_bytes()).expect_err("65 params must error");
+        assert!(err.message.contains("too many parameters"), "{err:?}");
     }
 }

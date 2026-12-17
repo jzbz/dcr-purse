@@ -175,26 +175,47 @@ impl fmt::Display for RecvError {
 
 impl std::error::Error for RecvError {}
 
+/// RAII token keeping a notification's byte charge accounted against the
+/// global notification budget (and optionally a client's per-client cap) until
+/// a delivery bridge hands the marshaled message to its transport (ADR-0015).
+pub struct NotificationBudgetGuard {
+    _global: Arc<GlobalBudgetCharge>,
+    client_charge: Option<(Arc<AtomicUsize>, usize)>,
+}
+
+impl Drop for NotificationBudgetGuard {
+    fn drop(&mut self) {
+        if let Some((ref bridge_bytes, size_bytes)) = self.client_charge {
+            bridge_bytes.fetch_sub(size_bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+struct GlobalBudgetCharge {
+    size_bytes: usize,
+    global_used: Arc<AtomicUsize>,
+}
+
+impl Drop for GlobalBudgetCharge {
+    fn drop(&mut self) {
+        self.global_used
+            .fetch_sub(self.size_bytes, Ordering::AcqRel);
+    }
+}
+
 /// Shared, budget-tracked notification value (ADR-0015 Decision item 3).
 ///
-/// Dropping the last clone of a [`NotificationItem`] releases its
-/// `size_bytes` from the server's global byte budget, allowing a gRPC bridge
-/// to hold the handle until transport write quota returns.
+/// Dropping the last clone of a [`NotificationItem`] (and any
+/// [`NotificationBudgetGuard`] derived from it) releases its `size_bytes` from
+/// the server's global byte budget, allowing a gRPC bridge to hold the guard
+/// until transport write quota returns.
 pub struct NotificationItem<T> {
     inner: Arc<BudgetedInner<T>>,
 }
 
 struct BudgetedInner<T> {
     value: T,
-    size_bytes: usize,
-    global_used: Arc<AtomicUsize>,
-}
-
-impl<T> Drop for BudgetedInner<T> {
-    fn drop(&mut self) {
-        self.global_used
-            .fetch_sub(self.size_bytes, Ordering::AcqRel);
-    }
+    charge: Arc<GlobalBudgetCharge>,
 }
 
 impl<T> Clone for NotificationItem<T> {
@@ -216,7 +237,7 @@ impl<T> Deref for NotificationItem<T> {
 impl<T: fmt::Debug> fmt::Debug for NotificationItem<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NotificationItem")
-            .field("size_bytes", &self.inner.size_bytes)
+            .field("size_bytes", &self.inner.charge.size_bytes)
             .field("value", &self.inner.value)
             .finish()
     }
@@ -228,15 +249,27 @@ impl<T> NotificationItem<T> {
         Self {
             inner: Arc::new(BudgetedInner {
                 value,
-                size_bytes,
-                global_used,
+                charge: Arc::new(GlobalBudgetCharge {
+                    size_bytes,
+                    global_used,
+                }),
             }),
         }
     }
 
     /// Encoded byte size charged against the client cap and global budget.
     pub fn size_bytes(&self) -> usize {
-        self.inner.size_bytes
+        self.inner.charge.size_bytes
+    }
+
+    /// Extracts an RAII guard that keeps this item's global byte charge alive
+    /// without retaining the underlying payload `T`.
+    #[must_use]
+    pub fn budget_guard(&self) -> NotificationBudgetGuard {
+        NotificationBudgetGuard {
+            _global: Arc::clone(&self.inner.charge),
+            client_charge: None,
+        }
     }
 }
 
@@ -404,6 +437,9 @@ impl<T> Default for QueueState<T> {
 struct ClientQueue<T> {
     id: u64,
     state: Mutex<QueueState<T>>,
+    /// Bytes popped from `state.items` that are still buffered in a downstream
+    /// transport bridge (held by [`NotificationBudgetGuard`]).
+    bridge_bytes: Arc<AtomicUsize>,
     wake: Condvar,
 }
 
@@ -412,6 +448,7 @@ impl<T> ClientQueue<T> {
         Self {
             id,
             state: Mutex::new(QueueState::default()),
+            bridge_bytes: Arc::new(AtomicUsize::new(0)),
             wake: Condvar::new(),
         }
     }
@@ -421,7 +458,8 @@ impl<T> ClientQueue<T> {
     }
 
     fn queued_bytes(&self) -> usize {
-        self.lock().queued_bytes
+        let q = self.lock().queued_bytes;
+        q.saturating_add(self.bridge_bytes.load(Ordering::Acquire))
     }
 
     fn push(&self, item: NotificationItem<T>) {
@@ -489,6 +527,32 @@ impl<T> ClientQueue<T> {
             if let Some(item) = st.items.pop_front() {
                 st.queued_bytes = st.queued_bytes.saturating_sub(item.size_bytes());
                 return Ok(item);
+            }
+            if st.closed {
+                return Err(RecvError::Closed);
+            }
+            st = self.wake.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn recv_guarded(&self) -> Result<(NotificationItem<T>, NotificationBudgetGuard), RecvError> {
+        let mut st = self.lock();
+        loop {
+            if st.canceled {
+                return Err(RecvError::Canceled);
+            }
+            if let Some(reason) = st.overflowed {
+                return Err(RecvError::Overflow(reason));
+            }
+            if let Some(item) = st.items.pop_front() {
+                let sz = item.size_bytes();
+                st.queued_bytes = st.queued_bytes.saturating_sub(sz);
+                self.bridge_bytes.fetch_add(sz, Ordering::AcqRel);
+                let guard = NotificationBudgetGuard {
+                    _global: Arc::clone(&item.inner.charge),
+                    client_charge: Some((Arc::clone(&self.bridge_bytes), sz)),
+                };
+                return Ok((item, guard));
             }
             if st.closed {
                 return Err(RecvError::Closed);
@@ -1437,6 +1501,20 @@ impl TransactionNotificationsClient {
         self.queue.recv()
     }
 
+    /// Like [`Self::recv`], returning an RAII [`NotificationBudgetGuard`] that
+    /// keeps both the per-client and global byte charges active until dropped.
+    pub fn recv_guarded(
+        &self,
+    ) -> Result<
+        (
+            NotificationItem<TransactionNotifications>,
+            NotificationBudgetGuard,
+        ),
+        RecvError,
+    > {
+        self.queue.recv_guarded()
+    }
+
     /// Non-blocking poll for the next notification.
     pub fn try_recv(
         &self,
@@ -1524,6 +1602,20 @@ impl AccountNotificationsClient {
     /// Blocks until the next notification arrives, overflows, or closes.
     pub fn recv(&self) -> Result<NotificationItem<AccountNotification>, RecvError> {
         self.queue.recv()
+    }
+
+    /// Like [`Self::recv`], returning an RAII [`NotificationBudgetGuard`] that
+    /// keeps both the per-client and global byte charges active until dropped.
+    pub fn recv_guarded(
+        &self,
+    ) -> Result<
+        (
+            NotificationItem<AccountNotification>,
+            NotificationBudgetGuard,
+        ),
+        RecvError,
+    > {
+        self.queue.recv_guarded()
     }
 
     /// Non-blocking poll for the next notification.
@@ -1677,6 +1769,14 @@ impl ConfirmationNotificationsClient {
     /// the client's [`Ctx`] is cancelled.
     pub fn recv(&self) -> Result<NotificationItem<ConfirmationBatch>, RecvError> {
         self.inner.queue.recv()
+    }
+
+    /// Like [`Self::recv`], returning an RAII [`NotificationBudgetGuard`] that
+    /// keeps both the per-client and global byte charges active until dropped.
+    pub fn recv_guarded(
+        &self,
+    ) -> Result<(NotificationItem<ConfirmationBatch>, NotificationBudgetGuard), RecvError> {
+        self.inner.queue.recv_guarded()
     }
 
     /// Non-blocking poll for the next confirmation batch.

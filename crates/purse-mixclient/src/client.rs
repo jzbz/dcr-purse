@@ -420,6 +420,15 @@ impl Peer {
         if !fresh_gen && let Some(cj) = cj_clone.as_mut() {
             cj.set_gen_scripts_from_msgs(&run.dc_msg);
         }
+        // RV-017: When cloning for a reformed run (`fresh_gen = true`), give the
+        // run its own `secrets_revealed` flag so its `gen_dicemix_keys()` call
+        // cannot clear `secrets_revealed` on the Run 0 template still stored in
+        // `ps.local_peers`.
+        let secrets_revealed = if fresh_gen {
+            Arc::new(AtomicBool::new(false))
+        } else {
+            Arc::clone(&self.secrets_revealed)
+        };
         Self {
             jitter: self.jitter,
             res_tx: self.res_tx.clone(),
@@ -427,7 +436,7 @@ impl Peer {
             id: self.id,
             pr: self.pr.clone(),
             coinjoin: cj_clone,
-            secrets_revealed: Arc::clone(&self.secrets_revealed),
+            secrets_revealed,
             run,
             remote: false,
             ctx: self.ctx.clone(),
@@ -1208,12 +1217,21 @@ impl<W: MixWallet> Client<W> {
 
             for (ps, prs) in to_spawn {
                 let this = Arc::clone(self);
-                let _ = thread::Builder::new()
+                if let Err(err) = thread::Builder::new()
                     .name("mix-pair-session".into())
                     .spawn(move || {
                         this.pair_session(ps, prs, epoch);
                         this.run_wg.done();
-                    });
+                    })
+                {
+                    // RV-019: avoid permanently deadlocking `pairing_wg`/`run_wg`
+                    // if OS thread creation fails.
+                    self.pairing_wg.done();
+                    self.run_wg.done();
+                    if let Some(l) = self.logger() {
+                        l.error(&format!("mix-pair-session spawn failed: {err}"));
+                    }
+                }
             }
         }
     }
@@ -1602,7 +1620,7 @@ impl<W: MixWallet> Client<W> {
             } else {
                 Duration::from_secs(10)
             };
-            let _ = thread::Builder::new()
+            if let Err(err) = thread::Builder::new()
                 .name("mix-remove-session".into())
                 .spawn(move || {
                     let timer = crossbeam_channel::after(remove_delay);
@@ -1617,7 +1635,16 @@ impl<W: MixWallet> Client<W> {
                         &format!("removing mixed session completed with transaction {tx_hash}"),
                     );
                     this.wallet.mixpool().remove_session(sid);
-                });
+                })
+            {
+                if let Some(l) = self.logger() {
+                    l.warn(&format!(
+                        "mix-remove-session spawn failed ({err}); removing session {} inline",
+                        hex_bytes(&sid)
+                    ));
+                }
+                self.wallet.mixpool().remove_session(sid);
+            }
         }
 
         if ps.local_peers.is_empty() {
@@ -1686,22 +1713,51 @@ impl<W: MixWallet> Client<W> {
 
         let results: Mutex<Vec<ClientError>> = Mutex::new(Vec::new());
         let f_ref = &f;
-        thread::scope(|s| {
-            for p in &mut run.peers {
-                if p.is_remote_or_canceled() {
-                    continue;
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(active_count);
+        let mut active_peers: Vec<&mut Peer> = run
+            .peers
+            .iter_mut()
+            .filter(|p| !p.is_remote_or_canceled())
+            .collect();
+        let queue: Mutex<Vec<&mut Peer>> = Mutex::new(Vec::new());
+        queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .append(&mut active_peers);
+        let queue_ref = &queue;
+        let results_ref = &results;
+        let drain_work = || {
+            loop {
+                let next = queue_ref
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop();
+                let Some(p) = next else {
+                    break;
+                };
+                if let Err(e) = f_ref(p) {
+                    results_ref
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(e);
                 }
-                let results_ref = &results;
-                s.spawn(move || {
-                    if let Err(e) = f_ref(p) {
-                        results_ref
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push(e);
-                    }
-                });
             }
-        });
+        };
+        if workers <= 1 {
+            drain_work();
+        } else {
+            thread::scope(|s| {
+                for _ in 1..workers {
+                    let _ = thread::Builder::new()
+                        .name("mix-local-peer".into())
+                        .spawn_scoped(s, drain_work);
+                }
+                drain_work();
+            });
+        }
 
         let errs = results.into_inner().unwrap_or_else(PoisonError::into_inner);
         if errs.is_empty() {
@@ -3289,4 +3345,55 @@ fn field_int_to_u128(x: FieldInt) -> u128 {
 
 fn u128_to_field_int(x: u128) -> FieldInt {
     FieldInt::from_be_bytes(&x.to_be_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clone_local_fresh_gen_isolates_secrets_revealed_flag() {
+        let pr = MsgMixPairReq {
+            identity: [0x11; 33],
+            expiry: 100,
+            mix_amount: 100_000,
+            script_class: String::from("P2PKH"),
+            tx_version: 1,
+            lock_time: 0,
+            message_count: 1,
+            input_value: 100_000,
+            utxos: Vec::new(),
+            change: None,
+            flags: 0,
+            pairing_flags: 0,
+            signature: [0u8; 64],
+        };
+        let run0_template = Peer {
+            jitter: Duration::ZERO,
+            res_tx: None,
+            priv_key: None,
+            id: [0x11; 33],
+            pr,
+            coinjoin: None,
+            secrets_revealed: Arc::new(AtomicBool::new(false)),
+            run: PeerRunState::default(),
+            remote: false,
+            ctx: None,
+        };
+
+        // Run 0 shares the template's flag and marks secrets revealed during blame.
+        let run0_peer = run0_template.clone_local(false);
+        run0_peer.secrets_revealed.store(true, Ordering::Release);
+        assert!(run0_template.secrets_revealed.load(Ordering::Acquire));
+
+        // Run 1 (`fresh_gen = true`) gets a fresh AtomicBool so resetting it
+        // inside `gen_dicemix_keys()` cannot clear Run 0's revealed flag.
+        let run1_peer = run0_template.clone_local(true);
+        assert!(!run1_peer.secrets_revealed.load(Ordering::Acquire));
+        run1_peer.secrets_revealed.store(false, Ordering::Release);
+        assert!(
+            run0_template.secrets_revealed.load(Ordering::Acquire),
+            "reformed run must not clear Run 0's secrets_revealed flag"
+        );
+    }
 }

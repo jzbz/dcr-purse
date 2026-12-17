@@ -36,6 +36,14 @@ pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REDIRECTS: usize = 10;
 /// Maximum HTTP response body accepted from a VSP (16 MiB safety bound).
 const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum length of a single HTTP status/header/chunk-size/trailer line.
+const MAX_HTTP_LINE_BYTES: usize = 16 * 1024;
+/// Maximum number of HTTP response headers accepted from a VSP.
+const MAX_HTTP_HEADERS: usize = 128;
+/// Maximum cumulative bytes across all HTTP response header lines.
+const MAX_HTTP_HEADER_BYTES: usize = 256 * 1024;
+/// Maximum number of HTTP chunked trailer lines accepted from a VSP.
+const MAX_HTTP_TRAILERS: usize = 64;
 /// Poll quantum while waiting on socket I/O so `Ctx` cancellation responds quickly.
 const CANCEL_POLL_SLICE: Duration = Duration::from_millis(100);
 
@@ -243,37 +251,60 @@ pub(crate) fn build_tls_client_config(
     Ok(Arc::new(cfg))
 }
 
+/// Scrubs every occurrence of `"<field>":"..."` from a JSON payload string.
+fn redact_json_field(text: &str, field: &str) -> String {
+    let needle = format!("\"{field}\":\"");
+    let mut rest = text;
+    let mut out = String::new();
+    let mut matched = false;
+    while let Some(start) = rest.find(&needle) {
+        if !matched {
+            out.reserve(text.len());
+            matched = true;
+        }
+        let val_start = start.saturating_add(needle.len());
+        out.push_str(&rest[..val_start]);
+        out.push_str("<REDACTED>");
+        let after_val = &rest[val_start..];
+        let mut escaped = false;
+        let mut end_rel = after_val.len();
+        for (i, ch) in after_val.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                end_rel = i;
+                break;
+            }
+        }
+        rest = &after_val[end_rel..];
+    }
+    if !matched {
+        return text.to_string();
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Scrubs `"votingkey":"..."` from a request body prior to trace logging (OQ6 (a)).
 #[must_use]
 pub(crate) fn redact_voting_key(body: &[u8]) -> String {
     let text = String::from_utf8_lossy(body);
-    let needle = "\"votingkey\":\"";
-    let Some(start) = text.find(needle) else {
-        return text.into_owned();
-    };
-    let val_start = start.saturating_add(needle.len());
-    let rest = &text[val_start..];
-    let mut escaped = false;
-    let mut end_rel = rest.len();
-    for (i, ch) in rest.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            end_rel = i;
-            break;
-        }
-    }
-    let mut out = String::with_capacity(text.len());
-    out.push_str(&text[..val_start]);
-    out.push_str("<REDACTED>");
-    out.push_str(&rest[end_rel..]);
-    out
+    redact_json_field(&text, "votingkey")
+}
+
+/// Scrubs echoed `"request":"..."` (which may embed `"votingkey"` on `payfee`)
+/// and any `"votingkey":"..."` fields from a VSP response body before trace logging.
+#[must_use]
+pub(crate) fn redact_response_body(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let scrubbed_req = redact_json_field(&text, "request");
+    redact_json_field(&scrubbed_req, "votingkey")
 }
 
 /// Executes a single HTTP/1.1 request (following up to 10 redirects).
@@ -375,7 +406,7 @@ fn execute_single_hop(
     if let Some(log) = opts.log
         && log.level() == LogLevel::Trace
     {
-        let body_str = String::from_utf8_lossy(&raw_resp.body);
+        let body_str = redact_response_body(&raw_resp.body);
         log.trace(&format!(
             "Response from {}\nHTTP/1.1 {}\n{body_str}\n",
             opts.base_url_for_log, raw_resp.status
@@ -460,6 +491,47 @@ impl<R: Read> Read for CancellableReader<'_, R> {
     }
 }
 
+/// Reads a single `\n`-terminated line up to `max_bytes` from `reader`.
+///
+/// Returns `Ok(None)` on clean EOF before reading any bytes, or
+/// `io::ErrorKind::InvalidData` if the line exceeds `max_bytes` or is not valid UTF-8.
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, io::Error> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let (take, done) = match avail.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos.saturating_add(1), true),
+            None => (avail.len(), false),
+        };
+        if buf.len().saturating_add(take) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("HTTP line exceeds {max_bytes} bytes"),
+            ));
+        }
+        buf.extend_from_slice(&avail[..take]);
+        reader.consume(take);
+        if done {
+            break;
+        }
+    }
+    String::from_utf8(buf).map(Some).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP line contains invalid UTF-8",
+        )
+    })
+}
+
 fn write_and_read<S: Read + Write>(
     ctx: &Ctx,
     stream: &mut S,
@@ -480,27 +552,36 @@ fn write_and_read<S: Read + Write>(
     });
 
     // Status line: HTTP/1.x <code> <reason>
-    let mut status_line = String::new();
-    let n = reader.read_line(&mut status_line)?;
-    if n == 0 {
+    let Some(status_line) = read_line_bounded(&mut reader, MAX_HTTP_LINE_BYTES)? else {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "EOF reading HTTP status line",
         ));
-    }
+    };
     let status = parse_status_code(&status_line)?;
 
     // Headers
     let mut headers = HashMap::new();
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            break;
+    let mut header_count: usize = 0;
+    let mut header_bytes: usize = 0;
+    while let Some(line) = read_line_bounded(&mut reader, MAX_HTTP_LINE_BYTES)? {
+        header_bytes = header_bytes.saturating_add(line.len());
+        if header_bytes > MAX_HTTP_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response headers exceed total byte limit",
+            ));
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
+        }
+        header_count = header_count.saturating_add(1);
+        if header_count > MAX_HTTP_HEADERS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response exceeds header count limit",
+            ));
         }
         if let Some((name, value)) = trimmed.split_once(':') {
             let key = name.trim().to_ascii_lowercase();
@@ -619,14 +700,12 @@ fn parse_status_code(line: &str) -> Result<u16, io::Error> {
 fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, io::Error> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        let n = reader.read_line(&mut size_line)?;
-        if n == 0 {
+        let Some(size_line) = read_line_bounded(reader, MAX_HTTP_LINE_BYTES)? else {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "unexpected EOF in chunked body",
             ));
-        }
+        };
         let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| {
             io::Error::new(
@@ -636,11 +715,17 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, io::Error> {
         })?;
         if chunk_len == 0 {
             // Drain trailer lines through the blank line.
-            loop {
-                let mut trailer = String::new();
-                let tn = reader.read_line(&mut trailer)?;
-                if tn == 0 || trailer == "\r\n" || trailer == "\n" {
+            let mut trailer_count: usize = 0;
+            while let Some(trailer) = read_line_bounded(reader, MAX_HTTP_LINE_BYTES)? {
+                if trailer == "\r\n" || trailer == "\n" {
                     break;
+                }
+                trailer_count = trailer_count.saturating_add(1);
+                if trailer_count > MAX_HTTP_TRAILERS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "chunked HTTP response exceeds trailer limit",
+                    ));
                 }
             }
             break;
@@ -672,6 +757,23 @@ mod tests {
         assert!(!scrubbed.contains("PtSecretWIF123"));
         assert!(scrubbed.contains("\"votingkey\":\"<REDACTED>\""));
         assert!(scrubbed.contains("\"tickethash\":\"aa\""));
+    }
+
+    #[test]
+    fn redact_response_body_scrubs_echoed_payfee_request() {
+        let raw = br#"{"timestamp":1,"request":"{\"tickethash\":\"aa\",\"votingkey\":\"PtSecretWIF123\"}","signature":"sig"}"#;
+        let scrubbed = redact_response_body(raw);
+        assert!(!scrubbed.contains("PtSecretWIF123"));
+        assert!(scrubbed.contains("\"request\":\"<REDACTED>\""));
+        assert!(scrubbed.contains("\"signature\":\"sig\""));
+    }
+
+    #[test]
+    fn read_line_bounded_rejects_unbounded_line() {
+        let long = vec![b'A'; MAX_HTTP_LINE_BYTES + 128];
+        let mut reader = BufReader::new(long.as_slice());
+        let err = read_line_bounded(&mut reader, MAX_HTTP_LINE_BYTES).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

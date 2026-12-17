@@ -13,6 +13,8 @@ use std::collections::HashSet;
 /// Quotes a string like Go's `strconv.Quote` (`%q`).
 #[must_use]
 pub fn go_quote(s: &str) -> String {
+    use std::fmt::Write as _;
+
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -26,11 +28,19 @@ pub fn go_quote(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\x0b' => out.push_str("\\v"),
-            c if c.is_ascii() && (c as u8) >= 0x20 && (c as u8) != 0x7f => out.push(c),
-            c if (c as u32) < 0x100 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if c < ' ' || c == '\x7f' => {
+                let _ = write!(out, "\\x{:02x}", u32::from(c));
+            }
+            c if (0x80..=0x9f).contains(&u32::from(c)) || c == '\u{00a0}' || c == '\u{00ad}' => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
             c if !c.is_control() => out.push(c),
-            c if (c as u32) <= 0xffff => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push_str(&format!("\\U{:08x}", c as u32)),
+            c if (c as u32) <= 0xffff => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => {
+                let _ = write!(out, "\\U{:08x}", u32::from(c));
+            }
         }
     }
     out.push('"');
@@ -825,6 +835,14 @@ mod tests {
         assert_eq!(
             clean_and_expand_path("~nope/dir", false, &env, &cur, &lookup),
             "dir"
+        );
+    }
+
+    #[test]
+    fn go_quote_latin1_matches_go_strconv() {
+        assert_eq!(
+            go_quote("\x07\x7f\u{0080}\u{009f}\u{00a0}\u{00ad}\u{00e9}\u{00ff}"),
+            "\"\\a\\x7f\\u0080\\u009f\\u00a0\\u00ad\u{00e9}\u{00ff}\""
         );
     }
 }

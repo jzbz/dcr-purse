@@ -243,8 +243,9 @@ impl TB {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
+            let max_fresh = i64::from(self.wallet.chain_params().max_fresh_stake_per_block).max(1);
             let multiple: i64 = if cfg_snap.mixing {
-                let m = cfg_snap.limit;
+                let m = cfg_snap.limit.min(max_fresh);
                 cfg_snap.limit = 1;
                 m
             } else {
@@ -261,6 +262,9 @@ impl TB {
                 let pass_arc: Arc<[u8]> = Arc::from(passphrase);
 
                 for _ in 0..multiple {
+                    if run_ctx.is_done() {
+                        break;
+                    }
                     let w = Arc::clone(&self.wallet);
                     let cfg = Arc::clone(&cfg_arc);
                     let hdr = Arc::clone(&header_arc);
@@ -272,7 +276,7 @@ impl TB {
                     let cancel_outer = Arc::clone(&run_cancel);
                     let expiry = step.expiry;
 
-                    if let Ok(handle) = thread::Builder::new()
+                    match thread::Builder::new()
                         .name("ticketbuyer-buy".to_string())
                         .spawn(move || {
                             let sdiff = lazy_sdiff(&sdiff_once, &w, &hdr, log.as_ref());
@@ -300,9 +304,14 @@ impl TB {
                                     }
                                 }
                             }
-                        })
-                    {
-                        handles.push(handle);
+                        }) {
+                        Ok(handle) => handles.push(handle),
+                        Err(err) => {
+                            if let Some(l) = &self.log {
+                                l.error(&format!("Failed to spawn ticketbuyer worker: {err}"));
+                            }
+                            break;
+                        }
                     }
                 }
             }

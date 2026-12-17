@@ -451,6 +451,12 @@ impl Wallet {
                 Err(e!(op, Kind::Invalid, "negative expiry").into()),
             );
         }
+        if usize::try_from(req.count.max(0)).map_or(true, |c| c > crate::split::MAX_SPLIT_OUTPUTS) {
+            return (
+                response,
+                Err(e!(op, Kind::Invalid, "signed tx size exceeds allowed maximum").into()),
+            );
+        }
 
         let (_, tip_height) = self.main_chain_tip();
         if req.expiry > 0 && req.expiry <= tip_height.wrapping_add(1) {
@@ -925,8 +931,19 @@ impl Wallet {
         needed_per_ticket: Amount,
         rng: &mut (impl RandomSource + ?Sized),
     ) -> Result<(MsgTx, Vec<usize>), AnyError> {
-        let count_usize = usize::try_from(req.count.max(0)).unwrap_or(0);
-        let placeholder_script = vec![0u8; usize::try_from(P2PKH_PK_SCRIPT_SIZE).unwrap_or(25)];
+        let max_tx_size_usize = self.chain_params().max_tx_size;
+        let p2pkh_len = usize::try_from(P2PKH_PK_SCRIPT_SIZE).unwrap_or(25);
+        // Each serialized P2PKH TxOut is 8 (value) + 2 (version) + 1 (varint) + 25 = 36 bytes.
+        let max_outputs = max_tx_size_usize
+            .checked_div(11usize.saturating_add(p2pkh_len))
+            .unwrap_or(0);
+        let count_usize = match usize::try_from(req.count.max(0)) {
+            Ok(c) if c <= max_outputs => c,
+            _ => {
+                return Err(e!(Kind::Invalid, "signed tx size exceeds allowed maximum").into());
+            }
+        };
+        let placeholder_script = vec![0u8; p2pkh_len];
         let mix_outs: Vec<TxOut> = (0..count_usize)
             .map(|_| TxOut {
                 value: needed_per_ticket.0,

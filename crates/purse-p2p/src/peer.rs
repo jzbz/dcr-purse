@@ -204,7 +204,7 @@ impl BlockRequest {
             })
     }
 
-    fn wait_timeout(&self, wait: Duration) -> Option<Result<MsgBlock, AnyError>> {
+    fn wait_timeout(&self, wait: Duration) -> bool {
         let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if g.is_none() {
             let (guard, _) = self
@@ -213,10 +213,7 @@ impl BlockRequest {
                 .unwrap_or_else(PoisonError::into_inner);
             g = guard;
         }
-        g.as_ref().map(|r| match r {
-            Ok(b) => Ok(b.clone()),
-            Err(e) => Err(AnyError::new(e.to_string())),
-        })
+        g.is_some()
     }
 }
 
@@ -2654,6 +2651,12 @@ fn parse_or_resolve_target(
             return Ok((None, port, None));
         }
     }
+    if is_proxied {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid proxied peer address (refusing local DNS): {addr}"),
+        ));
+    }
     let sa = addr.to_socket_addrs()?.next().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::AddrNotAvailable,
@@ -2969,5 +2972,24 @@ mod nodelay_tests {
             stream.nodelay().expect("nodelay query"),
             "outbound P2P sockets must enable TCP_NODELAY"
         );
+    }
+
+    #[test]
+    fn proxied_parse_or_resolve_target_never_falls_through_to_local_dns() {
+        for bad in [
+            ":9108",
+            "foo:bar:9108",
+            "[foo.onion]extra:9108",
+            "example.com:http",
+        ] {
+            let err = parse_or_resolve_target(bad, true)
+                .expect_err("malformed proxied target must return InvalidInput without DNS");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "for {bad}");
+        }
+        let (ip, port, na) =
+            parse_or_resolve_target("example.onion:9108", true).expect("valid proxied hostname");
+        assert!(ip.is_none());
+        assert_eq!(port, 9108);
+        assert!(na.is_none());
     }
 }

@@ -250,10 +250,11 @@ impl pb::wallet_service_server::WalletService for WalletServiceImpl {
                 stream_ctx.after_func(move || c_done.done());
 
                 loop {
-                    match client.recv() {
-                        Ok(item) => {
+                    match client.recv_guarded() {
+                        Ok((item, budget_guard)) => {
                             let msg = marshal_transaction_notifications(&item);
-                            if !sender.send(Ok(msg)) {
+                            drop(item);
+                            if !sender.send_guarded(msg, budget_guard) {
                                 break;
                             }
                         }
@@ -291,10 +292,11 @@ impl pb::wallet_service_server::WalletService for WalletServiceImpl {
                 stream_ctx.after_func(move || c_done.done());
 
                 loop {
-                    match client.recv() {
-                        Ok(item) => {
+                    match client.recv_guarded() {
+                        Ok((item, budget_guard)) => {
                             let msg = marshal_account_notification(&item);
-                            if !sender.send(Ok(msg)) {
+                            drop(item);
+                            if !sender.send_guarded(msg, budget_guard) {
                                 break;
                             }
                         }
@@ -341,9 +343,9 @@ impl pb::wallet_service_server::WalletService for WalletServiceImpl {
             });
         }
 
-        let (out_tx, out_rx) = mpsc::channel::<Result<pb::ConfirmationNotificationsResponse, Status>>(
-            STREAM_BRIDGE_CAPACITY,
-        );
+        let (out_tx, out_rx) = mpsc::channel::<
+            crate::bridge::GuardedStreamItem<pb::ConfirmationNotificationsResponse>,
+        >(STREAM_BRIDGE_CAPACITY);
         let (watch_tx, mut watch_rx) = mpsc::channel::<(Vec<Hash>, i32)>(STREAM_BRIDGE_CAPACITY);
 
         // Blocking watch worker executing client.watch in strict arrival order.
@@ -370,14 +372,15 @@ impl pb::wallet_service_server::WalletService for WalletServiceImpl {
             .spawn(move || {
                 let sender = StreamSender::new(resp_tx);
                 loop {
-                    match c_resp.recv() {
-                        Ok(item) => {
+                    match c_resp.recv_guarded() {
+                        Ok((item, budget_guard)) => {
                             if let Some(ref err) = item.error {
                                 let _ = sender.send(Err(translate_error(err)));
                                 break;
                             }
                             let msg = marshal_confirmation_batch(&item);
-                            if !sender.send(Ok(msg)) {
+                            drop(item);
+                            if !sender.send_guarded(msg, budget_guard) {
                                 break;
                             }
                         }

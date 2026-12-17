@@ -187,7 +187,7 @@ recursion reachable from external input — a file, a peer, an RPC
 argument (QK-0493), a system source — becomes no panic, with one outcome
 on every transport. A Go assertion on the wallet's own state, reachable
 only through a wallet defect (`wallet/sidechains.go:297`), stays a stop:
-a Rust panic, aborting in release (`Cargo.toml:40`). For external input,
+a Rust panic, aborting in release (`Cargo.toml:185`). For external input,
 in order:
 (a) If the Go function returns an error, return one, with the kind and
 code it returns for its nearest comparable failure (`IO` for corrupt

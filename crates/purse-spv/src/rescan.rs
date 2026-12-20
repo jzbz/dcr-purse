@@ -9,7 +9,7 @@
 use dcroxide_chaincfg::Params;
 use dcroxide_dcrec::secp256k1::schnorr;
 use dcroxide_stake::{TxType, check_tspend as stake_check_tspend, determine_tx_type};
-use dcroxide_txscript::{SIG_HASH_ALL, calc_signature_hash_checked, stdscript};
+use dcroxide_txscript::{SIG_HASH_ALL, calc_signature_hash_checked};
 use dcroxide_wire::{MsgBlock, MsgTx, OutPoint, TX_TREE_REGULAR, TX_TREE_STAKE};
 use purse_wallet::{RescanFilter, Wallet};
 
@@ -69,23 +69,20 @@ fn rescan_tree(
 
         let mut cached_hash = None;
         for (vout, tx_out) in tx.tx_out.iter().enumerate() {
-            let (_, addrs) = stdscript::extract_addrs(tx_out.version, &tx_out.pk_script, params);
-            for addr in &addrs {
-                if filter.exists_address(addr) {
-                    let tx_hash = *cached_hash.get_or_insert_with(|| tx.tx_hash());
-                    let Ok(index) = u32::try_from(vout) else {
-                        continue;
-                    };
-                    let op = OutPoint {
-                        hash: tx_hash,
-                        index,
-                        tree,
-                    };
-                    if !filter.exists_unspent_outpoint(&op) {
-                        filter.add_unspent_outpoint(op);
-                    }
-                    is_match = true;
+            if filter.exists_pk_script(tx_out.version, &tx_out.pk_script, params) {
+                let tx_hash = *cached_hash.get_or_insert_with(|| tx.tx_hash());
+                let Ok(index) = u32::try_from(vout) else {
+                    continue;
+                };
+                let op = OutPoint {
+                    hash: tx_hash,
+                    index,
+                    tree,
+                };
+                if !filter.exists_unspent_outpoint(&op) {
+                    filter.add_unspent_outpoint(op);
                 }
+                is_match = true;
             }
         }
 
@@ -109,14 +106,10 @@ pub fn filter_relevant(filter: &RescanFilter, params: &Params, txs: &[MsgTx]) ->
             }
         }
         if !hit {
-            'outs: for tx_out in &tx.tx_out {
-                let (_, addrs) =
-                    stdscript::extract_addrs(tx_out.version, &tx_out.pk_script, params);
-                for addr in &addrs {
-                    if filter.exists_address(addr) {
-                        hit = true;
-                        break 'outs;
-                    }
+            for tx_out in &tx.tx_out {
+                if filter.exists_pk_script(tx_out.version, &tx_out.pk_script, params) {
+                    hit = true;
+                    break;
                 }
             }
         }

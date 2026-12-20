@@ -212,6 +212,20 @@ impl SubsystemLogger {
         self.backend.level(self.tag)
     }
 
+    /// Returns whether a record at `level` would be emitted for this subsystem.
+    #[inline]
+    #[must_use]
+    pub fn is_enabled(&self, level: LogLevel) -> bool {
+        if level == LogLevel::Off {
+            return false;
+        }
+        let min_lvl = self
+            .idx
+            .map(|i| level_from_u8(self.backend.levels[i].load(Ordering::Relaxed)))
+            .unwrap_or(LogLevel::Info);
+        level >= min_lvl
+    }
+
     /// Logs a `TRC` message.
     pub fn trace(&self, msg: &str) {
         self.backend

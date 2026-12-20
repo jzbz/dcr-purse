@@ -98,6 +98,7 @@
 use std::collections::BTreeMap;
 use std::ops::{Bound, RangeBounds};
 
+use crate::codec::Codec;
 use crate::error::{Error, Result};
 use crate::keys::{Hash32, Height};
 use crate::schema::{
@@ -623,6 +624,29 @@ impl WriteTx<'_> {
         };
         let mut prev = below.map(|(_, hash)| hash);
         let mut height = first_height;
+        // For multi-block batches, sort `(hash, idx)` once so `BlockByHash`
+        // existence checks and later inserts walk redb's B-tree in ascending
+        // key order while preserving arrival-order error reporting.
+        let hash_order: Vec<(Hash32, usize)> = if new.len() > 1 {
+            let mut order: Vec<(Hash32, usize)> = new
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (b.row.hash, i))
+                .collect();
+            order.sort_unstable_by_key(|&(h, _)| h);
+            order
+        } else {
+            Vec::new()
+        };
+        let mut kept_heights: Vec<Option<u32>> = if new.len() > 1 && keep.is_some() {
+            let mut kh = vec![None; new.len()];
+            for &(ref hash, idx) in &hash_order {
+                kh[idx] = self.kept_height(keep, hash)?;
+            }
+            kh
+        } else {
+            Vec::new()
+        };
         // The blocks of `new` checked so far, at the heights they go in at.
         let mut seen = BTreeMap::new();
         for (i, b) in new.iter().enumerate() {
@@ -631,7 +655,15 @@ impl WriteTx<'_> {
                     .checked_add(1)
                     .ok_or_else(|| Error::invalid("no height above the last block"))?;
             }
-            let kept = self.kept_height(keep, &b.row.hash)?;
+            let kept = if new.len() > 1 {
+                if keep.is_some() {
+                    kept_heights[i].take()
+                } else {
+                    None
+                }
+            } else {
+                self.kept_height(keep, &b.row.hash)?
+            };
             refuse_known(b, kept, &seen, keep.is_none() && i == 0)?;
             if caller == Caller::HeaderBatch && carries_wallet_state(b.row) {
                 return Err(Error::invalid(NOT_A_HEADER_BATCH_ROW));
@@ -689,19 +721,90 @@ impl WriteTx<'_> {
         }
 
         // Connect.
-        let mut height = first_height;
-        for b in new {
-            let key = Height(height);
-            self.delete::<HeadersDetached>(&b.row.hash)?;
-            let detached_filter = self.take::<CFiltersDetached>(&b.row.hash)?;
-            self.put::<Blocks>(&key, b.row)?;
-            self.put::<Headers>(&key, b.header)?;
-            self.put::<BlockByHash>(&b.row.hash, &key)?;
-            if let Some(f) = b.filter.or(detached_filter.as_ref()) {
-                self.put::<CFilters>(&key, f)?;
+        let has_detached_headers = !self.is_empty(crate::schema::TableId::HeadersDetached)?;
+        let has_detached_cfilters = !self.is_empty(crate::schema::TableId::CFiltersDetached)?;
+        if new.len() <= 1 {
+            let mut height = first_height;
+            for b in new {
+                let key = Height(height);
+                if has_detached_headers {
+                    self.delete::<HeadersDetached>(&b.row.hash)?;
+                }
+                let detached_filter = if has_detached_cfilters {
+                    self.take::<CFiltersDetached>(&b.row.hash)?
+                } else {
+                    None
+                };
+                self.put::<Blocks>(&key, b.row)?;
+                self.put::<Headers>(&key, b.header)?;
+                self.put::<BlockByHash>(&b.row.hash, &key)?;
+                if let Some(f) = b.filter.or(detached_filter.as_ref()) {
+                    self.put::<CFilters>(&key, f)?;
+                }
+                height = height.wrapping_add(1);
             }
-            height = height.wrapping_add(1);
+        } else {
+            if has_detached_headers {
+                let t = self.table_mut(crate::schema::TableId::HeadersDetached)?;
+                for (hash, _) in &hash_order {
+                    t.remove(hash.0.as_slice())?;
+                }
+            }
+            let detached_filters: Vec<Option<crate::values::CFilterRow>> = if has_detached_cfilters
+            {
+                let mut df = Vec::with_capacity(new.len());
+                for b in new {
+                    df.push(self.take::<CFiltersDetached>(&b.row.hash)?);
+                }
+                df
+            } else {
+                Vec::new()
+            };
+            // Write each table in its own tight loop over one open table handle
+            // so B-tree leaf pages stay hot in L1/L2 cache: ascending Height for
+            // Blocks/Headers/CFilters, sorted Hash32 for BlockByHash.
+            {
+                let t = self.table_mut(crate::schema::TableId::Blocks)?;
+                let mut height = first_height;
+                for b in new {
+                    let k = height.to_be_bytes();
+                    let v = b.row.encode();
+                    t.insert(k.as_slice(), v.as_slice())?;
+                    height = height.wrapping_add(1);
+                }
+            }
+            {
+                let t = self.table_mut(crate::schema::TableId::Headers)?;
+                let mut height = first_height;
+                for b in new {
+                    let k = height.to_be_bytes();
+                    t.insert(k.as_slice(), b.header.0.as_slice())?;
+                    height = height.wrapping_add(1);
+                }
+            }
+            if has_detached_cfilters || new.iter().any(|b| b.filter.is_some()) {
+                let t = self.table_mut(crate::schema::TableId::CFilters)?;
+                let mut height = first_height;
+                for (i, b) in new.iter().enumerate() {
+                    let detached = detached_filters.get(i).and_then(Option::as_ref);
+                    if let Some(f) = b.filter.or(detached) {
+                        let k = height.to_be_bytes();
+                        let v = f.encode();
+                        t.insert(k.as_slice(), v.as_slice())?;
+                    }
+                    height = height.wrapping_add(1);
+                }
+            }
+            {
+                let t = self.table_mut(crate::schema::TableId::BlockByHash)?;
+                for &(ref hash, idx) in &hash_order {
+                    let offset = u32::try_from(idx).unwrap_or(0);
+                    let v = first_height.wrapping_add(offset).to_be_bytes();
+                    t.insert(hash.0.as_slice(), v.as_slice())?;
+                }
+            }
         }
+        let height = first_height.wrapping_add(u32::try_from(new.len()).unwrap_or(0));
 
         // The tip.
         if let Some(last) = new.last() {

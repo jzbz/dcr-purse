@@ -6,7 +6,7 @@
 //! (spec 14 §2–§4, ADR-0008 OS threads, Phase 10 OQ1–OQ8).
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
@@ -29,7 +29,7 @@ use dcroxide_wire::{
 };
 use purse_ctx::{Cancel, Ctx};
 use purse_errors::{AnyError, Error, Kind, Op};
-use purse_logging::SubsystemLogger;
+use purse_logging::{LogLevel, SubsystemLogger};
 
 fn ctx_done(ctx: &Ctx) -> Receiver<()> {
     ctx.done_rx().unwrap_or_else(never)
@@ -1080,7 +1080,7 @@ impl RemotePeer {
     }
 
     fn read_loop(self: Arc<Self>) {
-        let Some(mut stream) = self
+        let Some(stream) = self
             .read_stream
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1088,20 +1088,25 @@ impl RemotePeer {
         else {
             return;
         };
+        let mut reader = BufReader::with_capacity(64 * 1024, stream);
+        let mut frame_buf = Vec::with_capacity(4096);
 
         loop {
             if self.is_disconnected() {
                 break;
             }
             match read_wire_message_interruptible(
-                &mut stream,
+                &mut reader,
                 self.pver,
                 self.lp.net,
                 &self.disconnected,
+                &mut frame_buf,
             ) {
                 Ok(None) => break, // disconnected cleanly
                 Ok(Some(msg)) => {
-                    if let Some(l) = &self.lp.log {
+                    if let Some(l) = &self.lp.log
+                        && l.is_enabled(LogLevel::Debug)
+                    {
                         l.debug(&format!("{} <- {}", msg.command(), self.remote_addr));
                     }
                     if let Err(err) = self.handle_inbound(msg) {
@@ -1111,7 +1116,9 @@ impl RemotePeer {
                 }
                 Err(err) => {
                     if !self.is_disconnected() {
-                        if let Some(l) = &self.lp.log {
+                        if let Some(l) = &self.lp.log
+                            && l.is_enabled(LogLevel::Debug)
+                        {
                             l.debug(&format!(
                                 "remotepeer({}).readMessages: {err}",
                                 self.remote_addr
@@ -1127,7 +1134,9 @@ impl RemotePeer {
                 }
             }
         }
-        if let Some(l) = &self.lp.log {
+        if let Some(l) = &self.lp.log
+            && l.is_enabled(LogLevel::Debug)
+        {
             l.debug(&format!(
                 "Disconnected from outbound peer {}",
                 self.remote_addr
@@ -1144,6 +1153,7 @@ impl RemotePeer {
         else {
             return;
         };
+        let mut cached_write_timeout: Option<Duration> = None;
 
         loop {
             if self.is_disconnected() {
@@ -1166,7 +1176,9 @@ impl RemotePeer {
                 }
             };
 
-            if let Some(l) = &self.lp.log {
+            if let Some(l) = &self.lp.log
+                && l.is_enabled(LogLevel::Debug)
+            {
                 l.debug(&format!("{} -> {}", next.msg.command(), self.remote_addr));
             }
             let encoded = match write_message(&next.msg, self.pver, self.lp.net) {
@@ -1186,14 +1198,21 @@ impl RemotePeer {
             let write_deadline = Instant::now()
                 .checked_add(self.lp.cfg.stall_timeout)
                 .unwrap_or_else(Instant::now);
-            let write_res =
-                write_all_peer_deadline(&mut stream, &encoded, &self.disconnected, write_deadline);
+            let write_res = write_all_peer_deadline(
+                &mut stream,
+                &encoded,
+                &self.disconnected,
+                write_deadline,
+                &mut cached_write_timeout,
+            );
             if let Some(ack) = next.ack {
                 let _ = ack.send(write_res.as_ref().copied().map_err(ToString::to_string));
             }
             if let Err(err) = write_res {
                 if !self.is_disconnected() {
-                    if let Some(l) = &self.lp.log {
+                    if let Some(l) = &self.lp.log
+                        && l.is_enabled(LogLevel::Debug)
+                    {
                         l.debug(&format!(
                             "remotepeer({}).writeMessages: {err}",
                             self.remote_addr
@@ -2619,8 +2638,16 @@ pub fn validate_headers_msg(
     for pair in headers.windows(2) {
         let prev = &pair[0];
         let curr = &pair[1];
-        if curr.prev_block != prev.block_hash() || curr.height != prev.height.wrapping_add(1) {
+        if curr.height != prev.height.wrapping_add(1) {
             return Err("received out-of-sequence headers");
+        }
+    }
+    if headers.len() >= 2 {
+        let hashes = BlockHeader::block_hashes_batch(&headers[..headers.len().saturating_sub(1)]);
+        for (hash, curr) in hashes.iter().zip(headers.iter().skip(1)) {
+            if curr.prev_block != *hash {
+                return Err("received out-of-sequence headers");
+            }
         }
     }
     Ok(())
@@ -2822,6 +2849,7 @@ fn write_all_peer_deadline(
     mut buf: &[u8],
     disconnected: &AtomicBool,
     deadline: Instant,
+    cached_timeout: &mut Option<Duration>,
 ) -> io::Result<()> {
     while !buf.is_empty() {
         if disconnected.load(Ordering::Acquire) {
@@ -2834,7 +2862,11 @@ fn write_all_peer_deadline(
                 "peer write deadline exceeded",
             ));
         }
-        let _ = stream.set_write_timeout(Some(remaining.min(READ_POLL_SLICE)));
+        let slice_timeout = remaining.min(READ_POLL_SLICE);
+        if *cached_timeout != Some(slice_timeout) {
+            let _ = stream.set_write_timeout(Some(slice_timeout));
+            *cached_timeout = Some(slice_timeout);
+        }
         match stream.write(buf) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -2863,7 +2895,9 @@ fn read_wire_message_interruptible<R: Read>(
     pver: u32,
     net: CurrencyNet,
     disconnected: &AtomicBool,
+    buf: &mut Vec<u8>,
 ) -> io::Result<Option<Message>> {
+    const MAX_RETAINED_FRAME_BUF: usize = 256 * 1024;
     let mut hdr = [0u8; MESSAGE_HEADER_SIZE];
     if !read_exact_interruptible(r, &mut hdr, disconnected)? {
         return Ok(None);
@@ -2871,14 +2905,18 @@ fn read_wire_message_interruptible<R: Read>(
     let parsed_hdr = read_message_header(&hdr, pver, net)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     let total = MESSAGE_HEADER_SIZE.saturating_add(parsed_hdr.payload_len as usize);
-    let mut full = vec![0u8; total];
-    full[..MESSAGE_HEADER_SIZE].copy_from_slice(&hdr);
-    if !read_exact_interruptible(r, &mut full[MESSAGE_HEADER_SIZE..], disconnected)? {
+    buf.resize(total, 0);
+    buf[..MESSAGE_HEADER_SIZE].copy_from_slice(&hdr);
+    if !read_exact_interruptible(r, &mut buf[MESSAGE_HEADER_SIZE..], disconnected)? {
         return Ok(None);
     }
-    let (msg, _) = read_message(&full, pver, net)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    Ok(Some(msg))
+    let res = read_message(buf, pver, net)
+        .map(|(msg, _)| Some(msg))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+    if buf.capacity() > MAX_RETAINED_FRAME_BUF {
+        *buf = Vec::with_capacity(4096);
+    }
+    res
 }
 
 fn read_exact_interruptible<R: Read>(

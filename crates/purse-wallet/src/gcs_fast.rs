@@ -17,14 +17,14 @@
 //! `M = 784_931`), while eliminating both bottlenecks:
 //!
 //! 1. Pre-parses fixed-width scripts (25-byte P2PKH → 4 SipHash words,
-//!    23-byte P2SH → 3 SipHash words) once per batch into 4-wide SoA blocks
-//!    for 4-way unrolled SipHash-2-4.
+//!    23-byte P2SH → 3 SipHash words) once per batch into 2-wide SoA pairs
+//!    (8 state registers total — zero register spills on baseline x86_64).
 //! 2. For filters with `N <= 128`, decodes the `N` Golomb-Rice values once
-//!    into a 1 KiB stack array with two 512-bit bloom masks; for `129 <= N <= 1024`
-//!    (covering virtually all mainnet blocks), decodes into an 8 KiB stack
-//!    array with two 1024-bit bloom masks, avoiding heap allocation and
-//!    `O(Q log Q)` sorting and returning immediately on the first hit.
-//! 3. Falls back to `FilterV2::matches_any` for filters with `N > 1024` or
+//!    into a 1 KiB stack array with two 1024-bit bloom masks; for `129 <= N <= 2048`
+//!    (covering virtually all mainnet blocks), decodes into a 16 KiB stack
+//!    array with two 4096-bit bloom masks, probing 2 scripts at a time with a
+//!    branchless bloom bitmask before binary search.
+//! 3. Falls back to `FilterV2::matches_any` for filters with `N > 2048` or
 //!    non-`blockcf2` parameters.
 
 use std::collections::{HashMap, HashSet};
@@ -40,9 +40,9 @@ use crate::rescan::MainChainFilter;
 const SMALL_DECODED_N: usize = 128;
 
 /// Fast tier-2 stack buffer ceiling (covers mainnet blocks averaging ~160
-/// filter items as well as busy staking/StakeShuffle blocks) before falling
+/// filter items as well as large staking/StakeShuffle blocks) before falling
 /// back to `FilterV2::matches_any`.
-const MAX_DECODED_N: usize = 1024;
+const MAX_DECODED_N: usize = 2048;
 
 const SIP_C0: u64 = 0x736f_6d65_7073_6575;
 const SIP_C1: u64 = 0x646f_7261_6e64_6f6d;
@@ -51,18 +51,22 @@ const SIP_C3: u64 = 0x7465_6462_7974_6573;
 
 /// Lifetime-free SoA SipHash-2-4 word tables shared by borrowed and owned
 /// prepared script sets.
+///
+/// Uses 2-wide pairs (`2 * 4 = 8` 64-bit state words) so the entire SipHash-2-4
+/// compression loop stays 100% resident in x86_64 general-purpose registers
+/// without spilling to the stack on baseline x86_64 builds.
 #[derive(Clone, Default)]
 struct PreparedWords {
-    /// 4-wide SoA blocks of 4-word SipHash inputs (scripts of length 24..=31,
+    /// 2-wide SoA pairs of 4-word SipHash inputs (scripts of length 24..=31,
     /// covering all 25-byte P2PKH scripts): `block[word_idx][lane]`.
-    words4_soa: Vec<[[u64; 4]; 4]>,
-    /// Remainder 4-word inputs (< 4).
-    words4_tail: Vec<[u64; 4]>,
-    /// 4-wide SoA blocks of 3-word SipHash inputs (scripts of length 16..=23,
+    words4_soa2: Vec<[[u64; 2]; 4]>,
+    /// Optional odd remainder 4-word input.
+    words4_tail: Option<[u64; 4]>,
+    /// 2-wide SoA pairs of 3-word SipHash inputs (scripts of length 16..=23,
     /// covering all 23-byte P2SH scripts): `block[word_idx][lane]`.
-    words3_soa: Vec<[[u64; 4]; 3]>,
-    /// Remainder 3-word inputs (< 4).
-    words3_tail: Vec<[u64; 3]>,
+    words3_soa2: Vec<[[u64; 2]; 3]>,
+    /// Optional odd remainder 3-word input.
+    words3_tail: Option<[u64; 3]>,
 }
 
 impl PreparedWords {
@@ -97,34 +101,30 @@ impl PreparedWords {
             }
         }
 
-        let (w4_chunks, w4_rem) = w4_buf.as_chunks::<4>();
-        let mut words4_soa = Vec::with_capacity(w4_chunks.len());
-        for c in w4_chunks {
-            words4_soa.push([
-                [c[0][0], c[1][0], c[2][0], c[3][0]],
-                [c[0][1], c[1][1], c[2][1], c[3][1]],
-                [c[0][2], c[1][2], c[2][2], c[3][2]],
-                [c[0][3], c[1][3], c[2][3], c[3][3]],
+        let (w4_pairs, w4_rem) = w4_buf.as_chunks::<2>();
+        let mut words4_soa2 = Vec::with_capacity(w4_pairs.len());
+        for c in w4_pairs {
+            words4_soa2.push([
+                [c[0][0], c[1][0]],
+                [c[0][1], c[1][1]],
+                [c[0][2], c[1][2]],
+                [c[0][3], c[1][3]],
             ]);
         }
-        let words4_tail = w4_rem.to_vec();
+        let words4_tail = w4_rem.first().copied();
 
-        let (w3_chunks, w3_rem) = w3_buf.as_chunks::<4>();
-        let mut words3_soa = Vec::with_capacity(w3_chunks.len());
-        for c in w3_chunks {
-            words3_soa.push([
-                [c[0][0], c[1][0], c[2][0], c[3][0]],
-                [c[0][1], c[1][1], c[2][1], c[3][1]],
-                [c[0][2], c[1][2], c[2][2], c[3][2]],
-            ]);
+        let (w3_pairs, w3_rem) = w3_buf.as_chunks::<2>();
+        let mut words3_soa2 = Vec::with_capacity(w3_pairs.len());
+        for c in w3_pairs {
+            words3_soa2.push([[c[0][0], c[1][0]], [c[0][1], c[1][1]], [c[0][2], c[1][2]]]);
         }
-        let words3_tail = w3_rem.to_vec();
+        let words3_tail = w3_rem.first().copied();
 
         (
             Self {
-                words4_soa,
+                words4_soa2,
                 words4_tail,
-                words3_soa,
+                words3_soa2,
                 words3_tail,
             },
             other,
@@ -133,42 +133,59 @@ impl PreparedWords {
 
     #[inline]
     fn is_words_empty(&self) -> bool {
-        self.words4_soa.is_empty()
-            && self.words4_tail.is_empty()
-            && self.words3_soa.is_empty()
-            && self.words3_tail.is_empty()
+        self.words4_soa2.is_empty()
+            && self.words4_tail.is_none()
+            && self.words3_soa2.is_empty()
+            && self.words3_tail.is_none()
     }
 
     #[inline]
-    fn probe_words<F>(&self, k0: u64, k1: u64, modulus_nm: u64, mut check: F) -> bool
-    where
-        F: FnMut(u64) -> bool,
-    {
-        for block in &self.words4_soa {
-            let hs = siphash24_4x4(k0, k1, block);
-            for h in hs {
-                if check(fast_reduce(h, modulus_nm)) {
-                    return true;
-                }
-            }
-        }
-        for w in &self.words4_tail {
-            let h = siphash24_1x4(k0, k1, w);
-            if check(fast_reduce(h, modulus_nm)) {
+    #[allow(clippy::too_many_arguments, reason = "hot monomorphized bloom prober")]
+    fn probe_words_bloom<const WORDS: usize, const MASK: usize, const SHIFT: u32>(
+        &self,
+        iv0: u64,
+        iv1: u64,
+        iv2: u64,
+        iv3: u64,
+        modulus_nm: u64,
+        m0: &[u64; WORDS],
+        m1: &[u64; WORDS],
+        fvals: &[u64],
+        sorted: bool,
+    ) -> bool {
+        for block in &self.words4_soa2 {
+            let [h0, h1] = siphash24_2x4(iv0, iv1, iv2, iv3, block);
+            if check_terms2::<WORDS, MASK, SHIFT>(h0, h1, modulus_nm, m0, m1, fvals, sorted) {
                 return true;
             }
         }
-        for block in &self.words3_soa {
-            let hs = siphash24_4x3(k0, k1, block);
-            for h in hs {
-                if check(fast_reduce(h, modulus_nm)) {
-                    return true;
-                }
+        if let Some(ref w) = self.words4_tail {
+            let h = siphash24_1x4(iv0, iv1, iv2, iv3, w);
+            if check_term_bloom::<WORDS, MASK, SHIFT>(
+                fast_reduce(h, modulus_nm),
+                m0,
+                m1,
+                fvals,
+                sorted,
+            ) {
+                return true;
             }
         }
-        for w in &self.words3_tail {
-            let h = siphash24_1x3(k0, k1, w);
-            if check(fast_reduce(h, modulus_nm)) {
+        for block in &self.words3_soa2 {
+            let [h0, h1] = siphash24_2x3(iv0, iv1, iv2, iv3, block);
+            if check_terms2::<WORDS, MASK, SHIFT>(h0, h1, modulus_nm, m0, m1, fvals, sorted) {
+                return true;
+            }
+        }
+        if let Some(ref w) = self.words3_tail {
+            let h = siphash24_1x3(iv0, iv1, iv2, iv3, w);
+            if check_term_bloom::<WORDS, MASK, SHIFT>(
+                fast_reduce(h, modulus_nm),
+                m0,
+                m1,
+                fvals,
+                sorted,
+            ) {
                 return true;
             }
         }
@@ -334,67 +351,6 @@ where
     let mut vals = [0u64; SMALL_DECODED_N];
     let mut decoded = 0usize;
     let mut val = 0u64;
-    let mut m0 = [0u64; 8];
-    let mut m1 = [0u64; 8];
-    let mut sorted = true;
-
-    while decoded < n {
-        let Some(q) = reader.read_unary() else {
-            break;
-        };
-        let Some(rem) = reader.read_19_bits() else {
-            break;
-        };
-        let delta = (q << blockcf2::B) | rem;
-        let next_val = val.wrapping_add(delta);
-        if decoded > 0 && next_val < val {
-            sorted = false;
-        }
-        val = next_val;
-        vals[decoded] = val;
-        let b0 = (val as usize) & 511;
-        let b1 = ((val >> 9) as usize) & 511;
-        m0[b0 >> 6] |= 1u64 << (b0 & 63);
-        m1[b1 >> 6] |= 1u64 << (b1 & 63);
-        decoded = decoded.saturating_add(1);
-    }
-    if decoded == 0 {
-        return false;
-    }
-    let fvals = &vals[..decoded];
-    let modulus_nm = (n as u64).wrapping_mul(blockcf2::M);
-    let k0 = read_le_u64(&key[0..8]);
-    let k1 = read_le_u64(&key[8..16]);
-
-    if words.probe_words(k0, k1, modulus_nm, |term| {
-        check_term_512(term, &m0, &m1, fvals, sorted)
-    }) {
-        return true;
-    }
-    for s in other {
-        let h = siphash24_bytes(k0, k1, s);
-        if check_term_512(fast_reduce(h, modulus_nm), &m0, &m1, fvals, sorted) {
-            return true;
-        }
-    }
-    false
-}
-
-#[inline(never)]
-fn matches_v2_large<'a, I>(
-    words: &PreparedWords,
-    other: I,
-    n: usize,
-    bitstream: &[u8],
-    key: [u8; KEY_SIZE],
-) -> bool
-where
-    I: IntoIterator<Item = &'a [u8]>,
-{
-    let mut reader = FastBitReader::new(bitstream);
-    let mut vals = [0u64; MAX_DECODED_N];
-    let mut decoded = 0usize;
-    let mut val = 0u64;
     let mut m0 = [0u64; 16];
     let mut m1 = [0u64; 16];
     let mut sorted = true;
@@ -426,15 +382,84 @@ where
     let modulus_nm = (n as u64).wrapping_mul(blockcf2::M);
     let k0 = read_le_u64(&key[0..8]);
     let k1 = read_le_u64(&key[8..16]);
+    let iv0 = k0 ^ SIP_C0;
+    let iv1 = k1 ^ SIP_C1;
+    let iv2 = k0 ^ SIP_C2;
+    let iv3 = k1 ^ SIP_C3;
 
-    if words.probe_words(k0, k1, modulus_nm, |term| {
-        check_term_1024(term, &m0, &m1, fvals, sorted)
-    }) {
+    if words
+        .probe_words_bloom::<16, 1023, 10>(iv0, iv1, iv2, iv3, modulus_nm, &m0, &m1, fvals, sorted)
+    {
         return true;
     }
     for s in other {
-        let h = siphash24_bytes(k0, k1, s);
-        if check_term_1024(fast_reduce(h, modulus_nm), &m0, &m1, fvals, sorted) {
+        let h = siphash24_bytes(iv0, iv1, iv2, iv3, s);
+        if check_term_bloom::<16, 1023, 10>(fast_reduce(h, modulus_nm), &m0, &m1, fvals, sorted) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline(never)]
+fn matches_v2_large<'a, I>(
+    words: &PreparedWords,
+    other: I,
+    n: usize,
+    bitstream: &[u8],
+    key: [u8; KEY_SIZE],
+) -> bool
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut reader = FastBitReader::new(bitstream);
+    let mut vals = [0u64; MAX_DECODED_N];
+    let mut decoded = 0usize;
+    let mut val = 0u64;
+    let mut m0 = [0u64; 64];
+    let mut m1 = [0u64; 64];
+    let mut sorted = true;
+
+    while decoded < n {
+        let Some(q) = reader.read_unary() else {
+            break;
+        };
+        let Some(rem) = reader.read_19_bits() else {
+            break;
+        };
+        let delta = (q << blockcf2::B) | rem;
+        let next_val = val.wrapping_add(delta);
+        if decoded > 0 && next_val < val {
+            sorted = false;
+        }
+        val = next_val;
+        vals[decoded] = val;
+        let b0 = (val as usize) & 4095;
+        let b1 = ((val >> 12) as usize) & 4095;
+        m0[b0 >> 6] |= 1u64 << (b0 & 63);
+        m1[b1 >> 6] |= 1u64 << (b1 & 63);
+        decoded = decoded.saturating_add(1);
+    }
+    if decoded == 0 {
+        return false;
+    }
+    let fvals = &vals[..decoded];
+    let modulus_nm = (n as u64).wrapping_mul(blockcf2::M);
+    let k0 = read_le_u64(&key[0..8]);
+    let k1 = read_le_u64(&key[8..16]);
+    let iv0 = k0 ^ SIP_C0;
+    let iv1 = k1 ^ SIP_C1;
+    let iv2 = k0 ^ SIP_C2;
+    let iv3 = k1 ^ SIP_C3;
+
+    if words
+        .probe_words_bloom::<64, 4095, 12>(iv0, iv1, iv2, iv3, modulus_nm, &m0, &m1, fvals, sorted)
+    {
+        return true;
+    }
+    for s in other {
+        let h = siphash24_bytes(iv0, iv1, iv2, iv3, s);
+        if check_term_bloom::<64, 4095, 12>(fast_reduce(h, modulus_nm), &m0, &m1, fvals, sorted) {
             return true;
         }
     }
@@ -475,7 +500,12 @@ pub fn match_cfilters_v2_into(
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1)
         .min(filters.len());
-    let chunk_size = filters.len().div_ceil(workers);
+    // Fine-grained dynamic work-stealing chunks so workers balance across
+    // sparse early-chain blocks (N ~ 5) and dense late-chain blocks (N ~ 400).
+    let chunk_size = filters
+        .len()
+        .div_ceil(workers.saturating_mul(8))
+        .clamp(64, 1024);
     let prepared_ref = &prepared;
     let chunks: Vec<&[MainChainFilter]> = filters.chunks(chunk_size).collect();
     let results: Vec<Mutex<Vec<Hash>>> =
@@ -538,12 +568,7 @@ fn fast_reduce(x: u64, n: u64) -> u64 {
 }
 
 #[inline(always)]
-fn check_term_512(term: u64, m0: &[u64; 8], m1: &[u64; 8], fvals: &[u64], sorted: bool) -> bool {
-    let b0 = (term as usize) & 511;
-    let b1 = ((term >> 9) as usize) & 511;
-    if ((m0[b0 >> 6] >> (b0 & 63)) & (m1[b1 >> 6] >> (b1 & 63)) & 1) == 0 {
-        return false;
-    }
+fn check_exact(term: u64, fvals: &[u64], sorted: bool) -> bool {
     if fvals.len() <= 16 || !sorted {
         fvals.contains(&term)
     } else {
@@ -552,17 +577,48 @@ fn check_term_512(term: u64, m0: &[u64; 8], m1: &[u64; 8], fvals: &[u64], sorted
 }
 
 #[inline(always)]
-fn check_term_1024(term: u64, m0: &[u64; 16], m1: &[u64; 16], fvals: &[u64], sorted: bool) -> bool {
-    let b0 = (term as usize) & 1023;
-    let b1 = ((term >> 10) as usize) & 1023;
+fn check_term_bloom<const WORDS: usize, const MASK: usize, const SHIFT: u32>(
+    term: u64,
+    m0: &[u64; WORDS],
+    m1: &[u64; WORDS],
+    fvals: &[u64],
+    sorted: bool,
+) -> bool {
+    let b0 = (term as usize) & MASK;
+    let b1 = ((term >> SHIFT) as usize) & MASK;
     if ((m0[b0 >> 6] >> (b0 & 63)) & (m1[b1 >> 6] >> (b1 & 63)) & 1) == 0 {
         return false;
     }
-    if fvals.len() <= 16 || !sorted {
-        fvals.contains(&term)
-    } else {
-        fvals.binary_search(&term).is_ok()
+    check_exact(term, fvals, sorted)
+}
+
+#[inline(always)]
+fn check_terms2<const WORDS: usize, const MASK: usize, const SHIFT: u32>(
+    h0: u64,
+    h1: u64,
+    modulus_nm: u64,
+    m0: &[u64; WORDS],
+    m1: &[u64; WORDS],
+    fvals: &[u64],
+    sorted: bool,
+) -> bool {
+    let t0 = fast_reduce(h0, modulus_nm);
+    let t1 = fast_reduce(h1, modulus_nm);
+    let b00 = (t0 as usize) & MASK;
+    let b01 = ((t0 >> SHIFT) as usize) & MASK;
+    let b10 = (t1 as usize) & MASK;
+    let b11 = ((t1 >> SHIFT) as usize) & MASK;
+    let p0 = (m0[b00 >> 6] >> (b00 & 63)) & (m1[b01 >> 6] >> (b01 & 63)) & 1;
+    let p1 = (m0[b10 >> 6] >> (b10 & 63)) & (m1[b11 >> 6] >> (b11 & 63)) & 1;
+    if (p0 | p1) != 0 {
+        if p0 != 0 && check_exact(t0, fvals, sorted) {
+            return true;
+        }
+        if p1 != 0 && check_exact(t1, fvals, sorted) {
+            return true;
+        }
     }
+    false
 }
 
 /// MSB-first word-buffered Golomb-Rice bit reader matching `dcroxide-gcs`.
@@ -587,9 +643,16 @@ impl<'a> FastBitReader<'a> {
     #[inline(always)]
     #[allow(
         clippy::arithmetic_side_effects,
-        reason = "loop condition guarantees self.bits <= 56, so 56 - self.bits <= 56 and self.bits + 8 <= 64"
+        reason = "guards ensure self.bits <= 32 before 32-bit load and <= 56 before 8-bit load"
     )]
     fn refill(&mut self) {
+        if self.bits <= 32 && self.bytes.len() >= 4 {
+            let w =
+                u32::from_be_bytes([self.bytes[0], self.bytes[1], self.bytes[2], self.bytes[3]]);
+            self.buf |= u64::from(w) << (32 - self.bits);
+            self.bits += 32;
+            self.bytes = &self.bytes[4..];
+        }
         while self.bits <= 56 && !self.bytes.is_empty() {
             self.buf |= u64::from(self.bytes[0]) << (56 - self.bits);
             self.bits += 8;
@@ -664,95 +727,94 @@ fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
 }
 
 #[inline(always)]
-fn sipround4(v0: &mut [u64; 4], v1: &mut [u64; 4], v2: &mut [u64; 4], v3: &mut [u64; 4]) {
-    for i in 0..4 {
-        v0[i] = v0[i].wrapping_add(v1[i]);
-        v1[i] = v1[i].rotate_left(13);
-        v1[i] ^= v0[i];
-        v0[i] = v0[i].rotate_left(32);
-        v2[i] = v2[i].wrapping_add(v3[i]);
-        v3[i] = v3[i].rotate_left(16);
-        v3[i] ^= v2[i];
-        v0[i] = v0[i].wrapping_add(v3[i]);
-        v3[i] = v3[i].rotate_left(21);
-        v3[i] ^= v0[i];
-        v2[i] = v2[i].wrapping_add(v1[i]);
-        v1[i] = v1[i].rotate_left(17);
-        v1[i] ^= v2[i];
-        v2[i] = v2[i].rotate_left(32);
-    }
+fn sipround2(v0: &mut [u64; 2], v1: &mut [u64; 2], v2: &mut [u64; 2], v3: &mut [u64; 2]) {
+    v0[0] = v0[0].wrapping_add(v1[0]);
+    v0[1] = v0[1].wrapping_add(v1[1]);
+    v1[0] = v1[0].rotate_left(13);
+    v1[1] = v1[1].rotate_left(13);
+    v1[0] ^= v0[0];
+    v1[1] ^= v0[1];
+    v0[0] = v0[0].rotate_left(32);
+    v0[1] = v0[1].rotate_left(32);
+
+    v2[0] = v2[0].wrapping_add(v3[0]);
+    v2[1] = v2[1].wrapping_add(v3[1]);
+    v3[0] = v3[0].rotate_left(16);
+    v3[1] = v3[1].rotate_left(16);
+    v3[0] ^= v2[0];
+    v3[1] ^= v2[1];
+
+    v0[0] = v0[0].wrapping_add(v3[0]);
+    v0[1] = v0[1].wrapping_add(v3[1]);
+    v3[0] = v3[0].rotate_left(21);
+    v3[1] = v3[1].rotate_left(21);
+    v3[0] ^= v0[0];
+    v3[1] ^= v0[1];
+
+    v2[0] = v2[0].wrapping_add(v1[0]);
+    v2[1] = v2[1].wrapping_add(v1[1]);
+    v1[0] = v1[0].rotate_left(17);
+    v1[1] = v1[1].rotate_left(17);
+    v1[0] ^= v2[0];
+    v1[1] ^= v2[1];
+    v2[0] = v2[0].rotate_left(32);
+    v2[1] = v2[1].rotate_left(32);
 }
 
 #[inline(always)]
-fn siphash24_4x4(k0: u64, k1: u64, block: &[[u64; 4]; 4]) -> [u64; 4] {
-    let mut v0 = [k0 ^ SIP_C0; 4];
-    let mut v1 = [k1 ^ SIP_C1; 4];
-    let mut v2 = [k0 ^ SIP_C2; 4];
-    let mut v3 = [k1 ^ SIP_C3; 4];
+fn siphash24_2x4(iv0: u64, iv1: u64, iv2: u64, iv3: u64, block: &[[u64; 2]; 4]) -> [u64; 2] {
+    let mut v0 = [iv0, iv0];
+    let mut v1 = [iv1, iv1];
+    let mut v2 = [iv2, iv2];
+    let mut v3 = [iv3, iv3];
 
     for m in block {
-        for i in 0..4 {
-            v3[i] ^= m[i];
-        }
-        sipround4(&mut v0, &mut v1, &mut v2, &mut v3);
-        sipround4(&mut v0, &mut v1, &mut v2, &mut v3);
-        for i in 0..4 {
-            v0[i] ^= m[i];
-        }
+        v3[0] ^= m[0];
+        v3[1] ^= m[1];
+        sipround2(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround2(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0[0] ^= m[0];
+        v0[1] ^= m[1];
     }
-    for v in &mut v2 {
-        *v ^= 0xff;
-    }
-    sipround4(&mut v0, &mut v1, &mut v2, &mut v3);
-    sipround4(&mut v0, &mut v1, &mut v2, &mut v3);
-    sipround4(&mut v0, &mut v1, &mut v2, &mut v3);
-    sipround4(&mut v0, &mut v1, &mut v2, &mut v3);
-    [
-        v0[0] ^ v1[0] ^ v2[0] ^ v3[0],
-        v0[1] ^ v1[1] ^ v2[1] ^ v3[1],
-        v0[2] ^ v1[2] ^ v2[2] ^ v3[2],
-        v0[3] ^ v1[3] ^ v2[3] ^ v3[3],
-    ]
+    v2[0] ^= 0xff;
+    v2[1] ^= 0xff;
+    sipround2(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround2(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround2(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround2(&mut v0, &mut v1, &mut v2, &mut v3);
+    [v0[0] ^ v1[0] ^ v2[0] ^ v3[0], v0[1] ^ v1[1] ^ v2[1] ^ v3[1]]
 }
 
 #[inline(always)]
-fn siphash24_4x3(k0: u64, k1: u64, block: &[[u64; 4]; 3]) -> [u64; 4] {
-    let mut v0 = [k0 ^ SIP_C0; 4];
-    let mut v1 = [k1 ^ SIP_C1; 4];
-    let mut v2 = [k0 ^ SIP_C2; 4];
-    let mut v3 = [k1 ^ SIP_C3; 4];
+fn siphash24_2x3(iv0: u64, iv1: u64, iv2: u64, iv3: u64, block: &[[u64; 2]; 3]) -> [u64; 2] {
+    let mut v0 = [iv0, iv0];
+    let mut v1 = [iv1, iv1];
+    let mut v2 = [iv2, iv2];
+    let mut v3 = [iv3, iv3];
 
     for m in block {
-        for i in 0..4 {
-            v3[i] ^= m[i];
-        }
-        sipround4(&mut v0, &mut v1, &mut v2, &mut v3);
-        sipround4(&mut v0, &mut v1, &mut v2, &mut v3);
-        for i in 0..4 {
-            v0[i] ^= m[i];
-        }
+        v3[0] ^= m[0];
+        v3[1] ^= m[1];
+        sipround2(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround2(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0[0] ^= m[0];
+        v0[1] ^= m[1];
     }
-    for v in &mut v2 {
-        *v ^= 0xff;
-    }
-    sipround4(&mut v0, &mut v1, &mut v2, &mut v3);
-    sipround4(&mut v0, &mut v1, &mut v2, &mut v3);
-    sipround4(&mut v0, &mut v1, &mut v2, &mut v3);
-    sipround4(&mut v0, &mut v1, &mut v2, &mut v3);
-    [
-        v0[0] ^ v1[0] ^ v2[0] ^ v3[0],
-        v0[1] ^ v1[1] ^ v2[1] ^ v3[1],
-        v0[2] ^ v1[2] ^ v2[2] ^ v3[2],
-        v0[3] ^ v1[3] ^ v2[3] ^ v3[3],
-    ]
+    v2[0] ^= 0xff;
+    v2[1] ^= 0xff;
+    sipround2(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround2(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround2(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround2(&mut v0, &mut v1, &mut v2, &mut v3);
+    [v0[0] ^ v1[0] ^ v2[0] ^ v3[0], v0[1] ^ v1[1] ^ v2[1] ^ v3[1]]
 }
 
 #[inline(always)]
-fn siphash24_1x4(k0: u64, k1: u64, words: &[u64; 4]) -> u64 {
-    let mut v0 = k0 ^ SIP_C0;
-    let mut v1 = k1 ^ SIP_C1;
-    let mut v2 = k0 ^ SIP_C2;
-    let mut v3 = k1 ^ SIP_C3;
+fn siphash24_1x4(iv0: u64, iv1: u64, iv2: u64, iv3: u64, words: &[u64; 4]) -> u64 {
+    let mut v0 = iv0;
+    let mut v1 = iv1;
+    let mut v2 = iv2;
+    let mut v3 = iv3;
 
     for &m in words {
         v3 ^= m;
@@ -769,11 +831,11 @@ fn siphash24_1x4(k0: u64, k1: u64, words: &[u64; 4]) -> u64 {
 }
 
 #[inline(always)]
-fn siphash24_1x3(k0: u64, k1: u64, words: &[u64; 3]) -> u64 {
-    let mut v0 = k0 ^ SIP_C0;
-    let mut v1 = k1 ^ SIP_C1;
-    let mut v2 = k0 ^ SIP_C2;
-    let mut v3 = k1 ^ SIP_C3;
+fn siphash24_1x3(iv0: u64, iv1: u64, iv2: u64, iv3: u64, words: &[u64; 3]) -> u64 {
+    let mut v0 = iv0;
+    let mut v1 = iv1;
+    let mut v2 = iv2;
+    let mut v3 = iv3;
 
     for &m in words {
         v3 ^= m;
@@ -790,11 +852,11 @@ fn siphash24_1x3(k0: u64, k1: u64, words: &[u64; 3]) -> u64 {
 }
 
 #[inline]
-fn siphash24_bytes(k0: u64, k1: u64, data: &[u8]) -> u64 {
-    let mut v0 = k0 ^ SIP_C0;
-    let mut v1 = k1 ^ SIP_C1;
-    let mut v2 = k0 ^ SIP_C2;
-    let mut v3 = k1 ^ SIP_C3;
+fn siphash24_bytes(iv0: u64, iv1: u64, iv2: u64, iv3: u64, data: &[u8]) -> u64 {
+    let mut v0 = iv0;
+    let mut v1 = iv1;
+    let mut v2 = iv2;
+    let mut v3 = iv3;
 
     let (chunks, rem) = data.as_chunks::<8>();
     for chunk in chunks {
@@ -845,12 +907,12 @@ mod tests {
         let mut rng = Lcg(0x0123_4567_89ab_cdef);
 
         // Cover empty, small, tier-1 boundary (128), CompactSize 1->3 byte
-        // boundary (252, 253), tier-2 boundary (1024), and fallback (>1024) N,
+        // boundary (252, 253), tier-2 boundary (2048), and fallback (>2048) N,
         // across all script length classes (0, 1..=15, 16..=23, 24..=31, >=32).
         let n_cases = [
-            0usize, 1, 2, 7, 8, 16, 17, 63, 64, 127, 128, 129, 200, 252, 253, 512, 1024, 1025,
+            0usize, 1, 2, 7, 8, 16, 17, 63, 64, 127, 128, 129, 200, 252, 253, 512, 1024, 2048, 2049,
         ];
-        let q_cases = [0usize, 1, 3, 4, 5, 17, 64];
+        let q_cases = [0usize, 1, 3, 4, 5, 7, 8, 9, 12, 13, 17, 64];
 
         for &n in &n_cases {
             for trial in 0..8 {

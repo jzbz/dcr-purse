@@ -7,8 +7,10 @@
 //! PoW (EMA and DCP0011 ASERT) and PoS (DCP0001) difficulty validation ported
 //! from dcrwallet's `wallet/difficulty.go` at parity pin `54b85b33`.
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
+use std::thread;
 
 use dcroxide_chaincfg::{Params, VOTE_ID_BLAKE3_POW};
 use dcroxide_chainhash::Hash;
@@ -83,10 +85,11 @@ pub struct ValidationFailure {
 pub struct DifficultyValidator {
     params: Params,
     pow_limit: BigInt,
+    pow_limit_u256: [u64; 4],
     min_testnet_target: Option<BigInt>,
     min_testnet_diff_bits: u32,
     blake3_pow_forced_active: bool,
-    cached_blake3_anchor: Mutex<Option<BlockHeader>>,
+    cached_blake3_anchor: Mutex<Option<(BlockHeader, Hash)>>,
 }
 
 impl DifficultyValidator {
@@ -109,7 +112,9 @@ impl DifficultyValidator {
             }
         }
 
-        let pow_limit = BigInt::from_bytes_be(Sign::Plus, &params.pow_limit.to_be_bytes());
+        let pow_limit_be = params.pow_limit.to_be_bytes();
+        let pow_limit = BigInt::from_bytes_be(Sign::Plus, &pow_limit_be);
+        let pow_limit_u256 = u256_be_bytes_to_le(&pow_limit_be);
         let (min_testnet_target, min_testnet_diff_bits) = if params.net == CurrencyNet::TEST_NET3 {
             #[allow(
                 clippy::arithmetic_side_effects,
@@ -125,6 +130,7 @@ impl DifficultyValidator {
         Ok(Self {
             params,
             pow_limit,
+            pow_limit_u256,
             min_testnet_target,
             min_testnet_diff_bits,
             blake3_pow_forced_active,
@@ -153,17 +159,40 @@ impl DifficultyValidator {
         self.params.net == CurrencyNet::TEST_NET3
     }
 
-    fn load_cached_blake3_anchor(&self) -> Option<BlockHeader> {
+    fn load_cached_blake3_anchor(&self) -> Option<(BlockHeader, Hash)> {
         self.cached_blake3_anchor
             .lock()
             .ok()
             .and_then(|guard| *guard)
     }
 
-    fn store_cached_blake3_anchor(&self, header: BlockHeader) {
+    fn store_cached_blake3_anchor(&self, header: BlockHeader, hash: Hash) {
         if let Ok(mut guard) = self.cached_blake3_anchor.lock() {
-            *guard = Some(header);
+            *guard = Some((header, hash));
         }
+    }
+
+    #[inline]
+    fn check_pow_ok_fast(&self, pow_hash: &Hash, bits: u32) -> bool {
+        let Some(target) = compact_to_u256_le(bits) else {
+            return false;
+        };
+        u256_le_cmp(target, self.pow_limit_u256) != Ordering::Greater
+            && u256_le_cmp(hash_to_u256_le(pow_hash), target) != Ordering::Greater
+    }
+
+    #[inline]
+    fn is_blake3_possibly_active(&self, header: &BlockHeader) -> bool {
+        let rcai = i64::from(self.params.rule_change_activation_interval);
+        let svh = self.params.stake_validation_height;
+        let first_possible_activation_height = svh.wrapping_add(rcai.wrapping_mul(2));
+        let min_blake3_block_version: u32 = if self.params.net == CurrencyNet::MAIN_NET {
+            10
+        } else {
+            11
+        };
+        (header.version as u32) >= min_blake3_block_version
+            && i64::from(header.height) >= first_possible_activation_height
     }
 
     /// Return the difficulty of the previous block that did not have the
@@ -437,6 +466,35 @@ impl DifficultyValidator {
         self.ancestor_header_at_height(src, node, chain, target_height)
     }
 
+    /// Return whether a header at `node_height` with `node_hash` is an ancestor
+    /// of `target`, using precomputed `BlockNode` hashes and height-keyed hash
+    /// lookups to avoid decoding and re-hashing stored headers.
+    fn is_ancestor_hash_of(
+        &self,
+        src: &dyn HeaderSource,
+        node_height: i32,
+        node_hash: Hash,
+        target: &BlockHeader,
+        chain: &[BlockNode],
+    ) -> Result<bool, AnyError> {
+        let cur_height = target.height as i32;
+        if node_height == cur_height {
+            return Ok(target.block_hash() == node_hash);
+        }
+        if node_height > cur_height || node_height < 0 {
+            return Ok(false);
+        }
+        if let Some(first) = chain.first() {
+            let offset = node_height.wrapping_sub(first.header.height as i32);
+            if offset >= 0 {
+                return Ok(chain
+                    .get(offset as usize)
+                    .is_some_and(|n| n.hash == node_hash));
+            }
+        }
+        Ok(src.main_chain_block_hash_for_height(node_height)? == node_hash)
+    }
+
     /// Ensure `header.bits` matches the expected positional PoW difficulty
     /// under EMA or DCP0011 ASERT (dcrwallet `Wallet.checkDifficultyPositional`).
     pub fn check_difficulty_positional(
@@ -445,6 +503,26 @@ impl DifficultyValidator {
         header: &BlockHeader,
         prev_node: &BlockHeader,
         chain: &[BlockNode],
+    ) -> Result<(), AnyError> {
+        let mut verified_anchor = None;
+        self.check_difficulty_positional_inner(
+            src,
+            header,
+            prev_node,
+            chain,
+            None,
+            &mut verified_anchor,
+        )
+    }
+
+    fn check_difficulty_positional_inner(
+        &self,
+        src: &dyn HeaderSource,
+        header: &BlockHeader,
+        prev_node: &BlockHeader,
+        chain: &[BlockNode],
+        precomputed_v2: Option<&Hash>,
+        verified_anchor: &mut Option<(BlockHeader, Hash)>,
     ) -> Result<(), AnyError> {
         if self.blake3_pow_forced_active {
             let blake3_diff = if prev_node.height == 0 {
@@ -469,8 +547,12 @@ impl DifficultyValidator {
         }
 
         let is_solved_blake3 = |h: &BlockHeader| -> bool {
-            let pow_hash = h.pow_hash_v2();
-            check_proof_of_work_hash(&pow_hash, h.bits).is_ok()
+            if let Some(pow_hash) = precomputed_v2 {
+                check_pow_hash_fast(pow_hash, h.bits)
+            } else {
+                let pow_hash = h.pow_hash_v2();
+                check_pow_hash_fast(&pow_hash, h.bits)
+            }
         };
 
         let rcai = i64::from(self.params.rule_change_activation_interval);
@@ -500,9 +582,17 @@ impl DifficultyValidator {
             return Ok(());
         }
 
-        if let Some(cached) = self.load_cached_blake3_anchor()
-            && self.is_ancestor_of(src, &cached, prev_node, chain)?
+        if let Some((cached, _)) = *verified_anchor {
+            let blake3_diff = self.calc_next_blake3_diff_from_anchor(prev_node, &cached);
+            if header.bits == blake3_diff {
+                return Ok(());
+            }
+        }
+
+        if let Some((cached, cached_hash)) = self.load_cached_blake3_anchor()
+            && self.is_ancestor_hash_of(src, cached.height as i32, cached_hash, prev_node, chain)?
         {
+            *verified_anchor = Some((cached, cached_hash));
             let blake3_diff = self.calc_next_blake3_diff_from_anchor(prev_node, &cached);
             if header.bits == blake3_diff {
                 return Ok(());
@@ -520,7 +610,9 @@ impl DifficultyValidator {
             }
             let blake3_diff = self.calc_next_blake3_diff_from_anchor(prev_node, &cand);
             if header.bits == blake3_diff {
-                self.store_cached_blake3_anchor(cand);
+                let cand_hash = cand.block_hash();
+                self.store_cached_blake3_anchor(cand, cand_hash);
+                *verified_anchor = Some((cand, cand_hash));
                 return Ok(());
             }
             candidate = self.relative_ancestor(src, &cand, rcai, chain)?;
@@ -667,26 +759,92 @@ impl DifficultyValidator {
             });
         }
 
-        let mut parent: Option<BlockHeader> = None;
+        // Precompute BLAKE3 PoW hashes once for candidate post-DCP0011 headers
+        // (and any header failing V1 PoW), parallelizing large batches across
+        // scoped workers so `pow_hash_v2()` is never computed twice per block.
+        let slice = chain.get(start_idx..).unwrap_or(&[]);
+        let v2_indices: Vec<usize> = slice
+            .iter()
+            .enumerate()
+            .filter_map(|(rel_idx, n)| {
+                let needs_v2 = (!self.blake3_pow_forced_active
+                    && self.is_blake3_possibly_active(&n.header))
+                    || !self.check_pow_ok_fast(&n.hash, n.header.bits);
+                needs_v2.then_some(rel_idx)
+            })
+            .collect();
+        let mut v2_hashes: Vec<Option<Hash>> = vec![None; slice.len()];
+        if v2_indices.len() >= 128 {
+            let workers = thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .clamp(1, 4)
+                .min(v2_indices.len());
+            let chunk_size = v2_indices
+                .len()
+                .saturating_add(workers.saturating_sub(1))
+                .checked_div(workers)
+                .unwrap_or(1)
+                .max(1);
+            let mut results: Vec<Vec<(usize, Hash)>> = Vec::with_capacity(workers);
+            thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk in v2_indices.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for &rel_idx in chunk {
+                            out.push((rel_idx, slice[rel_idx].header.pow_hash_v2()));
+                        }
+                        out
+                    }));
+                }
+                for h in handles {
+                    if let Ok(part) = h.join() {
+                        results.push(part);
+                    }
+                }
+            });
+            for part in results {
+                for (rel_idx, h) in part {
+                    v2_hashes[rel_idx] = Some(h);
+                }
+            }
+        } else {
+            for &rel_idx in &v2_indices {
+                v2_hashes[rel_idx] = Some(slice[rel_idx].header.pow_hash_v2());
+            }
+        }
 
-        for (idx, n) in chain.iter().enumerate().skip(start_idx) {
+        let mut parent: Option<(BlockHeader, Hash)> = None;
+        let mut verified_anchor: Option<(BlockHeader, Hash)> = None;
+
+        for (rel_idx, n) in slice.iter().enumerate() {
+            let idx = start_idx.wrapping_add(rel_idx);
             let h = &n.header;
             let hash = &n.hash;
 
-            let par = match parent {
-                Some(p) => p,
+            let (par, par_hash) = match parent {
+                Some((p, ph)) => {
+                    if h.prev_block != ph {
+                        verified_anchor = None;
+                    }
+                    (p, ph)
+                }
                 None => {
                     if idx == 0 {
-                        src.block_header(&h.prev_block)
-                            .map_err(|err| ValidationFailure {
-                                invalid_from: None,
-                                err,
-                            })?
+                        let p =
+                            src.block_header(&h.prev_block)
+                                .map_err(|err| ValidationFailure {
+                                    invalid_from: None,
+                                    err,
+                                })?;
+                        (p, h.prev_block)
                     } else {
-                        chain[idx.wrapping_sub(1)].header
+                        let prev_node = &chain[idx.wrapping_sub(1)];
+                        (prev_node.header, prev_node.hash)
                     }
                 }
             };
+            let _ = par_hash;
 
             if Some(h.height) != par.height.checked_add(1) {
                 return Err(ValidationFailure {
@@ -703,7 +861,15 @@ impl DifficultyValidator {
                 });
             }
 
-            if let Err(err) = self.check_difficulty_positional(src, h, &par, chain) {
+            let precomputed_v2 = v2_hashes[rel_idx].as_ref();
+            if let Err(err) = self.check_difficulty_positional_inner(
+                src,
+                h,
+                &par,
+                chain,
+                precomputed_v2,
+                &mut verified_anchor,
+            ) {
                 return Err(ValidationFailure {
                     invalid_from: Some(idx),
                     err: e!(OP, err).into(),
@@ -711,9 +877,13 @@ impl DifficultyValidator {
             }
 
             // Check V1 (BLAKE256) PoW, falling back to V2 (BLAKE3) PoW.
-            if check_proof_of_work(hash, h.bits, &self.pow_limit).is_err() {
-                let blake3_pow = h.pow_hash_v2();
-                if let Err(err) = check_proof_of_work(&blake3_pow, h.bits, &self.pow_limit) {
+            if !self.check_pow_ok_fast(hash, h.bits)
+                && check_proof_of_work(hash, h.bits, &self.pow_limit).is_err()
+            {
+                let blake3_pow = precomputed_v2.copied().unwrap_or_else(|| h.pow_hash_v2());
+                if !self.check_pow_ok_fast(&blake3_pow, h.bits)
+                    && let Err(err) = check_proof_of_work(&blake3_pow, h.bits, &self.pow_limit)
+                {
                     return Err(ValidationFailure {
                         invalid_from: Some(idx),
                         err: e!(OP, Kind::Consensus, err.to_string()).into(),
@@ -743,7 +913,7 @@ impl DifficultyValidator {
                 }
             }
 
-            parent = Some(*h);
+            parent = Some((*h, *hash));
         }
 
         Ok(())
@@ -858,5 +1028,167 @@ fn big_to_i64_go(n: &BigInt) -> i64 {
         Sign::NoSign => 0,
         Sign::Plus => low as i64,
         Sign::Minus => (low as i64).wrapping_neg(),
+    }
+}
+
+/// Convert a 32-byte big-endian unsigned integer into 4 little-endian `u64` limbs.
+#[inline]
+fn u256_be_bytes_to_le(be: &[u8; 32]) -> [u64; 4] {
+    [
+        u64::from_be_bytes([
+            be[24], be[25], be[26], be[27], be[28], be[29], be[30], be[31],
+        ]),
+        u64::from_be_bytes([
+            be[16], be[17], be[18], be[19], be[20], be[21], be[22], be[23],
+        ]),
+        u64::from_be_bytes([be[8], be[9], be[10], be[11], be[12], be[13], be[14], be[15]]),
+        u64::from_be_bytes([be[0], be[1], be[2], be[3], be[4], be[5], be[6], be[7]]),
+    ]
+}
+
+/// Convert a little-endian 32-byte [`Hash`] into 4 little-endian `u64` limbs.
+#[inline]
+fn hash_to_u256_le(hash: &Hash) -> [u64; 4] {
+    let b = &hash.0;
+    [
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+        u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+        u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+    ]
+}
+
+/// Compare two unsigned 256-bit integers represented as 4 little-endian `u64` limbs.
+#[inline]
+fn u256_le_cmp(a: [u64; 4], b: [u64; 4]) -> Ordering {
+    a[3].cmp(&b[3])
+        .then_with(|| a[2].cmp(&b[2]))
+        .then_with(|| a[1].cmp(&b[1]))
+        .then_with(|| a[0].cmp(&b[0]))
+}
+
+/// Decode a positive, `< 2^255` compact difficulty target into 4 little-endian
+/// `u64` limbs without heap allocation. Returns `None` for zero, negative, or
+/// `>= 2^255` (`exponent > 32`) compact targets so callers fall back to `BigInt`.
+#[inline]
+fn compact_to_u256_le(compact: u32) -> Option<[u64; 4]> {
+    if compact & 0x0080_0000 != 0 {
+        return None;
+    }
+    let mantissa = compact & 0x007f_ffff;
+    if mantissa == 0 {
+        return None;
+    }
+    let exponent = compact >> 24;
+    if exponent <= 3 {
+        let shift = 8u32.wrapping_mul(3u32.wrapping_sub(exponent));
+        let val = mantissa >> shift;
+        if val == 0 {
+            return None;
+        }
+        return Some([u64::from(val), 0, 0, 0]);
+    }
+    if exponent > 32 {
+        return None;
+    }
+    let bit_shift = 8u32.wrapping_mul(exponent.wrapping_sub(3));
+    let word = (bit_shift >> 6) as usize;
+    let rem = bit_shift & 63;
+    let mut out = [0u64; 4];
+    let m = u64::from(mantissa);
+    out[word] = m << rem;
+    if rem > 41 && word < 3 {
+        out[word.wrapping_add(1)] = m >> (64u32.wrapping_sub(rem));
+    }
+    Some(out)
+}
+
+/// Allocation-free fast path for `check_proof_of_work_hash(pow_hash, bits).is_ok()`.
+#[inline]
+fn check_pow_hash_fast(pow_hash: &Hash, bits: u32) -> bool {
+    if let Some(target) = compact_to_u256_le(bits) {
+        u256_le_cmp(hash_to_u256_le(pow_hash), target) != Ordering::Greater
+    } else {
+        check_proof_of_work_hash(pow_hash, bits).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod pow_fast_tests {
+    use super::*;
+    use dcroxide_chaincfg::mainnet_params;
+
+    #[test]
+    fn fast_pow_matches_bigint_reference_across_boundaries() {
+        let v = DifficultyValidator::new(mainnet_params()).expect("mainnet validator");
+        let compact_cases: &[u32] = &[
+            0x0000_0000,
+            0x0080_0001,
+            0x0100_0000,
+            0x0100_0001,
+            0x0101_0000,
+            0x0200_8000,
+            0x0312_3456,
+            0x0380_0001,
+            0x0412_3456,
+            0x097f_ffff,
+            0x0a7f_ffff,
+            0x0b7f_ffff,
+            0x1a01_2345,
+            0x1b00_ffff,
+            0x1d00_ffff,
+            0x1e00_ffff,
+            0x207f_ffff,
+            0x2100_00ff,
+            0x2101_0000,
+            0x2200_0001,
+            0x2080_0001,
+        ];
+        let hash_cases: &[Hash] = &[
+            Hash::ZERO,
+            Hash([1u8; 32]),
+            Hash([0xffu8; 32]),
+            {
+                let mut b = [0u8; 32];
+                b[0] = 0x56;
+                b[1] = 0x34;
+                b[2] = 0x12;
+                Hash(b)
+            },
+            {
+                let mut b = [0u8; 32];
+                b[29] = 0xff;
+                b[28] = 0xff;
+                Hash(b)
+            },
+            {
+                let mut b = [0u8; 32];
+                b[26] = 0x01;
+                b[27] = 0x00;
+                Hash(b)
+            },
+        ];
+
+        for &bits in compact_cases {
+            for hash in hash_cases {
+                assert_eq!(
+                    check_pow_hash_fast(hash, bits),
+                    check_proof_of_work_hash(hash, bits).is_ok(),
+                    "check_pow_hash_fast mismatch for bits={bits:#010x} hash={hash}"
+                );
+                let ref_ok = check_proof_of_work(hash, bits, &v.pow_limit).is_ok();
+                if v.check_pow_ok_fast(hash, bits) {
+                    assert!(
+                        ref_ok,
+                        "check_pow_ok_fast false positive for bits={bits:#010x} hash={hash}"
+                    );
+                } else if compact_to_u256_le(bits).is_some() {
+                    assert!(
+                        !ref_ok,
+                        "check_pow_ok_fast false negative for bits={bits:#010x} hash={hash}"
+                    );
+                }
+            }
+        }
     }
 }

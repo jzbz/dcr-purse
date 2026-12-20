@@ -35,6 +35,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, PoisonError};
 
 use dcroxide_chainhash::Hash;
 use dcroxide_gcs::FilterV2;
@@ -68,6 +69,11 @@ impl PrevScripter for NoPrevScripts {
     fn prev_script(&self, _op: &OutPoint) -> Option<(u16, &[u8])> {
         None
     }
+}
+
+enum ForestAccess<'a> {
+    Direct(&'a mut SidechainForest),
+    Locked(&'a Mutex<SidechainForest>),
 }
 
 /// Adapts a [`TxStore`] read transaction to `purse_chain::MainChainSource`
@@ -422,6 +428,38 @@ impl Wallet {
         forest: &mut SidechainForest,
         chain: &[BlockNode],
     ) -> Result<Vec<BlockNode>, AnyError> {
+        self.chain_switch_initial_sync_inner(ctx, sync, ForestAccess::Direct(forest), chain)
+    }
+
+    /// Variant of [`chain_switch_initial_sync`](Self::chain_switch_initial_sync)
+    /// that accepts a mutex-guarded [`SidechainForest`] and acquires the lock
+    /// ONLY after `sync.batch(...)` commits (or when falling back to full
+    /// durable [`chain_switch`](Self::chain_switch)).
+    ///
+    /// Keeping the forest unlocked while `redb` executes the bulk write
+    /// transaction and `fdatasync` prevents concurrent SPV Stage 1 header
+    /// ingestion from stalling on Stage 3 commits.
+    ///
+    /// # Errors
+    ///
+    /// Wrapped in `wallet.ChainSwitch`.
+    pub fn chain_switch_initial_sync_locked(
+        &self,
+        ctx: &Ctx,
+        sync: &mut InitialSync<'_>,
+        forest: &Mutex<SidechainForest>,
+        chain: &[BlockNode],
+    ) -> Result<Vec<BlockNode>, AnyError> {
+        self.chain_switch_initial_sync_inner(ctx, sync, ForestAccess::Locked(forest), chain)
+    }
+
+    fn chain_switch_initial_sync_inner(
+        &self,
+        ctx: &Ctx,
+        sync: &mut InitialSync<'_>,
+        forest: ForestAccess<'_>,
+        chain: &[BlockNode],
+    ) -> Result<Vec<BlockNode>, AnyError> {
         const OP: Op = Op::new("wallet.ChainSwitch");
         if chain.is_empty() {
             return Err(e!(OP, Kind::Invalid, "zero-length chain").into());
@@ -519,7 +557,13 @@ impl Wallet {
         }
 
         if !can_use_relaxed {
-            return self.chain_switch(ctx, forest, chain);
+            return match forest {
+                ForestAccess::Direct(f) => self.chain_switch(ctx, f, chain),
+                ForestAccess::Locked(m) => {
+                    let mut guard = m.lock().unwrap_or_else(PoisonError::into_inner);
+                    self.chain_switch(ctx, &mut guard, chain)
+                }
+            };
         }
 
         // Materialize bulk rows outside the write lock, then connect in one
@@ -560,8 +604,17 @@ impl Wallet {
         })
         .map_err(|err| e!(OP, AnyError::new(err.to_string())))?;
 
-        forest.prune_chain(chain);
-        forest.prune(new_tip_height, self.chain_params());
+        match forest {
+            ForestAccess::Direct(f) => {
+                f.prune_chain(chain);
+                f.prune(new_tip_height, self.chain_params());
+            }
+            ForestAccess::Locked(m) => {
+                let mut guard = m.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.prune_chain(chain);
+                guard.prune(new_tip_height, self.chain_params());
+            }
+        }
 
         self.ntfn_server()
             .notify_main_chain_tip_changed(MainTipChangedNotification {

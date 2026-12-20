@@ -21,7 +21,7 @@ use dcroxide_wire::{
     BlockHeader, InvType, InvVect, MAX_CFILTERS_V2_PER_BATCH, MAX_INV_PER_MSG, Message, MsgBlock,
     MsgInv, MsgTx, OutPoint,
 };
-use purse_chain::{cfilter_v2_header_commitment, dcp0005_merkle_root, merkle_roots};
+use purse_chain::{cfilter_v2_header_commitments_batch, dcp0005_merkle_root, merkle_roots};
 use purse_ctx::{Cancel, Ctx};
 use purse_dcrutil::Amount;
 use purse_errors::{AnyError, Error, Kind, Op};
@@ -423,15 +423,23 @@ impl Syncer {
                 .into());
             }
             let net = self.wallet.chain_params().net;
-            for ((idx, fp), _hash) in missing_indices
+            let commit_items: Vec<(&BlockHeader, &FilterV2, u32, &[Hash])> = missing_indices
                 .iter()
-                .zip(proofs)
-                .zip(missing_hashes.iter())
-            {
+                .zip(proofs.iter())
+                .filter_map(|(idx, fp)| match &entries[*idx] {
+                    Entry::Missing(hdr) => {
+                        Some((hdr, &fp.filter, fp.proof_index, fp.proof.as_slice()))
+                    }
+                    Entry::Stored(_, _) => None,
+                })
+                .collect();
+            if let Err((_, err)) = cfilter_v2_header_commitments_batch(net, &commit_items) {
+                return Err(err);
+            }
+            for (idx, fp) in missing_indices.iter().zip(proofs) {
                 let Entry::Missing(ref hdr) = entries[*idx] else {
                     continue;
                 };
-                cfilter_v2_header_commitment(net, hdr, &fp.filter, fp.proof_index, &fp.proof)?;
                 let key = blockcf2::key(&hdr.merkle_root);
                 fetched_missing.insert(*idx, (key, fp.filter));
             }
@@ -472,7 +480,7 @@ impl Syncer {
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1)
             .min(filters.len())
-            .clamp(1, 8);
+            .clamp(1, 32);
 
         if workers <= 1 || filters.len() < 64 || work_units < 100_000 {
             let mut hits = Vec::new();
@@ -484,7 +492,10 @@ impl Syncer {
             return hits;
         }
 
-        let chunk_size = filters.len().div_ceil(workers);
+        let chunk_size = filters
+            .len()
+            .div_ceil(workers.saturating_mul(4))
+            .clamp(32, 256);
         let chunks: Vec<&[([u8; 16], FilterV2)]> = filters.chunks(chunk_size).collect();
         let results: Vec<Mutex<Vec<usize>>> =
             (0..chunks.len()).map(|_| Mutex::new(Vec::new())).collect();

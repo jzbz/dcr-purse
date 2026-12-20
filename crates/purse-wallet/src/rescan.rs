@@ -28,9 +28,10 @@ use std::sync::mpsc::Sender;
 
 use dcroxide_chainhash::Hash;
 use dcroxide_gcs::{FilterV2, blockcf2};
-use dcroxide_txscript::stdaddr::{Address, hash160};
+use dcroxide_txscript::stdaddr::{Address, AddressParamsV0, hash160};
+use dcroxide_txscript::stdscript::{self, ExtractedAddrHash, ScriptType};
 use dcroxide_wire::{BlockHeader, MsgTx, OutPoint};
-use purse_chain::cfilter_v2_header_commitment;
+use purse_chain::{cfilter_v2_header_commitment, cfilter_v2_header_commitments_batch};
 use purse_errors::{AnyError, Kind, Op, e, errorf};
 use purse_store::{Hash32, WriteTx};
 use purse_udb::txstore::{TxRecord, extract_block_header_height};
@@ -133,6 +134,57 @@ impl RescanFilter {
             }
             _ => self.other_addresses.contains(&addr.encode()),
         }
+    }
+
+    /// Returns whether any address extracted from `(script_version, pk_script)`
+    /// matches this filter, using zero-allocation hash extraction on the common
+    /// standard-script path and falling back to full address extraction only
+    /// when `other_addresses` or `compressed_pub_keys` requires it.
+    #[must_use]
+    pub fn exists_pk_script(
+        &self,
+        script_version: u16,
+        pk_script: &[u8],
+        params: &dyn AddressParamsV0,
+    ) -> bool {
+        if !self.other_addresses.is_empty() {
+            let (_, addrs) = stdscript::extract_addrs(script_version, pk_script, params);
+            return addrs.iter().any(|addr| self.exists_address(addr));
+        }
+        let mut hit = false;
+        let script_type =
+            stdscript::for_each_extracted_addr_hash(script_version, pk_script, |extracted| {
+                if hit {
+                    return;
+                }
+                match extracted {
+                    ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(h) => {
+                        if self.pub_key_hashes.contains(&h) {
+                            hit = true;
+                        }
+                    }
+                    ExtractedAddrHash::ScriptHash(h) => {
+                        if self.script_hashes.contains(&h) {
+                            hit = true;
+                        }
+                    }
+                    ExtractedAddrHash::PubKeyHashEd25519(_)
+                    | ExtractedAddrHash::PubKeyHashSchnorrSecp256k1(_) => {}
+                }
+            });
+        if hit {
+            return true;
+        }
+        if !self.compressed_pub_keys.is_empty()
+            && matches!(
+                script_type,
+                ScriptType::PubKeyEcdsaSecp256k1 | ScriptType::MultiSig
+            )
+        {
+            let (_, addrs) = stdscript::extract_addrs(script_version, pk_script, params);
+            return addrs.iter().any(|addr| self.exists_address(addr));
+        }
+        false
     }
 
     /// Go's `RescanFilter.RemoveAddress` (`wallet/rescan.go:113-132`).
@@ -335,46 +387,104 @@ impl Wallet {
 
         let start32 = Hash32(start_hash.0);
         // Single read view: validate main-chain membership (OQ10 (b) / QK-0751),
-        // decode stored filters directly into their output slots, and collect
-        // headers sparsely only for blocks whose filter is missing below birthday.
+        // stream block hashes and committed filters in two sequential
+        // height-range scans (`blocks_in` + `cfilters_in`) decoding each filter
+        // immediately so raw bytes are never retained alongside decoded filters,
+        // and collect headers sparsely only for missing below-birthday blocks.
         let (mut slots, missing): (Vec<Option<MainChainFilter>>, Vec<MissingFilterSlot>) =
             self.store().view(|tx| -> Result<_, AnyError> {
-                let mut r = tx;
-                let (in_main, _) = self.tx_store().block_in_main_chain(&mut r, &start32)?;
-                if !in_main {
+                let Some(start_h) = tx
+                    .block_height(&start32)
+                    .map_err(|err| AnyError::new(err.to_string()))?
+                else {
                     return Err(e!(
                         Kind::NotExist,
                         errorf!("starting block {start_hash} is not in main chain")
                     )
                     .into());
+                };
+                let h0 = if inclusive {
+                    start_h
+                } else {
+                    let Some(next_h) = start_h.checked_add(1) else {
+                        return Ok((Vec::new(), Vec::new()));
+                    };
+                    next_h
+                };
+                let Some(tip) = tx.tip().map_err(|err| AnyError::new(err.to_string()))? else {
+                    return Ok((Vec::new(), Vec::new()));
+                };
+                if h0 > tip.height {
+                    return Ok((Vec::new(), Vec::new()));
                 }
-                let hashes = self
-                    .tx_store()
-                    .get_main_chain_block_hashes(&mut r, &start32, inclusive, limit)?;
-                let mut slots = Vec::with_capacity(hashes.len());
-                let mut missing = Vec::new();
-                for (idx, h32) in hashes.into_iter().enumerate() {
-                    let block_hash = Hash(h32.0);
-                    match self.tx_store().cfilter_v2(&mut r, &h32) {
-                        Ok((key, raw)) => slots.push(Some(MainChainFilter {
-                            block_hash,
-                            key,
-                            filter: decode_filter(&raw)?,
-                        })),
-                        Err(err) if err.is_kind(Kind::NotExist) => {
-                            let raw_hdr = self.tx_store().get_block_header(&mut r, &h32)?;
-                            let hdr = decode_header(&raw_hdr.0)?;
-                            slots.push(None);
-                            missing.push((idx, block_hash, hdr));
+                let avail = usize::try_from(tip.height.saturating_sub(h0))
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(1);
+                let count = avail.min(limit);
+                let span_end =
+                    h0.saturating_add(u32::try_from(count.saturating_sub(1)).unwrap_or(0));
+
+                let mut hashes = Vec::with_capacity(count);
+                {
+                    let iter = tx
+                        .blocks_in(h0..=span_end)
+                        .map_err(|err| AnyError::new(err.to_string()))?;
+                    for item in iter {
+                        let (_, row) = item.map_err(|err| AnyError::new(err.to_string()))?;
+                        hashes.push(Hash(row.hash.0));
+                    }
+                }
+                if hashes.is_empty() {
+                    return Ok((Vec::new(), Vec::new()));
+                }
+
+                let actual_end =
+                    h0.saturating_add(u32::try_from(hashes.len().saturating_sub(1)).unwrap_or(0));
+                let mut slots: Vec<Option<MainChainFilter>> =
+                    (0..hashes.len()).map(|_| None).collect();
+                {
+                    let iter = tx
+                        .cfilters_in(h0..=actual_end)
+                        .map_err(|err| AnyError::new(err.to_string()))?;
+                    for item in iter {
+                        let (height_key, cf_row) =
+                            item.map_err(|err| AnyError::new(err.to_string()))?;
+                        if let Some(off) = height_key.0.checked_sub(h0)
+                            && let Ok(idx) = usize::try_from(off)
+                            && let Some(slot) = slots.get_mut(idx)
+                        {
+                            *slot = Some(MainChainFilter {
+                                block_hash: hashes[idx],
+                                key: cf_row.key,
+                                filter: decode_filter(&cf_row.filter)?,
+                            });
                         }
-                        Err(err) => return Err(err),
+                    }
+                }
+
+                let mut missing = Vec::new();
+                for (idx, slot) in slots.iter().enumerate() {
+                    if slot.is_none() {
+                        let h = h0.saturating_add(u32::try_from(idx).unwrap_or(0));
+                        let raw_hdr = tx
+                            .header_at(h)
+                            .map_err(|err| AnyError::new(err.to_string()))?
+                            .ok_or_else(|| {
+                                AnyError::from(e!(
+                                    Kind::NotExist,
+                                    errorf!("missing header at height {h}")
+                                ))
+                            })?;
+                        let hdr = decode_header(&raw_hdr.0)?;
+                        missing.push((idx, hashes[idx], hdr));
                     }
                 }
                 Ok((slots, missing))
             })?;
 
         // Fetch any missing below-birthday filters on demand in chunks of
-        // MAX_CFILTERS_V2_PER_MSG and fill their slots directly.
+        // MAX_CFILTERS_V2_PER_MSG, verifying commitments 8 at a time.
+        let net = self.chain_params().net;
         for chunk in missing.chunks(MAX_CFILTERS_V2_PER_MSG) {
             if let Some(err) = ctx.err() {
                 return Err(err);
@@ -392,14 +502,15 @@ impl Wallet {
                 )
                 .into());
             }
+            let commit_items: Vec<(&BlockHeader, &FilterV2, u32, &[Hash])> = chunk
+                .iter()
+                .zip(fps.iter())
+                .map(|((_, _, hdr), fp)| (hdr, &fp.filter, fp.proof_index, fp.proof.as_slice()))
+                .collect();
+            if let Err((_, err)) = cfilter_v2_header_commitments_batch(net, &commit_items) {
+                return Err(err);
+            }
             for ((idx, block_hash, hdr), fp) in chunk.iter().zip(fps) {
-                cfilter_v2_header_commitment(
-                    self.chain_params().net,
-                    hdr,
-                    &fp.filter,
-                    fp.proof_index,
-                    &fp.proof,
-                )?;
                 let key = blockcf2::key(&hdr.merkle_root);
                 slots[*idx] = Some(MainChainFilter {
                     block_hash: *block_hash,
@@ -742,6 +853,70 @@ impl Wallet {
                 err: Some(e!(OP, err).into()),
                 scanned_through: 0,
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod rescan_filter_tests {
+    use super::*;
+    use dcroxide_chaincfg::mainnet_params;
+    use dcroxide_dcrec::secp256k1::PrivateKey;
+    use dcroxide_txscript::stdaddr;
+
+    #[test]
+    fn exists_pk_script_matches_extract_addrs_across_script_kinds() {
+        let params = mainnet_params();
+        let sk1 = PrivateKey::from_bytes(&[0x11u8; 32]).expect("sk1");
+        let pk1_comp = sk1.public_key().serialize_compressed();
+        let pk1_hash = hash160(&pk1_comp);
+        let sk2 = PrivateKey::from_bytes(&[0x22u8; 32]).expect("sk2");
+        let pk2_comp = sk2.public_key().serialize_compressed();
+        let pk2_hash = hash160(&pk2_comp);
+        let sh1 = [0x33u8; 20];
+        let ed_hash = [0x44u8; 20];
+
+        let p2pkh1 = stdaddr::new_address_pub_key_hash_ecdsa_secp256k1_v0(&pk1_hash, &params)
+            .expect("p2pkh1");
+        let p2pkh2 = stdaddr::new_address_pub_key_hash_ecdsa_secp256k1_v0(&pk2_hash, &params)
+            .expect("p2pkh2");
+        let p2sh1 = stdaddr::new_address_script_hash_v0_from_hash(&sh1, &params).expect("p2sh1");
+        let p2pk1 = stdaddr::new_address_pub_key_ecdsa_secp256k1_v0(pk1_comp, &params);
+        let p2pk2 = stdaddr::new_address_pub_key_ecdsa_secp256k1_v0(pk2_comp, &params);
+        let ed1 = stdaddr::new_address_pub_key_hash_ed25519_v0(&ed_hash, &params).expect("ed25519");
+
+        let scripts: Vec<(u16, Vec<u8>)> = vec![
+            p2pkh1.payment_script(),
+            p2pkh2.payment_script(),
+            p2sh1.payment_script(),
+            p2pk1.payment_script(),
+            p2pk2.payment_script(),
+            ed1.payment_script(),
+            (0, vec![0x6a, 0x04, 1, 2, 3, 4]), // OP_RETURN
+            (0, vec![0xff]),                   // non-standard
+            (1, p2pkh1.payment_script().1),    // non-v0
+        ];
+
+        let filter_sets: Vec<Vec<Address>> = vec![
+            vec![],
+            vec![p2pkh1.clone()],
+            vec![p2sh1.clone()],
+            vec![p2pk2.clone()],
+            vec![p2pkh1.clone(), p2sh1.clone(), p2pk2.clone()],
+            vec![ed1.clone(), p2pkh1.clone()],
+        ];
+
+        for addrs in filter_sets {
+            let rf = RescanFilter::new(&addrs, &[]);
+            for (ver, script) in &scripts {
+                let (_, extracted) = stdscript::extract_addrs(*ver, script, &params);
+                let expected = extracted.iter().any(|a| rf.exists_address(a));
+                assert_eq!(
+                    rf.exists_pk_script(*ver, script, &params),
+                    expected,
+                    "mismatch for ver={ver} script={script:?}"
+                );
+            }
         }
     }
 }

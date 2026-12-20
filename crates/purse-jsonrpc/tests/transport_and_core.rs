@@ -208,6 +208,7 @@ impl CertEnv for TestCertEnv {
     fn ec_private_scalar(&mut self, curve: Curve) -> Vec<u8> {
         let len = match curve {
             Curve::P256 => 32,
+            Curve::P384 => 48,
             Curve::P521 => 66,
         };
         let mut v = vec![0u8; len];

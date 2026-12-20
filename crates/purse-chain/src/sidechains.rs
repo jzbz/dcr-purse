@@ -69,6 +69,18 @@ impl BlockNode {
         relevant_txs: Option<Vec<MsgTx>>,
     ) -> Self {
         let hash = header.block_hash();
+        Self::from_verified_hash(header, hash, filter_v2, relevant_txs)
+    }
+
+    /// Create a block node whose block hash has already been verified against
+    /// `header.block_hash()`.
+    pub fn from_verified_hash(
+        header: BlockHeader,
+        hash: Hash,
+        filter_v2: Option<FilterV2>,
+        relevant_txs: Option<Vec<MsgTx>>,
+    ) -> Self {
+        debug_assert_eq!(hash, header.block_hash());
         Self {
             header,
             hash,
@@ -156,6 +168,18 @@ impl SidechainRootedTree {
             return true;
         }
         false
+    }
+
+    /// Return whether `n` can attach directly onto `root` or an existing child.
+    fn can_attach(&self, n: &BlockNode) -> bool {
+        if self.root.hash == n.header.prev_block
+            && Some(n.header.height) == self.root.header.height.checked_add(1)
+        {
+            return true;
+        }
+        self.children
+            .get(&n.header.prev_block)
+            .is_some_and(|parent| Some(n.header.height) == parent.header.height.checked_add(1))
     }
 
     /// Attach `n` as a direct child of `root` or of an existing node in
@@ -253,6 +277,65 @@ impl SidechainRootedTree {
                 }
             }
             descendants.extend(path.into_iter().rev());
+        }
+
+        // Fast path: a single surviving subtree that owns every remaining node
+        // in `self.children` (the steady-state initial-sync pipeline case).
+        // Update `work_sum` and `invalid` in place and move `self.children`
+        // directly instead of removing and re-inserting thousands of nodes.
+        if root_paths.len() == 1 {
+            let (root_hash, (descendants, tips_list)) =
+                root_paths.into_iter().next().expect("single root path");
+            let Some(mut root_node) = self.children.remove(&root_hash) else {
+                return Vec::new();
+            };
+            let old_root_work = root_node.work_sum.clone();
+            root_node.parent = None;
+            root_node.work_sum = calc_work(root_node.header.bits);
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "BigInt subtraction cannot overflow"
+            )]
+            let work_delta = old_root_work - &root_node.work_sum;
+            let root_invalid = root_node.invalid;
+            if self.children.len() == descendants.len() {
+                for node in self.children.values_mut() {
+                    #[allow(
+                        clippy::arithmetic_side_effects,
+                        reason = "BigInt subtraction cannot overflow"
+                    )]
+                    {
+                        node.work_sum -= &work_delta;
+                    }
+                    node.invalid = node.invalid || root_invalid;
+                }
+                return vec![SidechainRootedTree {
+                    root: root_node,
+                    children: std::mem::take(&mut self.children),
+                    tips: tips_list.into_iter().collect(),
+                    best_chain: None,
+                }];
+            }
+            let mut nt = SidechainRootedTree {
+                root: root_node,
+                children: BTreeMap::new(),
+                tips: tips_list.into_iter().collect(),
+                best_chain: None,
+            };
+            for desc_hash in descendants {
+                if let Some(mut node) = self.children.remove(&desc_hash) {
+                    #[allow(
+                        clippy::arithmetic_side_effects,
+                        reason = "BigInt subtraction cannot overflow"
+                    )]
+                    {
+                        node.work_sum -= &work_delta;
+                    }
+                    node.invalid = node.invalid || root_invalid;
+                    nt.children.insert(desc_hash, node);
+                }
+            }
+            return vec![nt];
         }
 
         // Pass 2: move nodes out of `self.children` without cloning `BlockNode`
@@ -401,13 +484,17 @@ impl SidechainForest {
             if t.duplicate_node(&n) {
                 return false;
             }
-            if target_idx.is_none() && t.maybe_attach_node(n.clone()) {
+            if target_idx.is_none() && t.can_attach(&n) {
                 target_idx = Some(i);
             }
         }
 
         let mut target_idx = match target_idx {
-            Some(i) => i,
+            Some(i) => {
+                let attached = self.trees[i].maybe_attach_node(n);
+                debug_assert!(attached, "can_attach guaranteed attachment");
+                i
+            }
             None => {
                 self.trees.push(SidechainRootedTree::new(n));
                 self.trees.len().saturating_sub(1)

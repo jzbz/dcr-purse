@@ -42,5 +42,6 @@ pub use difficulty::{
 pub use sidechains::{BlockNode, MainChainSource, SidechainForest, SidechainRootedTree};
 pub use validate::{
     DCP0005_ACTIVE_HEIGHT_MAINNET, DCP0005_ACTIVE_HEIGHT_TESTNET3, cfilter_v2_header_commitment,
-    dcp0005_merkle_root, merkle_roots, pre_dcp0005_cfilter_hash,
+    cfilter_v2_header_commitments_batch, dcp0005_merkle_root, merkle_roots,
+    pre_dcp0005_cfilter_hash,
 };

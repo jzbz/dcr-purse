@@ -7,12 +7,13 @@
 //! `S1–S6`, `S10`, `S12`, `S13`, `S15`, ADR-0019 `FB1`/`FB11–13`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, after, bounded, never, select, unbounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, after, bounded, never, select, unbounded};
 use dcroxide_addrmgr::GoTime;
 use dcroxide_chainhash::Hash;
 use dcroxide_crypto::rand::Prng;
@@ -25,11 +26,11 @@ use dcroxide_wire::{
 };
 use purse_chain::{
     BlockNode, SidechainForest, bad_checkpoint, cfilter_v2_header_commitment,
-    shipped_header_anchors,
+    cfilter_v2_header_commitments_batch, shipped_header_anchors,
 };
 use purse_ctx::{CANCELED, Cancel, Ctx};
 use purse_errors::{AnyError, Error, Kind, Op};
-use purse_logging::SubsystemLogger;
+use purse_logging::{LogLevel, SubsystemLogger};
 use purse_p2p::{
     AddrBook, DialFn, LocalPeer, LruCache, MASK_GETDATA, MASK_INV, MIX_PVER, PVER, RemotePeer,
 };
@@ -135,6 +136,10 @@ pub struct SyncerConfig {
     /// Optional scale factor for persistent/candidate reconnect backoff (default: 1).
     /// Tests can set a small cap to exercise reconnect paths rapidly.
     pub max_backoff_override: Option<Duration>,
+    /// ADR-0014 `S14`: opt-in parallel connections per persistent (`--spvconnect`)
+    /// peer (default: `1`; clamped to `<= 4` for loopback/private-LAN peers and
+    /// `<= 2` staggered by 5 s for non-private peers).
+    pub connections_per_persistent_peer: usize,
 }
 
 impl Default for SyncerConfig {
@@ -153,6 +158,7 @@ impl Default for SyncerConfig {
             enable_s11_hedging: true,
             header_anchors_override: None,
             max_backoff_override: None,
+            connections_per_persistent_peer: 1,
         }
     }
 }
@@ -168,6 +174,7 @@ struct BackoffState {
 /// concurrency and EWMA latency metrics.
 #[derive(Clone)]
 struct PeerEntry {
+    addr: String,
     rp: Arc<RemotePeer>,
     in_flight_cf: Arc<AtomicU32>,
     /// Exponentially weighted moving average RTT in nanoseconds (0 = unsampled).
@@ -176,7 +183,9 @@ struct PeerEntry {
 
 struct RemotesState {
     connecting: HashSet<String>,
-    remotes: HashMap<String, PeerEntry>,
+    /// Keyed by `rp.id()` so opt-in `S14` multi-connection persistent peers
+    /// coexist cleanly alongside distinct candidate peers.
+    remotes: HashMap<u64, PeerEntry>,
 }
 
 /// Protected in-memory transaction filter state (`spv/sync.go:96-99`), plus a
@@ -471,8 +480,8 @@ impl Syncer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         st.remotes
-            .iter()
-            .map(|(k, v)| (k.clone(), Arc::clone(&v.rp)))
+            .values()
+            .map(|v| (v.addr.clone(), Arc::clone(&v.rp)))
             .collect()
     }
 
@@ -516,21 +525,18 @@ impl Syncer {
             .remotes_mu
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for entry in st.remotes.values() {
-            if entry.rp.id() == peer_id {
-                let prev = entry.ewma_latency_ns.load(Ordering::Relaxed);
-                let next = if prev == 0 {
-                    sample_ns
-                } else {
-                    // EWMA alpha = 0.25: (3 * prev + sample) / 4
-                    prev.saturating_mul(3)
-                        .saturating_add(sample_ns)
-                        .saturating_div(4)
-                        .max(1)
-                };
-                entry.ewma_latency_ns.store(next, Ordering::Relaxed);
-                break;
-            }
+        if let Some(entry) = st.remotes.get(&peer_id) {
+            let prev = entry.ewma_latency_ns.load(Ordering::Relaxed);
+            let next = if prev == 0 {
+                sample_ns
+            } else {
+                // EWMA alpha = 0.25: (3 * prev + sample) / 4
+                prev.saturating_mul(3)
+                    .saturating_add(sample_ns)
+                    .saturating_div(4)
+                    .max(1)
+            };
+            entry.ewma_latency_ns.store(next, Ordering::Relaxed);
         }
     }
 
@@ -836,13 +842,23 @@ impl Syncer {
         // 3. Peer acquisition threads (persistent OR candidate discovery).
         if !persistent.is_empty() {
             for addr in persistent {
-                let s = Arc::clone(self);
-                let c = gctx.clone();
-                if let Ok(h) = thread::Builder::new()
-                    .name("spv-persist".to_string())
-                    .spawn(move || s.connect_to_persistent(&c, &addr))
-                {
-                    handles.push(h);
+                let (conns, stagger) =
+                    effective_persistent_conns(self.cfg.connections_per_persistent_peer, &addr);
+                for slot in 0..conns {
+                    let s = Arc::clone(self);
+                    let c = gctx.clone();
+                    let a = addr.clone();
+                    let init_delay = stagger.saturating_mul(u32::try_from(slot).unwrap_or(0));
+                    if let Ok(h) = thread::Builder::new()
+                        .name(if conns > 1 {
+                            format!("spv-persist-{slot}")
+                        } else {
+                            "spv-persist".to_string()
+                        })
+                        .spawn(move || s.connect_to_persistent(&c, &a, init_delay))
+                    {
+                        handles.push(h);
+                    }
                 }
             }
         } else {
@@ -931,7 +947,7 @@ impl Syncer {
     // Peer acquisition & lifecycle (Spec 14 §4.13)
     // -----------------------------------------------------------------------
 
-    fn breaks_min_version_target(remotes: &HashMap<String, PeerEntry>, rp: &RemotePeer) -> bool {
+    fn breaks_min_version_target(remotes: &HashMap<u64, PeerEntry>, rp: &RemotePeer) -> bool {
         if rp.pver() >= MIN_VERSION {
             return false;
         }
@@ -963,7 +979,7 @@ impl Syncer {
                 .remotes_mu
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if st.connecting.contains(&key) || st.remotes.contains_key(&key) {
+            if st.connecting.contains(&key) || st.remotes.values().any(|e| e.addr == key) {
                 continue;
             }
             if tries < 30
@@ -981,7 +997,10 @@ impl Syncer {
         None
     }
 
-    fn connect_to_persistent(self: &Arc<Self>, ctx: &Ctx, raddr: &str) {
+    fn connect_to_persistent(self: &Arc<Self>, ctx: &Ctx, raddr: &str, initial_delay: Duration) {
+        if !initial_delay.is_zero() && sleep_or_cancel(ctx, initial_delay) {
+            return;
+        }
         let mut d = Duration::ZERO;
         while !ctx.is_done() {
             let jitter_ns = backoff_jitter();
@@ -1168,8 +1187,9 @@ impl Syncer {
                 return false;
             }
             st.remotes.insert(
-                raddr.to_string(),
+                rp.id(),
                 PeerEntry {
+                    addr: raddr.to_string(),
                     rp: Arc::clone(&rp),
                     in_flight_cf: Arc::new(AtomicU32::new(0)),
                     ewma_latency_ns: Arc::new(AtomicU64::new(0)),
@@ -1255,7 +1275,7 @@ impl Syncer {
                 .remotes_mu
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            st.remotes.remove(raddr);
+            st.remotes.remove(&rp.id());
             remaining = i32::try_from(st.remotes.len()).unwrap_or(i32::MAX);
             self.remotes_cv.notify_all();
         }
@@ -1890,8 +1910,8 @@ impl Syncer {
             if let Some(err) = ctx.err() {
                 return Err(err);
             }
-            let (stage1_tx, stage1_rx) = bounded::<HeaderBatchMsg>(pipe_depth);
-            let (stage2_tx, stage2_rx) = bounded::<HeaderBatchMsg>(pipe_depth);
+            let (stage1_tx, stage1_rx) = bounded::<HeaderBatchMsg>(pipe_depth.max(8));
+            let (stage2_tx, stage2_rx) = bounded::<HeaderBatchMsg>(pipe_depth.max(24));
 
             let inv_gen = Arc::new(AtomicU64::new(0));
             let (pipe_ctx, pipe_cancel) = ctx.with_cancel();
@@ -2194,22 +2214,9 @@ impl Syncer {
                                 break;
                             }
 
-                            // Verify internal chain links within `hdrs`.
-                            let mut chain_ok = true;
-                            for pair in hdrs.windows(2) {
-                                if pair[1].height != pair[0].height.saturating_add(1)
-                                    || pair[1].prev_block != pair[0].block_hash()
-                                {
-                                    chain_ok = false;
-                                    break;
-                                }
-                            }
-                            if !chain_ok {
-                                excluded_peers.insert(rp.id());
-                                last_failed = Some(rp.id());
-                                continue;
-                            }
-
+                            // Internal chain linkage and strictly ascending
+                            // heights were already verified by `rp.headers`
+                            // (`validate_headers_msg`, 8-way BLAKE-256).
                             let Some(&last_hdr) = hdrs.last() else {
                                 break;
                             };
@@ -2270,9 +2277,15 @@ impl Syncer {
                             popped
                         };
                         if let Some((src_rp, hdrs)) = prefetched {
-                            match self
-                                .process_fetched_headers(ctx, &src_rp, hdrs, inv_gen, last_gen)?
-                            {
+                            match self.process_fetched_headers(
+                                ctx,
+                                &src_rp,
+                                hdrs,
+                                inv_gen,
+                                last_gen,
+                                &mut likely_best_chain,
+                                last_sent_tip,
+                            )? {
                                 Some(mut batch) => {
                                     agreed_tip_peers.clear();
                                     agreed_tip_peers.insert(src_rp.id());
@@ -2282,16 +2295,13 @@ impl Syncer {
                                         last_sent_tip = None;
                                         continue;
                                     }
-                                    likely_best_chain = batch.best_chain.clone();
                                     let new_tip = batch.best_chain.last().map(|n| n.hash);
-                                    if let Some(prev_hash) = last_sent_tip
-                                        && let Some(idx) = batch
-                                            .best_chain
-                                            .iter()
-                                            .rposition(|n| n.hash == prev_hash)
-                                    {
-                                        batch.best_chain =
-                                            batch.best_chain.split_off(idx.saturating_add(1));
+                                    if !batch.already_delta {
+                                        let _ = split_new_batch(
+                                            &mut likely_best_chain,
+                                            &mut batch,
+                                            last_sent_tip,
+                                        );
                                     }
                                     if !batch.best_chain.is_empty() {
                                         if !send_with_invalidation(
@@ -2368,21 +2378,19 @@ impl Syncer {
                                                 hdrs,
                                                 inv_gen,
                                                 last_gen,
+                                                &mut likely_best_chain,
+                                                last_sent_tip,
                                             )? {
                                                 agreed_tip_peers.clear();
                                                 agreed_tip_peers.insert(check_peer.id());
-                                                likely_best_chain = batch.best_chain.clone();
                                                 let new_tip =
                                                     batch.best_chain.last().map(|n| n.hash);
-                                                if let Some(prev_hash) = last_sent_tip
-                                                    && let Some(idx) = batch
-                                                        .best_chain
-                                                        .iter()
-                                                        .rposition(|n| n.hash == prev_hash)
-                                                {
-                                                    batch.best_chain = batch
-                                                        .best_chain
-                                                        .split_off(idx.saturating_add(1));
+                                                if !batch.already_delta {
+                                                    let _ = split_new_batch(
+                                                        &mut likely_best_chain,
+                                                        &mut batch,
+                                                        last_sent_tip,
+                                                    );
                                                 }
                                                 if !batch.best_chain.is_empty() {
                                                     if !send_with_invalidation(
@@ -2478,8 +2486,15 @@ impl Syncer {
                         continue;
                     }
 
-                    let Some(mut batch) =
-                        self.process_fetched_headers(ctx, &rp, headers, inv_gen, last_gen)?
+                    let Some(mut batch) = self.process_fetched_headers(
+                        ctx,
+                        &rp,
+                        headers,
+                        inv_gen,
+                        last_gen,
+                        &mut likely_best_chain,
+                        last_sent_tip,
+                    )?
                     else {
                         continue;
                     };
@@ -2494,13 +2509,9 @@ impl Syncer {
                         continue;
                     }
 
-                    likely_best_chain = batch.best_chain.clone();
                     let new_tip = batch.best_chain.last().map(|n| n.hash);
-                    if let Some(prev_hash) = last_sent_tip
-                        && let Some(idx) =
-                            batch.best_chain.iter().rposition(|n| n.hash == prev_hash)
-                    {
-                        batch.best_chain = batch.best_chain.split_off(idx.saturating_add(1));
+                    if !batch.already_delta {
+                        let _ = split_new_batch(&mut likely_best_chain, &mut batch, last_sent_tip);
                     }
                     if batch.best_chain.is_empty() {
                         continue;
@@ -2521,6 +2532,10 @@ impl Syncer {
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal Stage 1 pipeline helper"
+    )]
     fn process_fetched_headers(
         &self,
         ctx: &Ctx,
@@ -2528,9 +2543,12 @@ impl Syncer {
         headers: Vec<BlockHeader>,
         inv_gen: &AtomicU64,
         batch_gen: u64,
+        likely_best_chain: &mut Vec<BlockNode>,
+        last_sent_tip: Option<Hash>,
     ) -> Result<Option<HeaderBatchMsg>, AnyError> {
         let net = self.wallet.chain_params().net;
         let mut nodes = Vec::with_capacity(headers.len());
+        let mut any_bad_checkpoint = false;
         for i in 0..headers.len() {
             let hdr = headers[i];
             // Spec 14 §4.15.3 step 7: take hash from next header's prev_block
@@ -2540,32 +2558,75 @@ impl Syncer {
             } else {
                 hdr.block_hash()
             };
-            let mut node = BlockNode::new(hdr, None, None);
-            // BlockNode::new computes hash; keep bad_checkpoint check exact.
+            let mut node = BlockNode::from_verified_hash(hdr, hash, None, None);
             let h_i32 = i32::try_from(hdr.height).unwrap_or(i32::MAX);
             if bad_checkpoint(net, &hash, h_i32) {
                 node.bad_checkpoint();
+                any_bad_checkpoint = true;
             }
             nodes.push(node);
         }
 
-        // ADR-0014 S1/S3: construct full sidechain under sidechain lock, then
-        // run difficulty validation OUTSIDE the lock starting from `start_idx`
-        // so already-validated pending batches are not re-validated!
-        let (full, start_idx) = {
-            let sc = self
-                .sidechains
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let full = sc.full_side_chain(&nodes)?;
-            let start_idx = full.len().saturating_sub(nodes.len());
-            (full, start_idx)
+        // Trim any already-committed prefix of `likely_best_chain` so its first
+        // element stays rooted at the current main-chain tip without O(K^2)
+        // full-chain cloning when Stage 3 coalesces multiple batches.
+        let (wallet_tip_hash, wallet_tip_h) = self.wallet.main_chain_tip();
+        if let Some(first) = likely_best_chain.first() {
+            let first_h = i32::try_from(first.header.height).unwrap_or(0);
+            let tip_off = wallet_tip_h.saturating_sub(first_h);
+            if tip_off >= 0 {
+                let idx = usize::try_from(tip_off).unwrap_or(0);
+                if idx < likely_best_chain.len() && likely_best_chain[idx].hash == wallet_tip_hash {
+                    likely_best_chain.drain(..idx.saturating_add(1));
+                } else {
+                    likely_best_chain.clear();
+                }
+            }
+        }
+
+        // Fast path: when `nodes` linearly extends `likely_best_chain` (whose
+        // root connects directly to `wallet_tip_hash`), validate directly over
+        // `likely_best_chain` without cloning the entire prefix in
+        // `SidechainForest::full_side_chain`.
+        let extends_likely = batch_gen == 0
+            && !nodes.is_empty()
+            && likely_best_chain
+                .first()
+                .is_some_and(|f| f.header.prev_block == wallet_tip_hash)
+            && likely_best_chain.last().is_some_and(|l| {
+                nodes[0].header.prev_block == l.hash
+                    && Some(nodes[0].header.height) == l.header.height.checked_add(1)
+            });
+
+        let val_res = if extends_likely {
+            let start_idx = likely_best_chain.len();
+            likely_best_chain.extend(nodes.iter().cloned());
+            let r = self
+                .wallet
+                .validate_header_chain_difficulties(likely_best_chain, start_idx);
+            if r.is_err() {
+                likely_best_chain.truncate(start_idx);
+            }
+            r
+        } else {
+            // ADR-0014 S1/S3: construct full sidechain under sidechain lock,
+            // then run difficulty validation OUTSIDE the lock starting from
+            // `start_idx` so already-validated pending batches are not
+            // re-validated.
+            let (full, start_idx) = {
+                let sc = self
+                    .sidechains
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let full = sc.full_side_chain(&nodes)?;
+                let start_idx = full.len().saturating_sub(nodes.len());
+                (full, start_idx)
+            };
+            self.wallet
+                .validate_header_chain_difficulties(&full, start_idx)
         };
 
-        if let Err(vf) = self
-            .wallet
-            .validate_header_chain_difficulties(&full, start_idx)
-        {
+        if let Err(vf) = val_res {
             if !ctx.is_done() {
                 if let Some(l) = &self.log {
                     l.warn(&format!(
@@ -2580,19 +2641,40 @@ impl Syncer {
         }
 
         if inv_gen.load(Ordering::Acquire) != batch_gen {
+            if extends_likely {
+                likely_best_chain.truncate(likely_best_chain.len().saturating_sub(nodes.len()));
+            }
             return Ok(None);
         }
 
-        // Batch all 2,000 `block_in_main_chain` checks into ONE `redb` read
-        // transaction OUTSIDE `self.sidechains.lock()`.
-        let node_hashes: Vec<Hash> = nodes.iter().map(|n| n.hash).collect();
-        let in_main_flags = self.wallet.blocks_in_main_chain(&node_hashes)?;
+        // Fast-path: during steady initial sync (generation 0), headers strictly
+        // above the current main-chain tip cannot already be in the main chain,
+        // avoiding 2,000 random-hash `BlockByHash` B-tree lookups per batch.
+        let skip_main_chain_probe = batch_gen == 0
+            && nodes.first().is_some_and(|first| {
+                i64::from(first.header.height) > i64::from(self.wallet.main_chain_tip().1)
+            });
+        let in_main_flags = if skip_main_chain_probe {
+            vec![false; nodes.len()]
+        } else {
+            // Batch all `block_in_main_chain` checks into ONE `redb` read
+            // transaction OUTSIDE `self.sidechains.lock()`.
+            let node_hashes: Vec<Hash> = nodes.iter().map(|n| n.hash).collect();
+            self.wallet.blocks_in_main_chain(&node_hashes)?
+        };
 
         if inv_gen.load(Ordering::Acquire) != batch_gen {
+            if extends_likely {
+                likely_best_chain.truncate(likely_best_chain.len().saturating_sub(nodes.len()));
+            }
             return Ok(None);
         }
 
-        let (added, best_chain) = {
+        let first_prev = nodes.first().map(|n| n.header.prev_block);
+        let last_hash = nodes.last().map(|n| n.hash);
+        let nodes_len = nodes.len();
+
+        let (added, best_chain, already_delta) = {
             let mut sc = self
                 .sidechains
                 .lock()
@@ -2603,22 +2685,43 @@ impl Syncer {
                     added = added.saturating_add(1);
                 }
             }
-            let best = match self.wallet.evaluate_best_chain(&mut sc) {
-                Ok(b) => b,
-                Err(err) => {
-                    drop(sc);
-                    rp.disconnect(Some(err));
-                    return Ok(None);
-                }
-            };
-            (added, best)
+            // Fast-path: if `nodes` cleanly extended the single valid linear
+            // tree already extending `last_sent_tip` with positive PoW work,
+            // we already know the new delta is the exact suffix of the best
+            // chain — skip `evaluate_best_chain`'s O(K) `materialize_chain`.
+            let can_skip_eval = extends_likely
+                && !any_bad_checkpoint
+                && added == nodes_len
+                && last_sent_tip.is_some()
+                && first_prev == last_sent_tip
+                && sc.trees().len() == 1
+                && !sc.trees()[0].root().is_invalid()
+                && sc.trees()[0].tips().len() == 1
+                && last_hash.is_some_and(|lh| sc.trees()[0].tips().contains(&lh));
+            if can_skip_eval {
+                let delta_start = likely_best_chain.len().saturating_sub(nodes_len);
+                let delta = likely_best_chain[delta_start..].to_vec();
+                (added, delta, true)
+            } else {
+                let best = match self.wallet.evaluate_best_chain(&mut sc) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        drop(sc);
+                        rp.disconnect(Some(err));
+                        return Ok(None);
+                    }
+                };
+                (added, best, false)
+            }
         };
 
         if best_chain.is_empty() {
             return Ok(None);
         }
 
-        if let Some(l) = &self.log {
+        if let Some(l) = &self.log
+            && l.is_enabled(LogLevel::Debug)
+        {
             let last_h = best_chain.last().map_or(0, |n| n.header.height);
             l.debug(&format!(
                 "Fetched {added} new header(s) ending at height {last_h} from {}",
@@ -2628,6 +2731,7 @@ impl Syncer {
 
         Ok(Some(HeaderBatchMsg {
             done: false,
+            already_delta,
             generation: batch_gen,
             best_chain,
             rp: Some(Arc::clone(rp)),
@@ -2666,7 +2770,7 @@ impl Syncer {
         let window_k = self.cfg.cfilter_window_k.clamp(1, 64);
         let (job_tx, job_rx) = bounded::<ChunkJob>(window_k.saturating_mul(2));
         let (pending_tx, pending_rx) =
-            bounded::<PendingBatch>(self.cfg.header_pipeline_depth.max(2));
+            bounded::<PendingBatch>(self.cfg.header_pipeline_depth.max(8));
 
         // Spawn sliding-window cfilter workers (`K` concurrent chunk fetches).
         // Limit actual OS threads to `min(window_k, 40)` — each blocks on TCP I/O.
@@ -3013,38 +3117,34 @@ impl Syncer {
                 }
             };
 
-            // Verify every filter's header commitment proof (Spec 14 §4.15.4 step 6).
-            let mut bad_filter = false;
-            for ((_, hash, hdr), fp) in nodes.iter().zip(fps.iter()) {
-                if let Err(err) = cfilter_v2_header_commitment(
-                    net,
-                    hdr,
-                    &fp.filter,
-                    fp.proof_index,
-                    &fp.proof_hashes,
-                ) {
-                    let msg = format!(
-                        "CFilter for block {hash} (height {}) received from {} failed validation: {err}",
-                        hdr.height,
-                        rp.remote_addr()
-                    );
-                    if let Some(l) = &self.log {
-                        l.warn(&msg);
-                    }
-                    rp.disconnect(Some(
-                        Error::from_parts(
-                            Op::from("spv.cfiltersV2FromNodes"),
-                            Kind::Protocol,
-                            Some(AnyError::new(msg)),
-                        )
-                        .into(),
-                    ));
-                    last_failed_peer = Some(rp.id());
-                    bad_filter = true;
-                    break;
+            // Verify every filter's header commitment proof (Spec 14 §4.15.4 step 6)
+            // using 8-way multi-buffer BLAKE-256 hashing over the chunk.
+            let commit_items: Vec<(&BlockHeader, &FilterV2, u32, &[Hash])> = nodes
+                .iter()
+                .zip(fps.iter())
+                .map(|((_, _, hdr), fp)| {
+                    (hdr, &fp.filter, fp.proof_index, fp.proof_hashes.as_slice())
+                })
+                .collect();
+            if let Err((bad_idx, err)) = cfilter_v2_header_commitments_batch(net, &commit_items) {
+                let (_, hash, hdr) = &nodes[bad_idx];
+                let msg = format!(
+                    "CFilter for block {hash} (height {}) received from {} failed validation: {err}",
+                    hdr.height,
+                    rp.remote_addr()
+                );
+                if let Some(l) = &self.log {
+                    l.warn(&msg);
                 }
-            }
-            if bad_filter {
+                rp.disconnect(Some(
+                    Error::from_parts(
+                        Op::from("spv.cfiltersV2FromNodes"),
+                        Kind::Protocol,
+                        Some(AnyError::new(msg)),
+                    )
+                    .into(),
+                ));
+                last_failed_peer = Some(rp.id());
                 continue;
             }
 
@@ -3092,7 +3192,9 @@ impl Syncer {
 
     /// Stage 3: attaches validated header+cfilter batches using ADR-0014 `S3`
     /// relaxed durability (`Store::initial_sync` -> `Wallet::chain_switch_initial_sync`),
-    /// flushing durably when initial sync completes.
+    /// coalescing consecutive pure-extension batches into larger `redb` write
+    /// transactions to cut CoW B-tree write amplification and flushing durably
+    /// when initial sync completes.
     fn stage3_chain_switch(
         &self,
         ctx: &Ctx,
@@ -3100,38 +3202,31 @@ impl Syncer {
         in_rx: Receiver<HeaderBatchMsg>,
         sync_start: Instant,
     ) -> Result<(), AnyError> {
+        // Coalesce already-queued pure-extension batches up to 24,000 blocks per
+        // `redb` write transaction (zero idle wait via `try_recv()` draining)
+        // while enforcing ADR-0003's 98,000-block non-durable crash bound by
+        // block count so durable flushes stay minimal (~10-11 over mainnet).
+        const STAGE3_COALESCE_MAX_BLOCKS: usize = 24_000;
+        const STAGE3_COALESCE_MIN_BATCH: usize = 100;
+        const ADR0003_MAX_NON_DURABLE_BLOCKS: usize = 98_000;
+
         let mut sync_session = self.wallet.store().initial_sync();
+        let mut blocks_since_durable: usize = 0;
 
-        while let Ok(batch) = in_rx.recv() {
-            if let Some(err) = ctx.err() {
-                return Err(err);
-            }
-            if batch.done {
-                sync_session
-                    .finish()
-                    .map_err(|e| AnyError::new(format!("initial sync durable flush: {e}")))?;
-                if inv_gen.load(Ordering::Acquire) != batch.generation {
-                    return Err(AnyError::new(ERR_CFILTER_WATCHDOG_TRIGGERED));
-                }
-                if let Some(l) = &self.log {
-                    let secs = sync_start.elapsed().as_secs();
-                    l.debug(&format!("Initial sync completed in {secs}s"));
-                }
-                return Ok(());
-            }
-            if inv_gen.load(Ordering::Acquire) != batch.generation {
-                continue;
-            }
+        let mut pending_chain: Vec<BlockNode> = Vec::new();
+        let mut pending_gen: u64 = 0;
+        let mut pending_rp: Option<Arc<RemotePeer>> = None;
 
-            let (tip_hash, tip_height) = self.wallet.main_chain_tip();
-            let mut chain = batch.best_chain;
+        let trim_against_tip = |mut chain: Vec<BlockNode>, tip_hash: Hash, tip_height: i32| {
             if let Some(first) = chain.first() {
                 let first_h = i32::try_from(first.header.height).unwrap_or(0);
                 let tip_idx_i32 = tip_height.saturating_sub(first_h);
-                if tip_idx_i32 > 0 {
+                if tip_idx_i32 >= 0 {
                     let tip_idx = usize::try_from(tip_idx_i32).unwrap_or(0);
-                    if tip_idx < chain.len().saturating_sub(1) && chain[tip_idx].hash == tip_hash {
-                        if let Some(l) = &self.log {
+                    if tip_idx < chain.len() && chain[tip_idx].hash == tip_hash {
+                        if let Some(l) = &self.log
+                            && l.is_enabled(LogLevel::Trace)
+                        {
                             l.trace(&format!(
                                 "Updating bestChain to tipIndex {tip_idx} from {first_h} to {}",
                                 chain.last().map_or(0, |n| n.header.height)
@@ -3141,20 +3236,64 @@ impl Syncer {
                     }
                 }
             }
+            chain
+        };
 
-            let switch_res = {
-                let mut sc = self
-                    .sidechains
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                self.wallet
-                    .chain_switch_initial_sync(ctx, &mut sync_session, &mut sc, &chain)
+        let is_coalesce_eligible = |chain: &[BlockNode]| -> bool {
+            chain.iter().all(|n| {
+                n.relevant_txs.is_none() && (n.header.vote_bits & 1) != 0 && n.header.height != 0
+            })
+        };
+
+        let flush_pending = |sync_session: &mut purse_store::InitialSync<'_>,
+                             blocks_since_durable: &mut usize,
+                             pending_chain: &mut Vec<BlockNode>,
+                             pending_rp: &mut Option<Arc<RemotePeer>>| {
+            let chain = std::mem::take(pending_chain);
+            let rp_opt = pending_rp.take();
+            if chain.is_empty() {
+                return;
+            }
+            let force_durable =
+                blocks_since_durable.saturating_add(chain.len()) > ADR0003_MAX_NON_DURABLE_BLOCKS;
+            let switch_res = if force_durable {
+                let mut durable_sync = self
+                    .wallet
+                    .store()
+                    .initial_sync()
+                    .with_interval(1)
+                    .unwrap_or_else(|_| self.wallet.store().initial_sync());
+                let res = self.wallet.chain_switch_initial_sync_locked(
+                    ctx,
+                    &mut durable_sync,
+                    &self.sidechains,
+                    &chain,
+                );
+                let _ = durable_sync.finish();
+                res
+            } else {
+                self.wallet.chain_switch_initial_sync_locked(
+                    ctx,
+                    sync_session,
+                    &self.sidechains,
+                    &chain,
+                )
             };
 
             let prev = match switch_res {
-                Ok(p) => p,
+                Ok(p) => {
+                    if sync_session.pending() == 0 {
+                        *blocks_since_durable = 0;
+                    } else {
+                        *blocks_since_durable = blocks_since_durable.saturating_add(chain.len());
+                    }
+                    p
+                }
                 Err(err) => {
-                    if let Some(rp) = &batch.rp {
+                    if sync_session.pending() == 0 {
+                        *blocks_since_durable = 0;
+                    }
+                    if let Some(rp) = &rp_opt {
                         rp.disconnect(Some(AnyError::new(err.to_string())));
                     }
                     self.sidechains
@@ -3162,12 +3301,12 @@ impl Syncer {
                         .unwrap_or_else(PoisonError::into_inner)
                         .prune_all();
                     inv_gen.fetch_add(1, Ordering::AcqRel);
-                    continue;
+                    return;
                 }
             };
 
             let Some(new_tip) = chain.last() else {
-                continue;
+                return;
             };
             let new_tip_h = i32::try_from(new_tip.header.height).unwrap_or(0);
             let new_tip_time = i64::from(new_tip.header.timestamp);
@@ -3217,8 +3356,175 @@ impl Syncer {
 
             self.set_required_height(new_tip_h);
             self.disconnect_stragglers(new_tip_h, true);
+        };
+
+        loop {
+            let batch = if pending_chain.is_empty() {
+                match in_rx.recv() {
+                    Ok(b) => b,
+                    Err(_) => break,
+                }
+            } else {
+                match in_rx.try_recv() {
+                    Ok(b) => b,
+                    Err(TryRecvError::Empty) => {
+                        if inv_gen.load(Ordering::Acquire) == pending_gen {
+                            flush_pending(
+                                &mut sync_session,
+                                &mut blocks_since_durable,
+                                &mut pending_chain,
+                                &mut pending_rp,
+                            );
+                        } else {
+                            pending_chain.clear();
+                            pending_rp = None;
+                        }
+                        continue;
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        if inv_gen.load(Ordering::Acquire) == pending_gen {
+                            flush_pending(
+                                &mut sync_session,
+                                &mut blocks_since_durable,
+                                &mut pending_chain,
+                                &mut pending_rp,
+                            );
+                        } else {
+                            pending_chain.clear();
+                            pending_rp = None;
+                        }
+                        break;
+                    }
+                }
+            };
+
+            if let Some(err) = ctx.err() {
+                return Err(err);
+            }
+            if batch.done {
+                if inv_gen.load(Ordering::Acquire) == pending_gen {
+                    flush_pending(
+                        &mut sync_session,
+                        &mut blocks_since_durable,
+                        &mut pending_chain,
+                        &mut pending_rp,
+                    );
+                } else {
+                    pending_chain.clear();
+                }
+                sync_session
+                    .finish()
+                    .map_err(|e| AnyError::new(format!("initial sync durable flush: {e}")))?;
+                if inv_gen.load(Ordering::Acquire) != batch.generation {
+                    return Err(AnyError::new(ERR_CFILTER_WATCHDOG_TRIGGERED));
+                }
+                if let Some(l) = &self.log {
+                    let secs = sync_start.elapsed().as_secs();
+                    l.debug(&format!("Initial sync completed in {secs}s"));
+                }
+                return Ok(());
+            }
+            if inv_gen.load(Ordering::Acquire) != batch.generation {
+                if !pending_chain.is_empty() && inv_gen.load(Ordering::Acquire) != pending_gen {
+                    pending_chain.clear();
+                    pending_rp = None;
+                }
+                continue;
+            }
+
+            if !pending_chain.is_empty() {
+                let (pend_hash, pend_h) = {
+                    let last = pending_chain.last().expect("non-empty pending_chain");
+                    (
+                        last.hash,
+                        i32::try_from(last.header.height).unwrap_or(i32::MAX),
+                    )
+                };
+                let trimmed = trim_against_tip(batch.best_chain, pend_hash, pend_h);
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let continues_pending = batch.generation == pending_gen
+                    && trimmed[0].header.prev_block == pend_hash
+                    && Some(trimmed[0].header.height)
+                        == pending_chain
+                            .last()
+                            .and_then(|l| l.header.height.checked_add(1));
+                let eligible = is_coalesce_eligible(&trimmed);
+                if continues_pending && eligible {
+                    let added_len = trimmed.len();
+                    pending_chain.extend(trimmed);
+                    pending_rp = batch.rp;
+                    if pending_chain.len() >= STAGE3_COALESCE_MAX_BLOCKS
+                        || added_len < STAGE3_COALESCE_MIN_BATCH
+                    {
+                        flush_pending(
+                            &mut sync_session,
+                            &mut blocks_since_durable,
+                            &mut pending_chain,
+                            &mut pending_rp,
+                        );
+                    }
+                    continue;
+                }
+                // Reorg, generation switch, or special block (disapproved / tx):
+                // flush buffered pure-extension prefix before processing this batch.
+                flush_pending(
+                    &mut sync_session,
+                    &mut blocks_since_durable,
+                    &mut pending_chain,
+                    &mut pending_rp,
+                );
+                let (tip_hash, tip_height) = self.wallet.main_chain_tip();
+                let chain = trim_against_tip(trimmed, tip_hash, tip_height);
+                if !chain.is_empty() {
+                    pending_chain = chain;
+                    pending_gen = batch.generation;
+                    pending_rp = batch.rp;
+                    flush_pending(
+                        &mut sync_session,
+                        &mut blocks_since_durable,
+                        &mut pending_chain,
+                        &mut pending_rp,
+                    );
+                }
+                continue;
+            }
+
+            let (tip_hash, tip_height) = self.wallet.main_chain_tip();
+            let chain = trim_against_tip(batch.best_chain, tip_hash, tip_height);
+            if chain.is_empty() {
+                continue;
+            }
+            let is_pure_ext = chain[0].header.prev_block == tip_hash
+                && i32::try_from(chain[0].header.height)
+                    .ok()
+                    .is_some_and(|h| tip_height.checked_add(1) == Some(h));
+            let can_buffer = is_pure_ext
+                && is_coalesce_eligible(&chain)
+                && chain.len() >= STAGE3_COALESCE_MIN_BATCH
+                && chain.len() < STAGE3_COALESCE_MAX_BLOCKS;
+            pending_chain = chain;
+            pending_gen = batch.generation;
+            pending_rp = batch.rp;
+            if !can_buffer {
+                flush_pending(
+                    &mut sync_session,
+                    &mut blocks_since_durable,
+                    &mut pending_chain,
+                    &mut pending_rp,
+                );
+            }
         }
 
+        if !pending_chain.is_empty() && inv_gen.load(Ordering::Acquire) == pending_gen {
+            flush_pending(
+                &mut sync_session,
+                &mut blocks_since_durable,
+                &mut pending_chain,
+                &mut pending_rp,
+            );
+        }
         // Flush any pending relaxed batches on early exit.
         let _ = sync_session.finish();
         Ok(())
@@ -4214,6 +4520,7 @@ impl Syncer {
 /// `initialSyncHeaders`.
 struct HeaderBatchMsg {
     done: bool,
+    already_delta: bool,
     generation: u64,
     best_chain: Vec<BlockNode>,
     rp: Option<Arc<RemotePeer>>,
@@ -4223,6 +4530,7 @@ impl HeaderBatchMsg {
     fn done(generation: u64) -> Self {
         Self {
             done: true,
+            already_delta: false,
             generation,
             best_chain: Vec::new(),
             rp: None,
@@ -4245,6 +4553,28 @@ fn record_pipe_err(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .take();
+}
+
+/// Updates `likely_best_chain` and trims `batch.best_chain` to only the suffix
+/// after `last_sent_tip`, moving the already-sent prefix into
+/// `likely_best_chain` so only the newly fetched delta is cloned.
+fn split_new_batch(
+    likely_best_chain: &mut Vec<BlockNode>,
+    batch: &mut HeaderBatchMsg,
+    last_sent_tip: Option<Hash>,
+) -> Option<Hash> {
+    let new_tip = batch.best_chain.last().map(|n| n.hash);
+    if let Some(prev_hash) = last_sent_tip
+        && let Some(idx) = batch.best_chain.iter().rposition(|n| n.hash == prev_hash)
+    {
+        let delta = batch.best_chain.split_off(idx.saturating_add(1));
+        *likely_best_chain = std::mem::take(&mut batch.best_chain);
+        likely_best_chain.extend(delta.iter().cloned());
+        batch.best_chain = delta;
+    } else {
+        *likely_best_chain = batch.best_chain.clone();
+    }
+    new_tip
 }
 
 fn send_with_invalidation(
@@ -4383,7 +4713,13 @@ pub fn spv_sync_loop<F>(
         }
         lp.set_disable_relay_tx(opts.disable_relay_tx);
 
-        let syncer = Syncer::new(Arc::clone(&wallet), lp, opts.sync_log.clone());
+        let mut sync_cfg = SyncerConfig::default();
+        if let Ok(raw) = std::env::var("PURSE_SPV_PEER_CONNS")
+            && let Ok(parsed) = raw.trim().parse::<usize>()
+        {
+            sync_cfg.connections_per_persistent_peer = parsed.clamp(1, 4);
+        }
+        let syncer = Syncer::with_config(Arc::clone(&wallet), lp, opts.sync_log.clone(), sync_cfg);
         if !opts.persistent_peers.is_empty() {
             syncer.set_persistent_peers(opts.persistent_peers.clone());
         }
@@ -4414,6 +4750,49 @@ pub fn spv_sync_loop<F>(
                 }
             }
         }
+    }
+}
+
+/// Returns whether `addr` (`host:port` or `[ipv6]:port`) refers to loopback or
+/// a private/link-local LAN address eligible for up to 4 opt-in `S14`
+/// persistent connections.
+fn is_local_or_private_addr(addr: &str) -> bool {
+    let host = if let Some(rest) = addr.strip_prefix('[') {
+        rest.split_once(']').map_or(addr, |(h, _)| h)
+    } else if let Some((h, _)) = addr.rsplit_once(':') {
+        h
+    } else {
+        addr
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        Ok(IpAddr::V6(v6)) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    }
+}
+
+/// Computes the ADR-0014 `S14` connection count and inter-slot stagger for a
+/// persistent `--spvconnect` peer.
+fn effective_persistent_conns(requested: usize, raddr: &str) -> (usize, Duration) {
+    if requested <= 1 {
+        return (1, Duration::ZERO);
+    }
+    if is_local_or_private_addr(raddr) {
+        (requested.min(4), Duration::from_millis(50))
+    } else {
+        (requested.min(2), Duration::from_secs(5))
     }
 }
 
@@ -4502,5 +4881,32 @@ mod tests {
             "cancelling syncer.done_ctx must cancel wrapped context"
         );
         assert!(!parent2.is_done());
+    }
+
+    #[test]
+    fn s14_persistent_peer_connection_bounds_and_stagger() {
+        assert!(is_local_or_private_addr("127.0.0.1:9108"));
+        assert!(is_local_or_private_addr("[::1]:9108"));
+        assert!(is_local_or_private_addr("localhost:9108"));
+        assert!(is_local_or_private_addr("10.0.0.1:9108"));
+        assert!(is_local_or_private_addr("192.168.1.50:9108"));
+        assert!(is_local_or_private_addr("172.16.5.4:9108"));
+        assert!(is_local_or_private_addr("100.64.0.1:9108"));
+        assert!(is_local_or_private_addr("[fd00::1]:9108"));
+        assert!(!is_local_or_private_addr("203.0.113.10:9108"));
+        assert!(!is_local_or_private_addr("example.com:9108"));
+
+        assert_eq!(
+            effective_persistent_conns(1, "127.0.0.1:9108"),
+            (1, Duration::ZERO)
+        );
+        assert_eq!(
+            effective_persistent_conns(8, "127.0.0.1:9108"),
+            (4, Duration::from_millis(50))
+        );
+        assert_eq!(
+            effective_persistent_conns(4, "203.0.113.10:9108"),
+            (2, Duration::from_secs(5))
+        );
     }
 }

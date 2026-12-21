@@ -17,25 +17,25 @@ repository = "https://github.com/jzbz/dcr-purse"
 # Decred primitives come from dcroxide at one pinned revision (brief, D3).
 # Every dcroxide crate names the same `rev`; move them together.
 [workspace.dependencies]
-dcroxide-addrmgr = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537" }
-dcroxide-base58 = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537" }
-dcroxide-certgen = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537" }
-dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537" }
-dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537" }
-dcroxide-connmgr = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537" }
-dcroxide-crypto = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537" }
-dcroxide-dcrec = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537" }
-dcroxide-dcrjson = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537" }
-dcroxide-gcs = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537", default-features = false }
-dcroxide-gotls = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537" }
-dcroxide-mixing = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537" }
-dcroxide-rpctypes = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537" }
-dcroxide-stake = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537", default-features = false }
-dcroxide-standalone = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537" }
-dcroxide-tlscrypto = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537" }
-dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537" }
-dcroxide-winsvc = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537" }
-dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "d079eda80c419c9b42d5c06f50ed1ff84c15e537" }
+dcroxide-addrmgr = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
+dcroxide-base58 = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
+dcroxide-certgen = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
+dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
+dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
+dcroxide-connmgr = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
+dcroxide-crypto = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
+dcroxide-dcrec = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
+dcroxide-dcrjson = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
+dcroxide-gcs = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e", default-features = false }
+dcroxide-gotls = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
+dcroxide-mixing = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
+dcroxide-rpctypes = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
+dcroxide-stake = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e", default-features = false }
+dcroxide-standalone = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
+dcroxide-tlscrypto = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
+dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
+dcroxide-winsvc = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
+dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
 
 purse-config = { path = "crates/purse-config" }
 purse-ctx = { path = "crates/purse-ctx" }
@@ -82,10 +82,10 @@ rustls = { version = "0.23.46", default-features = false, features = [
 ] }
 rustls-webpki = { version = "0.103.16", default-features = false, features = ["std"] }
 # The wallet store's engine (ADR-0003 Decision item 1): one exact release,
-# moved in step with dcroxide (ADR-0006 rule 5), whose lock resolves 5.0.0 at
+# moved in step with dcroxide (ADR-0006 rule 5), whose lock resolves 5.0.1 at
 # the pinned revision.  `std` is redb's only default feature and is needed
 # for file-backed databases.
-redb = "=5.0.0"
+redb = "=5.0.1"
 
 # ADR-0004 (D5): gRPC/protobuf stack confined to purse-walletrpc and purse-grpc.
 bytes = "1"

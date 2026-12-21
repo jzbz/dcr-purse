@@ -279,7 +279,7 @@ pub use values::{
 pub use wallet::WalletRecord;
 
 /// The redb release the store links (the root manifest pins it exactly).
-pub const REDB_VERSION: &str = "5.0.0";
+pub const REDB_VERSION: &str = "5.0.1";
 
 /// Re-exported for storage backends of fault-injection tests: redb's
 /// backend trait and its error.

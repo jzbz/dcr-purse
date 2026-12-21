@@ -3,7 +3,7 @@
 dcrwallet links tagged releases of dcrd's modules; dcroxide ports dcrd master. This ledger records, per module, what each side carries, how the two differ, who could observe the difference, and how dcr-purse handles it ([ADR-0009](adr/0009-version-skew-against-dcroxide.md), decision D7). It is redone by the change that moves any pin below, from a dcrd clone and the Go module cache (ADR-0009 item 2). The `crates/purse-testutil` test `skew` and the Go test `tools/oracle/internal/deps` hold the header and the dcrwallet column to the pins (item 3).
 
 - dcrwallet: `54b85b336077587eaf20112dc695355ce06fc76e`
-- dcroxide rev: `d079eda80c419c9b42d5c06f50ed1ff84c15e537`
+- dcroxide rev: `ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e`
 - dcroxide's dcrd pin: `fb1f4b708dc40e67070aef3dcc0008c31491e8a3`
 - Reference Go, dcr-purse: `go1.27.4`
 - Reference Go, dcroxide: `go1.27.3`
@@ -145,3 +145,9 @@ Open items for the owner:
 - **Pin:** Root `Cargo.toml`, `fuzz/Cargo.toml`, `tools/mempool-dcroxide/Cargo.toml`, `flake.nix`, and their three lockfiles move from dcroxide `58cc807a` to `d079eda8` (8 commits).
 - **Linked-crate commits in `58cc807a..d079eda8`:** `ddcc8ac` (`dcroxide-mixing` observer strike bookkeeping matching dcrd `mixpool/observer.go`), `2802e91` (dcrd parity pin moved from `46e9df48` to `fb1f4b70`: `dcroxide-wire` rejects empty `MsgMixDCNet` on decode retiring QK-0010, `dcroxide-certgen` adds `Curve::P384`, `dcroxide-blockchain` updates for `tools/mempool-dcroxide`), `205d2a5` (UTXO cache, dbcache flushes, sigcache, and script pre-verification), and `d079eda` (`dcroxide-crypto` 8-lane BLAKE-256 kernel `sum256_array_x8`/`sum256_slices_x8`, `dcroxide-chainhash::hash_slices_x8`, `dcroxide-wire` `BlockHeader::block_hashes_batch` & `MsgTx::tx_hashes_batch`, `dcroxide-secp256k1-vartime` / `dcroxide-dcrec` binary Jacobi `PublicKey::is_valid_compressed`, and `dcroxide-txscript::stdscript::for_each_extracted_addr_hash`).
 - **dcrd pin and reference Go:** `DCRD_COMMIT` moved from `46e9df48109a167c4a1b5e6fafc4a6926498e7c6` to `fb1f4b708dc40e67070aef3dcc0008c31491e8a3`; `GO_VERSION` remains `go1.27.3`. The `blockchain/v5`, `certgen`, `dcrec/secp256k1`, and `wire` rows are updated for `46e9df48..fb1f4b70`.
+
+## 2026-12-21: dcroxide pin moved to `ce2d922`
+
+- **Pin:** Root `Cargo.toml`, `fuzz/Cargo.toml`, `tools/mempool-dcroxide/Cargo.toml`, `flake.nix`, and their three lockfiles move from dcroxide `d079eda8` to `ce2d9229` (1 commit), and `dcr-purse` moves `redb` from `=5.0.0` to `=5.0.1` (`purse_store::REDB_VERSION = "5.0.1"`) in lockstep under ADR-0006 rule 5.
+- **Linked-crate commits in `d079eda8..ce2d9229`:** `ce2d922` (lockfile-only bump of `redb` 5.0.0 → 5.0.1 in dcroxide's `Cargo.lock` and `fuzz/Cargo.lock`; no linked dcroxide crate source changed).
+- **dcrd pin and reference Go:** Unchanged (`DCRD_COMMIT` remains `fb1f4b708dc40e67070aef3dcc0008c31491e8a3`, `GO_VERSION` remains `go1.27.3`), so no skew-table Delta or Observable cell changes.

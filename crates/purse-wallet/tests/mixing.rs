@@ -42,10 +42,12 @@ use purse_snacl::{Limits, OsRandom};
 use purse_store::{Hash32, HeaderBytes};
 use purse_testutil::{hex, oracle_or_skip, serde_json::json, unhex};
 use purse_udb::txstore::{BlockMeta, TxRecord};
+use purse_vsp::base64_std_encode;
+use purse_vsp::mock::{MockResponse, MockVspServer};
 use purse_wallet::{
     Cancel, Config, Ctx, ERR_THROTTLED_MIX_REQUEST, FilterProof, MixMessage, NetworkBackend,
-    PurchaseTicketsRequest, RescanSave, SPLIT_POINTS, Wallet, possible_coinjoin,
-    select_mix_denomination, smallest_mix_change,
+    PurchaseTicketsRequest, RescanSave, SPLIT_POINTS, VspClientConfig, VspPolicy, Wallet,
+    possible_coinjoin, select_mix_denomination, smallest_mix_change,
 };
 use support::{PRIV_PASS, PUB_PASS, basic_config, memory_store};
 
@@ -583,6 +585,7 @@ struct MixFx {
     w: Arc<Wallet>,
     backend: Arc<LoopbackBackend>,
     params: Params,
+    sbits: i64,
     tip: i32,
     prev: Hash,
     nonce: u32,
@@ -642,10 +645,12 @@ impl MixFx {
         let backend = Arc::new(LoopbackBackend::new(reject_duplicate_tx));
         w.set_network_backend(Some(backend.clone()));
         let genesis = params.genesis_hash;
+        let sbits = params.minimum_stake_diff;
         Self {
             w,
             backend,
             params,
+            sbits,
             tip: 0,
             prev: genesis,
             nonce: 0,
@@ -697,7 +702,7 @@ impl MixFx {
             revocations: 0,
             pool_size: 0,
             bits: 0,
-            sbits: self.params.minimum_stake_diff,
+            sbits: self.sbits,
             height: u32::try_from(height).unwrap(),
             size: 0,
             timestamp: 1_700_000_000 + u32::try_from(height).unwrap(),
@@ -1254,4 +1259,437 @@ fn mix_account_skips_op_sstxchange_outputs() {
     // skipped the OP_SSTXCHANGE credit cleanly per OQ5 (a) / Spec 13 Q16.
     fx.w.mix_account(&Ctx::background(), 0, fx.mixed_acct, 0)
         .expect("mix_account must cleanly skip OP_SSTXCHANGE outputs");
+}
+
+// ---------------------------------------------------------------------------
+// 6. Spec 13 §5.8 mixed + VSP UTXO-split guard & small fee UTXO reallocation
+// ---------------------------------------------------------------------------
+
+fn start_mock_vsp_for_mix(params: &Params, key_seed: [u8; 32]) -> MockVspServer {
+    let fee_addr = Address::PubKeyHashEcdsaSecp256k1V0 {
+        net_id: params.pub_key_hash_addr_id,
+        hash: [0xcd; 20],
+    }
+    .encode();
+    MockVspServer::start(key_seed, move |req| match req.path.as_str() {
+        "/api/v3/vspinfo" => MockResponse::ok_signed(
+            json!({"apiversions": [3], "timestamp": 1, "feepercentage": 1.0}).to_string(),
+        ),
+        "/api/v3/feeaddress" => MockResponse::ok_signed(
+            json!({
+                "timestamp": 2,
+                "feeaddress": fee_addr,
+                "feeamount": 50_000,
+                "expiration": 9_999_999_999i64,
+                "request": base64_std_encode(&req.body),
+            })
+            .to_string(),
+        ),
+        "/api/v3/payfee" => MockResponse::ok_signed(
+            json!({"timestamp": 3, "request": base64_std_encode(&req.body)}).to_string(),
+        ),
+        "/api/v3/ticketstatus" => MockResponse::ok_signed(
+            json!({
+                "timestamp": 4,
+                "ticketconfirmed": true,
+                "feetxstatus": "confirmed",
+                "feetxhash": "",
+                "votechoices": {},
+                "tspendpolicy": {},
+                "treasurypolicy": {},
+                "request": base64_std_encode(&req.body),
+            })
+            .to_string(),
+        ),
+        _ => MockResponse::status(404, b""),
+    })
+}
+
+fn new_simnet_mix_fx(seed: &[u8], cfg: Config, reject_duplicate_tx: bool) -> MixFx {
+    let params = simnet_params();
+    let store = Arc::new(memory_store());
+    purse_wallet::create(
+        &store,
+        &params,
+        PUB_PASS,
+        PRIV_PASS,
+        Some(seed),
+        &mut OsRandom,
+        &Limits::DEFAULT,
+    )
+    .expect("create simnet");
+    let w = Wallet::open(
+        Arc::clone(&store),
+        params.clone(),
+        PUB_PASS,
+        cfg,
+        Box::new(OsRandom),
+        Limits::DEFAULT,
+    )
+    .expect("open simnet");
+    w.unlock(PRIV_PASS, None).expect("unlock");
+    let (mixed_acct, split_acct) = store
+        .update(|tx| -> Result<(u32, u32), AnyError> {
+            let m = w.manager();
+            let mixed = m.new_account(tx, b"mixed")?;
+            let split = m.new_account(tx, b"ticketsplit")?;
+            for acct in [0, mixed, split] {
+                m.sync_account_to_addr_index(tx, acct, 15, 0)?;
+            }
+            Ok((mixed, split))
+        })
+        .expect("accounts");
+    drop(w);
+    let w = Arc::new(
+        Wallet::open(
+            store,
+            params.clone(),
+            PUB_PASS,
+            cfg,
+            Box::new(OsRandom),
+            Limits::DEFAULT,
+        )
+        .expect("reopen simnet"),
+    );
+    w.unlock(PRIV_PASS, None).expect("unlock");
+    let backend = Arc::new(LoopbackBackend::new(reject_duplicate_tx));
+    w.set_network_backend(Some(backend.clone()));
+    let genesis = params.genesis_hash;
+    let mut fx = MixFx {
+        w,
+        backend,
+        params,
+        sbits: 200_000_000,
+        tip: 0,
+        prev: genesis,
+        nonce: 0,
+        next_ext: 0,
+        mixed_acct,
+        split_acct,
+    };
+    // Advance past simnet StakeValidationHeight (144) so VSP fee estimates are > 0.
+    for _ in 0..150 {
+        fx.mine_empty_block();
+    }
+    assert_eq!(
+        fx.w.next_stake_difficulty().expect("sdiff"),
+        Amount(200_000_000),
+        "simnet fixture must exercise a 2 DCR stake difficulty"
+    );
+    fx
+}
+
+#[test]
+fn mixed_ticket_purchase_with_vsp_never_authors_unmixed_split_in_mixed_account() {
+    let cfg = Config {
+        mixing_enabled: true,
+        mix_split_limit: 4,
+        relay_fee: Amount(10_000),
+        vsp_max_fee: Amount(20_000_000),
+        ..basic_config()
+    };
+
+    // Case A: Single 5 DCR UTXO in `mixed` (sdiff = 2 DCR).
+    // Must fail with InsufficientBalance per Spec 13 §5.8 item 2, never publish
+    // an unmixed UTXO split tx inside `mixed`, and never leak locked outpoints.
+    {
+        let mut fx = new_simnet_mix_fx(b"mixed-vsp-no-split-single-utxo-01", cfg, false);
+        let _ = fx.fund_mined(fx.mixed_acct, &[500_000_000]);
+        fx.mine_empty_block();
+
+        let (wait_tx, wait_rx) = unbounded();
+        let (tick_tx, tick_rx) = unbounded();
+        fx.w.set_mix_test_hooks(make_fast_hooks(wait_tx, tick_rx));
+        let (run_ctx, run_cancel) = Ctx::background().with_cancel();
+        let w_run = Arc::clone(&fx.w);
+        let run_handle = thread::spawn(move || w_run.run(&run_ctx));
+        warm_mix_client(&wait_rx, &tick_tx);
+
+        let server = start_mock_vsp_for_mix(&fx.params, [0x21; 32]);
+        let client =
+            fx.w.vsp(VspClientConfig {
+                url: server.url(),
+                pub_key: server.pub_key_base64(),
+                policy: VspPolicy {
+                    max_fee: Amount(20_000_000),
+                    change_acct: 0,
+                    fee_acct: fx.mixed_acct,
+                },
+            })
+            .expect("vsp client");
+
+        let mut req = PurchaseTicketsRequest {
+            count: 1,
+            source_account: fx.mixed_acct,
+            voting_account: fx.mixed_acct,
+            change_account: 0,
+            min_conf: 1,
+            mixing: true,
+            mixed_account: fx.mixed_acct,
+            mixed_account_branch: 1,
+            mixed_split_account: fx.mixed_acct,
+            vsp_client: Some(Arc::clone(&client)),
+            ..PurchaseTicketsRequest::default()
+        };
+        let err =
+            fx.w.purchase_tickets(&Ctx::background(), &*fx.backend, &mut req)
+                .expect_err("single UTXO in mixed account with VSP must fail cleanly");
+        run_cancel.cancel();
+        run_handle
+            .join()
+            .expect("run join")
+            .expect("Wallet::run shutdown");
+        assert!(
+            err.is_kind(Kind::InsufficientBalance),
+            "expected Kind::InsufficientBalance, got: {err:?}"
+        );
+        assert!(
+            fx.backend.txs().is_empty(),
+            "Spec 13 §5.8: must NEVER broadcast an unmixed UTXO split tx inside mixed account"
+        );
+        assert!(
+            fx.w.locked_outpoints("*").unwrap().is_empty(),
+            "no outpoints may remain locked after clean failure"
+        );
+        fx.w.stop_vsp_clients();
+    }
+
+    // Case B: Two sub-sdiff mixed outputs [1.50 DCR, 1.50 DCR] (total 3.00 DCR > 2 DCR
+    // sdiff, but reserving either for VSP fee leaves only 1.50 DCR < 2 DCR).
+    {
+        let mut fx = new_simnet_mix_fx(b"mixed-vsp-no-split-two-sub-sdiff2", cfg, false);
+        let _ = fx.fund_mined(fx.mixed_acct, &[150_000_000, 150_000_000]);
+        fx.mine_empty_block();
+
+        let (wait_tx, wait_rx) = unbounded();
+        let (tick_tx, tick_rx) = unbounded();
+        fx.w.set_mix_test_hooks(make_fast_hooks(wait_tx, tick_rx));
+        let (run_ctx, run_cancel) = Ctx::background().with_cancel();
+        let w_run = Arc::clone(&fx.w);
+        let run_handle = thread::spawn(move || w_run.run(&run_ctx));
+        warm_mix_client(&wait_rx, &tick_tx);
+
+        let server = start_mock_vsp_for_mix(&fx.params, [0x22; 32]);
+        let client =
+            fx.w.vsp(VspClientConfig {
+                url: server.url(),
+                pub_key: server.pub_key_base64(),
+                policy: VspPolicy {
+                    max_fee: Amount(20_000_000),
+                    change_acct: 0,
+                    fee_acct: fx.mixed_acct,
+                },
+            })
+            .expect("vsp client");
+
+        let mut req = PurchaseTicketsRequest {
+            count: 1,
+            source_account: fx.mixed_acct,
+            voting_account: fx.mixed_acct,
+            change_account: 0,
+            min_conf: 1,
+            mixing: true,
+            mixed_account: fx.mixed_acct,
+            mixed_account_branch: 1,
+            mixed_split_account: fx.mixed_acct,
+            vsp_client: Some(Arc::clone(&client)),
+            ..PurchaseTicketsRequest::default()
+        };
+        let err =
+            fx.w.purchase_tickets(&Ctx::background(), &*fx.backend, &mut req)
+                .expect_err("two sub-sdiff UTXOs in mixed account with VSP must fail cleanly");
+        run_cancel.cancel();
+        run_handle
+            .join()
+            .expect("run join")
+            .expect("Wallet::run shutdown");
+        assert!(
+            err.is_kind(Kind::InsufficientBalance),
+            "expected Kind::InsufficientBalance, got: {err:?}"
+        );
+        assert!(
+            fx.backend.txs().is_empty(),
+            "must NEVER broadcast an unmixed UTXO split tx inside mixed account"
+        );
+        assert!(
+            fx.w.locked_outpoints("*").unwrap().is_empty(),
+            "no outpoints may remain locked after clean failure"
+        );
+        fx.w.stop_vsp_clients();
+    }
+}
+
+#[test]
+fn mixed_ticket_purchase_with_vsp_sub_sdiff_utxos_succeeds_via_reallocation() {
+    let cfg = Config {
+        mixing_enabled: true,
+        mix_split_limit: 4,
+        account_gap_limit: 10,
+        relay_fee: Amount(10_000),
+        vsp_max_fee: Amount(20_000_000),
+        ..basic_config()
+    };
+    let mut fx = new_simnet_mix_fx(b"mixed-vsp-sub-sdiff-realloc-test!", cfg, true);
+    // Create 4 isolated mixed accounts (peer 0 buys 2 tickets from 4x 1.50 DCR +
+    // 2x 0.10 DCR; peers 1..3 each buy 1 ticket from 2x 1.50 DCR + 1x 0.10 DCR).
+    // Every account's large mixed outputs are strictly below the 2.00 DCR sdiff
+    // (mirroring real StakeShuffle denominations), so every peer must reserve
+    // its 0.10 DCR output(s) for VSP fees and leave the 1.50 DCR outputs for the
+    // CoinShuffle++ split tx — zero unmixed UTXO splits and zero large-output waste.
+    let peer_accounts: Vec<(u32, i64)> = {
+        let mut accts = vec![(fx.mixed_acct, 2i64)];
+        for idx in 1..4u32 {
+            let name = format!("mixed_peer_{idx}");
+            let acct =
+                fx.w.next_account(&Ctx::background(), name.as_bytes())
+                    .expect("create peer mixed account");
+            fx.w.store()
+                .update(|tx| -> Result<(), AnyError> {
+                    fx.w.manager().sync_account_to_addr_index(tx, acct, 15, 0)?;
+                    Ok(())
+                })
+                .expect("sync peer account addresses");
+            accts.push((acct, 1i64));
+        }
+        accts
+    };
+    let mut small_fee_outpoints: HashSet<(Hash, u32)> = HashSet::new();
+    let p0_hash = fx.fund_mined(
+        peer_accounts[0].0,
+        &[
+            150_000_000,
+            150_000_000,
+            150_000_000,
+            150_000_000,
+            10_000_000,
+            10_000_000,
+        ],
+    );
+    small_fee_outpoints.insert((p0_hash, 4));
+    small_fee_outpoints.insert((p0_hash, 5));
+    for &(acct, _) in &peer_accounts[1..] {
+        let h = fx.fund_mined(acct, &[150_000_000, 150_000_000, 10_000_000]);
+        small_fee_outpoints.insert((h, 2));
+    }
+    fx.mine_empty_block();
+
+    fx.w.set_mix_trickle_override(Some((Duration::from_millis(5), Duration::from_millis(10))));
+
+    let server = start_mock_vsp_for_mix(&fx.params, [0x23; 32]);
+    let client =
+        fx.w.vsp(VspClientConfig {
+            url: server.url(),
+            pub_key: server.pub_key_base64(),
+            policy: VspPolicy {
+                max_fee: Amount(20_000_000),
+                change_acct: 0,
+                fee_acct: fx.mixed_acct,
+            },
+        })
+        .expect("vsp client");
+    client.set_jitter_override(Some(Duration::from_millis(15)));
+
+    let (wait_tx, wait_rx) = unbounded();
+    let (tick_tx, tick_rx) = unbounded();
+    fx.w.set_mix_test_hooks(make_fast_hooks(wait_tx, tick_rx));
+
+    let (run_ctx, run_cancel) = Ctx::background().with_cancel();
+    let w_run = Arc::clone(&fx.w);
+    let run_handle = thread::spawn(move || w_run.run(&run_ctx));
+    warm_mix_client(&wait_rx, &tick_tx);
+
+    let stop_driver = Arc::new(AtomicBool::new(false));
+    let driver = spawn_epoch_driver(
+        Arc::clone(&fx.w),
+        wait_rx,
+        tick_tx,
+        4,
+        Arc::clone(&stop_driver),
+    );
+
+    let mut handles = Vec::new();
+    for (mixed_acct, count) in peer_accounts {
+        let w = Arc::clone(&fx.w);
+        let nb = Arc::clone(&fx.backend);
+        let vsp = Arc::clone(&client);
+        handles.push(thread::spawn(move || {
+            let (ctx, _cancel) = Ctx::background().with_cancel();
+            let mut req = PurchaseTicketsRequest {
+                count,
+                source_account: mixed_acct,
+                voting_account: mixed_acct,
+                change_account: 0,
+                min_conf: 1,
+                mixing: true,
+                mixed_account: mixed_acct,
+                mixed_account_branch: 1,
+                mixed_split_account: mixed_acct,
+                vsp_client: Some(vsp),
+                ..PurchaseTicketsRequest::default()
+            };
+            (count, w.purchase_tickets(&ctx, &*nb, &mut req))
+        }));
+    }
+
+    let mut ticket_hashes = Vec::new();
+    let mut split_txs = Vec::new();
+    for h in handles {
+        let (expected_count, res) = h.join().expect("purchase thread join");
+        let resp = res.expect("mixed VSP ticket purchase with sub-sdiff UTXOs must succeed");
+        assert_eq!(resp.ticket_hashes.len(), expected_count as usize);
+        if let Some(stx) = resp.split_tx {
+            split_txs.push(stx);
+        }
+        ticket_hashes.extend(resp.ticket_hashes);
+    }
+    assert_eq!(ticket_hashes.len(), 5, "2 + 1 + 1 + 1 = 5 mixed tickets");
+    // None of the 0.10 DCR small outputs may be consumed by the split tx — all
+    // five 0.10 DCR outputs were reserved exclusively for VSP fees while the
+    // 1.50 DCR outputs funded the CoinShuffle++ ticket split.
+    assert!(
+        split_txs[0].tx_in.iter().all(|i| !small_fee_outpoints
+            .contains(&(i.previous_out_point.hash, i.previous_out_point.index))),
+        "split tx must leave all 0.10 DCR outputs for VSP fees"
+    );
+
+    stop_driver.store(true, Ordering::Relaxed);
+    run_cancel.cancel();
+    run_handle
+        .join()
+        .expect("run thread join")
+        .expect("Wallet::run clean shutdown");
+    let _ = driver.join();
+
+    // Wait briefly for VSP fee payments to confirm, then stop VSP client.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if ticket_hashes
+            .iter()
+            .all(|h| fx.w.is_vsp_ticket_confirmed(h).unwrap_or(false))
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        ticket_hashes
+            .iter()
+            .all(|h| fx.w.is_vsp_ticket_confirmed(h).unwrap_or(false)),
+        "all 5 mixed VSP tickets must complete fee payment & confirm"
+    );
+
+    // Unique published transactions on the wallet backend must be strictly 1
+    // CoinShuffle++ split tx + 5 tickets (zero unmixed UTXO-split transactions!).
+    let unique_published: HashMap<Hash, MsgTx> = fx
+        .backend
+        .txs()
+        .into_iter()
+        .map(|t| (t.tx_hash(), t))
+        .collect();
+    assert_eq!(
+        unique_published.len(),
+        6,
+        "expected exactly 1 mixed split tx + 5 tickets (0 unmixed UTXO splits)"
+    );
+    fx.w.stop_vsp_clients();
 }

@@ -120,6 +120,10 @@ impl HeldOutpoints<'_> {
     pub(crate) fn set(&self) -> &HashSet<(Hash, u32)> {
         &self.set
     }
+
+    pub(crate) fn set_mut(&mut self) -> &mut HashSet<(Hash, u32)> {
+        &mut self.set
+    }
 }
 
 impl std::fmt::Debug for HeldOutpoints<'_> {

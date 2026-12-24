@@ -22,7 +22,8 @@ use purse_mixclient::CoinJoin;
 use purse_snacl::RandomSource;
 use purse_txrules::poolfees::stake_pool_ticket_fee;
 use purse_txrules::txsizes::{
-    P2PKH_PK_SCRIPT_SIZE, REDEEM_P2PKH_INPUT_SIZE, estimate_serialize_size,
+    P2PKH_PK_SCRIPT_SIZE, REDEEM_P2PKH_INPUT_SIZE, REDEEM_P2PKH_SIG_SCRIPT_SIZE,
+    estimate_serialize_size, estimate_serialize_size_from_script_sizes,
 };
 use purse_udb::addrmgr::INTERNAL_BRANCH;
 use purse_udb::txstore::TxRecord;
@@ -274,6 +275,160 @@ fn sum_inputs(inputs: &[Input]) -> i64 {
         .fold(0i64, i64::wrapping_add)
 }
 
+/// Attempts to partition `all_inputs` into `k` disjoint smallest-first VSP fee
+/// sets (`1 <= k <= target_count`) while leaving enough value in the remaining
+/// inputs to fund `k` ticket split outputs plus the split transaction's mining
+/// fee. Prevents random VSP fee output selection from locking a large UTXO and
+/// spuriously triggering [`ERR_VSP_FEE_REQUIRES_UTXO_SPLIT`] when smaller
+/// eligible UTXOs can cover the VSP fee.
+fn reallocate_small_vsp_fee_credits(
+    all_inputs: &[Input],
+    target_count: i64,
+    fee: Amount,
+    needed_per_ticket: Amount,
+    relay_fee: Amount,
+) -> Option<(i64, Vec<Vec<Input>>)> {
+    let max_k = target_count.min(all_inputs.len().saturating_sub(1) as i64);
+    if max_k < 1 {
+        return None;
+    }
+
+    let mut sorted = all_inputs.to_vec();
+    sorted.sort_by_key(|inp| inp.prev_out.value);
+
+    let single_fee_size = estimate_serialize_size_from_script_sizes(
+        &[REDEEM_P2PKH_SIG_SCRIPT_SIZE],
+        &[P2PKH_PK_SCRIPT_SIZE],
+        0,
+    );
+    let single_fee_target = fee
+        .0
+        .saturating_add(purse_txrules::fee_for_serialize_size(relay_fee, single_fee_size).0);
+
+    for k in (1..=max_k).rev() {
+        let k_usize = usize::try_from(k).ok()?;
+        let mut used = vec![false; sorted.len()];
+        let mut used_count = 0usize;
+        let mut fee_sets: Vec<Vec<Input>> = Vec::with_capacity(k_usize);
+        let mut ok = true;
+
+        let marginal_in_fee =
+            purse_txrules::fee_for_serialize_size(relay_fee, REDEEM_P2PKH_SIG_SCRIPT_SIZE + 40).0;
+
+        for _ in 0..k_usize {
+            // Candidate A: smallest single unused input covering VSP fee + 1-in/1-out mining fee.
+            let single_cand = sorted
+                .iter()
+                .enumerate()
+                .find(|&(i, inp)| !used[i] && inp.prev_out.value >= single_fee_target)
+                .map(|(i, inp)| (i, inp.prev_out.value));
+
+            // Candidate B: combine largest unused sub-threshold inputs (each worth more
+            // than its own marginal input fee) so small UTXOs like [0.03, 0.03] win
+            // over locking a large mixed denomination like 171.80 DCR.
+            let mut combo_indices: Vec<usize> = Vec::new();
+            let mut combo_sum: i64 = 0;
+            let mut combo_ok = false;
+            for (i, inp) in sorted.iter().enumerate().rev() {
+                if used[i]
+                    || inp.prev_out.value >= single_fee_target
+                    || inp.prev_out.value <= marginal_in_fee
+                {
+                    continue;
+                }
+                if used_count
+                    .saturating_add(combo_indices.len())
+                    .saturating_add(1)
+                    >= sorted.len()
+                {
+                    break;
+                }
+                combo_indices.push(i);
+                combo_sum = combo_sum.saturating_add(inp.prev_out.value);
+
+                let in_sizes = vec![REDEEM_P2PKH_SIG_SCRIPT_SIZE; combo_indices.len()];
+                let est = estimate_serialize_size_from_script_sizes(
+                    &in_sizes,
+                    &[P2PKH_PK_SCRIPT_SIZE],
+                    0,
+                );
+                let target = fee
+                    .0
+                    .saturating_add(purse_txrules::fee_for_serialize_size(relay_fee, est).0);
+                if combo_sum >= target {
+                    combo_ok = true;
+                    break;
+                }
+            }
+
+            match (single_cand, combo_ok) {
+                (Some((pos, single_val)), true) if single_val <= combo_sum => {
+                    if used_count.saturating_add(1) >= sorted.len() {
+                        ok = false;
+                        break;
+                    }
+                    used[pos] = true;
+                    used_count = used_count.saturating_add(1);
+                    fee_sets.push(vec![sorted[pos].clone()]);
+                }
+                (_, true) => {
+                    let mut set = Vec::with_capacity(combo_indices.len());
+                    for idx in combo_indices {
+                        used[idx] = true;
+                        used_count = used_count.saturating_add(1);
+                        set.push(sorted[idx].clone());
+                    }
+                    fee_sets.push(set);
+                }
+                (Some((pos, _)), false) => {
+                    if used_count.saturating_add(1) >= sorted.len() {
+                        ok = false;
+                        break;
+                    }
+                    used[pos] = true;
+                    used_count = used_count.saturating_add(1);
+                    fee_sets.push(vec![sorted[pos].clone()]);
+                }
+                (None, false) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
+        if !ok {
+            continue;
+        }
+
+        let mut rem_count = 0usize;
+        let mut rem_sum: i64 = 0;
+        for (i, inp) in sorted.iter().enumerate() {
+            if !used[i] {
+                rem_count = rem_count.saturating_add(1);
+                rem_sum = rem_sum.saturating_add(inp.prev_out.value);
+            }
+        }
+        if rem_count == 0 {
+            continue;
+        }
+
+        let split_in_sizes = vec![REDEEM_P2PKH_SIG_SCRIPT_SIZE; rem_count];
+        let split_out_sizes = vec![P2PKH_PK_SCRIPT_SIZE; k_usize];
+        let split_est =
+            estimate_serialize_size_from_script_sizes(&split_in_sizes, &split_out_sizes, 0);
+        let split_fee = purse_txrules::fee_for_serialize_size(relay_fee, split_est);
+        let needed_total = needed_per_ticket
+            .0
+            .saturating_mul(k)
+            .saturating_add(split_fee.0);
+        if rem_sum >= needed_total {
+            return Some((k, fee_sets));
+        }
+    }
+
+    None
+}
+
 impl Wallet {
     /// Go's `(*Wallet).PurchaseTickets` (`wallet/wallet.go:1585-1701`, spec 11
     /// §5.2 & §5.3): purchases `req.count` tickets (with optional VSP fee
@@ -328,6 +483,15 @@ impl Wallet {
         };
         if !is_vsp_fee_requires_utxo_split(&err) || req.dont_sign_tx {
             return (resp, Err(err));
+        }
+        // Spec 13 §5.8 item 2 (`wallet/wallet.go:1603-1606`): never broadcast an
+        // unmixed UTXO-split tx inside `mixed_account` (it breaks mixing privacy
+        // and produces a 0-conf output that mixpools reject as unconfirmed).
+        if req.mixing && req.mixed_account == req.source_account {
+            return (
+                PurchaseTicketsResponse::default(),
+                Err(e!(OP, Kind::InsufficientBalance).into()),
+            );
         }
 
         // Spec 11 §5.2 UTXO-split retry path: create a single UTXO sized for
@@ -526,20 +690,111 @@ impl Wallet {
                 fee_credits.push(vec![extra]);
             }
 
-            let mut ticket_credits: Vec<Vec<Input>> = Vec::new();
-            let mut low_balance = false;
             let target_count = req.count.max(0);
-            for _ in 0..target_count {
-                if req.extra_split_output.is_none() {
+            if req.mixing
+                && req.mixed_account == req.source_account
+                && req.extra_split_output.is_none()
+            {
+                // Mixed-account VSP purchases cannot broadcast unmixed UTXO-split
+                // transactions (Spec 13 §5.8 item 2), and StakeShuffle produces
+                // sub-sdiff denominations alongside smaller mixed outputs. Atomically
+                // reserve smallest-first disjoint VSP fee UTXO sets (randomized within
+                // equal-value denominations) so large mixed outputs stay available for
+                // the ticket split and are not needlessly de-mixed as VSP fee change.
+                let mut held = self.hold_outpoints();
+                let mut unlocked = match self.store().view(|dbtx| -> Result<Vec<Input>, AnyError> {
+                    let mut r = dbtx;
+                    let (_, cur_tip) = self.tx_store().main_chain_tip(&mut r)?;
+                    self.find_eligible_outputs(
+                        &mut r,
+                        &held,
+                        req.source_account,
+                        req.min_conf,
+                        cur_tip,
+                    )
+                }) {
+                    Ok(u) => u,
+                    Err(err) => return (response, Err(err)),
+                };
+                // Fisher-Yates shuffle before stable value sort in
+                // `reallocate_small_vsp_fee_credits` so ties within a
+                // denomination are picked uniformly at random.
+                for i in (1..unlocked.len()).rev() {
+                    let j = match uint64n(rng, i.saturating_add(1) as u64) {
+                        Ok(v) => v as usize,
+                        Err(err) => return (response, Err(err)),
+                    };
+                    unlocked.swap(i, j);
+                }
+                let Some((reallocated_count, reallocated_fee_sets)) =
+                    reallocate_small_vsp_fee_credits(
+                        &unlocked,
+                        target_count,
+                        fee,
+                        needed,
+                        relay_fee,
+                    )
+                else {
+                    return (response, Err(e!(Kind::InsufficientBalance).into()));
+                };
+                for set in &reallocated_fee_sets {
+                    for c in set {
+                        held.set_mut().insert((c.outpoint.hash, c.outpoint.index));
+                    }
+                }
+                drop(held);
+                fee_credits.clear_and_replace(reallocated_fee_sets);
+                req.count = reallocated_count;
+            } else {
+                let mut ticket_credits: Vec<Vec<Input>> = Vec::new();
+                let mut low_balance = false;
+                for _ in 0..target_count {
+                    if req.extra_split_output.is_none() {
+                        match self.reserve_outputs_for_amount(
+                            req.source_account,
+                            fee,
+                            req.min_conf,
+                            rng,
+                        ) {
+                            Ok(inputs) => fee_credits.push(inputs),
+                            Err(err) if err.is_kind(Kind::InsufficientBalance) => {
+                                low_balance = true;
+                                if let Ok(rest) =
+                                    self.reserve_outputs(req.source_account, req.min_conf)
+                                    && !rest.is_empty()
+                                {
+                                    ticket_credits.push(rest);
+                                }
+                                break;
+                            }
+                            Err(err) => {
+                                if let Some(l) = &log {
+                                    l.error(&format!("ReserveOutputsForAmount failed: {err}"));
+                                }
+                                for tc in &ticket_credits {
+                                    for c in tc {
+                                        self.unlock_outpoint(&c.outpoint.hash, c.outpoint.index);
+                                    }
+                                }
+                                return (response, Err(err));
+                            }
+                        }
+                    }
+
                     match self.reserve_outputs_for_amount(
                         req.source_account,
-                        fee,
+                        ticket_price,
                         req.min_conf,
                         rng,
                     ) {
-                        Ok(inputs) => fee_credits.push(inputs),
+                        Ok(inputs) => ticket_credits.push(inputs),
                         Err(err) if err.is_kind(Kind::InsufficientBalance) => {
                             low_balance = true;
+                            if let Ok(rest) = self.reserve_outputs(req.source_account, req.min_conf)
+                                && !rest.is_empty()
+                            {
+                                ticket_credits.push(rest);
+                            }
                             break;
                         }
                         Err(err) => {
@@ -556,97 +811,91 @@ impl Wallet {
                     }
                 }
 
-                match self.reserve_outputs_for_amount(
-                    req.source_account,
-                    ticket_price,
-                    req.min_conf,
-                    rng,
-                ) {
-                    Ok(inputs) => ticket_credits.push(inputs),
-                    Err(err) if err.is_kind(Kind::InsufficientBalance) => {
-                        low_balance = true;
-                        if let Ok(rest) = self.reserve_outputs(req.source_account, req.min_conf)
-                            && !rest.is_empty()
-                        {
-                            ticket_credits.push(rest);
-                        }
-                        break;
-                    }
-                    Err(err) => {
-                        if let Some(l) = &log {
-                            l.error(&format!("ReserveOutputsForAmount failed: {err}"));
-                        }
-                        for tc in &ticket_credits {
-                            for c in tc {
-                                self.unlock_outpoint(&c.outpoint.hash, c.outpoint.index);
-                            }
-                        }
-                        return (response, Err(err));
-                    }
-                }
-            }
-
-            // Unlock ticket credits (they were locked only to separate them from
-            // fee credits during reservation).
-            for tc in &ticket_credits {
-                for c in tc {
-                    self.unlock_outpoint(&c.outpoint.hash, c.outpoint.index);
-                    if let Some(l) = &log {
-                        l.debug(&format!("Unlocked credit for ticket tx: {}", c.outpoint));
-                    }
-                }
-            }
-
-            // Step 7.8: Reallocate under UTXO contention.
-            if low_balance {
-                let mut credits: Vec<Vec<Input>> = Vec::new();
-                for slot in &mut fee_credits.sets {
-                    if let Some(s) = slot.take() {
-                        credits.push(s);
-                    }
-                }
-                credits.extend(ticket_credits);
-                credits.sort_by_key(|c| std::cmp::Reverse(sum_inputs(c)));
-
-                if credits.is_empty() {
-                    return (response, Err(e!(Kind::InsufficientBalance).into()));
-                }
-
-                let max_count = (credits.len().saturating_sub(1)) as i64;
-                req.count = req.count.min(max_count);
-
-                let mut freed_balance: i64 = 0;
-                let mut extra_split = true;
-                while req.count > 1 && !credits.is_empty() {
-                    let top = credits.remove(0);
-                    for c in &top {
+                // Unlock ticket credits (they were locked only to separate them from
+                // fee credits during reservation).
+                for tc in &ticket_credits {
+                    for c in tc {
                         self.unlock_outpoint(&c.outpoint.hash, c.outpoint.index);
+                        if let Some(l) = &log {
+                            l.debug(&format!("Unlocked credit for ticket tx: {}", c.outpoint));
+                        }
                     }
-                    freed_balance = freed_balance.wrapping_add(sum_inputs(&top));
-                    if freed_balance > ticket_price.0.saturating_mul(req.count) {
-                        extra_split = false;
-                        break;
-                    }
-                    req.count = req.count.saturating_sub(1);
                 }
 
-                let mut remaining: i64 = 0;
-                for set in &credits {
-                    for c in set {
-                        self.lock_outpoint(&c.outpoint.hash, c.outpoint.index);
+                // Step 7.8: Reallocate under UTXO contention.
+                if low_balance {
+                    let mut credits: Vec<Vec<Input>> = Vec::new();
+                    for slot in &mut fee_credits.sets {
+                        if let Some(s) = slot.take() {
+                            credits.push(s);
+                        }
                     }
-                    remaining = remaining.wrapping_add(sum_inputs(set));
-                }
-                fee_credits.clear_and_replace(credits);
+                    credits.extend(ticket_credits);
+                    credits.sort_by_key(|c| std::cmp::Reverse(sum_inputs(c)));
 
-                if req.count < 2 && extra_split {
-                    if ticket_price.0 > freed_balance.wrapping_add(remaining) {
+                    if credits.is_empty() {
                         return (response, Err(e!(Kind::InsufficientBalance).into()));
                     }
-                    return (
-                        response,
-                        Err(AnyError::new(ERR_VSP_FEE_REQUIRES_UTXO_SPLIT)),
-                    );
+
+                    let all_inputs: Vec<Input> = credits.iter().flatten().cloned().collect();
+                    let max_count = (credits.len().saturating_sub(1)) as i64;
+                    req.count = req.count.min(max_count);
+
+                    let mut freed_balance: i64 = 0;
+                    let mut extra_split = true;
+                    while req.count > 1 && !credits.is_empty() {
+                        let top = credits.remove(0);
+                        for c in &top {
+                            self.unlock_outpoint(&c.outpoint.hash, c.outpoint.index);
+                        }
+                        freed_balance = freed_balance.wrapping_add(sum_inputs(&top));
+                        if freed_balance > ticket_price.0.saturating_mul(req.count) {
+                            extra_split = false;
+                            break;
+                        }
+                        req.count = req.count.saturating_sub(1);
+                    }
+
+                    let mut remaining: i64 = 0;
+                    for set in &credits {
+                        for c in set {
+                            self.lock_outpoint(&c.outpoint.hash, c.outpoint.index);
+                        }
+                        remaining = remaining.wrapping_add(sum_inputs(set));
+                    }
+                    fee_credits.clear_and_replace(credits);
+
+                    if req.count < 2 && extra_split {
+                        if let Some((reallocated_count, reallocated_fee_sets)) =
+                            reallocate_small_vsp_fee_credits(
+                                &all_inputs,
+                                target_count,
+                                fee,
+                                needed,
+                                relay_fee,
+                            )
+                        {
+                            let prev_sets = std::mem::take(&mut fee_credits.sets);
+                            for set in prev_sets.into_iter().flatten() {
+                                fee_credits.unlock_slice(&set);
+                            }
+                            for set in &reallocated_fee_sets {
+                                for c in set {
+                                    self.lock_outpoint(&c.outpoint.hash, c.outpoint.index);
+                                }
+                            }
+                            fee_credits.clear_and_replace(reallocated_fee_sets);
+                            req.count = reallocated_count;
+                        } else {
+                            if ticket_price.0 > freed_balance.wrapping_add(remaining) {
+                                return (response, Err(e!(Kind::InsufficientBalance).into()));
+                            }
+                            return (
+                                response,
+                                Err(AnyError::new(ERR_VSP_FEE_REQUIRES_UTXO_SPLIT)),
+                            );
+                        }
+                    }
                 }
             }
 
@@ -1081,4 +1330,103 @@ fn is_duplicate_tx_publish_err(err: &AnyError) -> bool {
         || msg.contains("already have transaction")
         || msg.contains("already in block chain")
         || msg.contains("duplicate")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_input(idx: u32, value: i64) -> Input {
+        let mut h = [0u8; 32];
+        h[0] = (idx & 0xff) as u8;
+        h[1] = ((idx >> 8) & 0xff) as u8;
+        Input {
+            outpoint: OutPoint {
+                hash: Hash(h),
+                index: idx,
+                tree: TX_TREE_REGULAR,
+            },
+            prev_out: TxOut {
+                value,
+                version: 0,
+                pk_script: vec![0u8; 25],
+            },
+        }
+    }
+
+    #[test]
+    fn reallocate_small_vsp_fee_credits_handles_mixed_denominations() {
+        let relay_fee = Amount(10_000);
+        let fee = Amount(2_000_000); // 0.02 DCR
+        let sdiff_needed = Amount(22_400_003_000); // ~224 DCR
+
+        // Single UTXO cannot provide both split input and separate VSP fee input.
+        let single = vec![mk_input(0, 30_000_000_000)];
+        assert!(
+            reallocate_small_vsp_fee_credits(&single, 1, fee, sdiff_needed, relay_fee).is_none()
+        );
+
+        // Two sub-sdiff mixed outputs [171.80, 171.80]: reserving either leaves < 224 DCR.
+        let two_sub_sdiff = vec![mk_input(0, 17_179_869_184), mk_input(1, 17_179_869_184)];
+        assert!(
+            reallocate_small_vsp_fee_credits(&two_sub_sdiff, 1, fee, sdiff_needed, relay_fee)
+                .is_none()
+        );
+
+        // Adding a smaller mixed denomination (0.67 DCR) allocates it as the fee set,
+        // leaving both 171.80 DCR outputs for the ticket split.
+        let with_small = vec![
+            mk_input(0, 17_179_869_184),
+            mk_input(1, 17_179_869_184),
+            mk_input(2, 67_108_864),
+        ];
+        let (count, sets) =
+            reallocate_small_vsp_fee_credits(&with_small, 1, fee, sdiff_needed, relay_fee)
+                .expect("should reallocate small fee UTXO");
+        assert_eq!(count, 1);
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].len(), 1);
+        assert_eq!(sets[0][0].prev_out.value, 67_108_864);
+
+        // Two sub-fee UTXOs [0.03, 0.03] must combine for a 0.05 DCR VSP fee rather
+        // than locking a 171.80 DCR output and failing.
+        let combine_small = vec![
+            mk_input(0, 3_000_000),
+            mk_input(1, 3_000_000),
+            mk_input(2, 17_179_869_184),
+            mk_input(3, 17_179_869_184),
+        ];
+        let (count, sets) = reallocate_small_vsp_fee_credits(
+            &combine_small,
+            1,
+            Amount(5_000_000),
+            sdiff_needed,
+            relay_fee,
+        )
+        .expect("sub-fee UTXOs must combine instead of locking 171.80 DCR");
+        assert_eq!(count, 1);
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].len(), 2);
+        assert_eq!(sum_inputs(&sets[0]), 6_000_000);
+
+        // Multi-ticket request scales cleanly from target=3 down to k=2 when only
+        // 2 small fee UTXOs and 4 large outputs exist.
+        let multi = vec![
+            mk_input(0, 67_108_864),
+            mk_input(1, 67_108_864),
+            mk_input(2, 17_179_869_184),
+            mk_input(3, 17_179_869_184),
+            mk_input(4, 17_179_869_184),
+            mk_input(5, 17_179_869_184),
+        ];
+        let (count, sets) =
+            reallocate_small_vsp_fee_credits(&multi, 3, fee, sdiff_needed, relay_fee)
+                .expect("should scale target 3 down to 2 feasible mixed VSP tickets");
+        assert_eq!(count, 2);
+        assert_eq!(sets.len(), 2);
+        assert!(
+            sets.iter()
+                .all(|s| s.len() == 1 && s[0].prev_out.value == 67_108_864)
+        );
+    }
 }

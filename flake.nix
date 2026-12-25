@@ -29,7 +29,7 @@
           cargoLock = {
             lockFile = ./Cargo.lock;
             outputHashes = {
-              "dcroxide-addrmgr-0.1.0" = "sha256-Xbqa4oWWa5PtRx1/gzwQ8nJYPAdJruYQBOF6s7QeOOU=";
+              "dcroxide-addrmgr-0.1.0" = "sha256-4uhschDybuv/m/2Tq6FYlIL0/3TbYLGi6Ju2HV8oBIM=";
             };
           };
 

@@ -3,7 +3,7 @@
 dcrwallet links tagged releases of dcrd's modules; dcroxide ports dcrd master. This ledger records, per module, what each side carries, how the two differ, who could observe the difference, and how dcr-purse handles it ([ADR-0009](adr/0009-version-skew-against-dcroxide.md), decision D7). It is redone by the change that moves any pin below, from a dcrd clone and the Go module cache (ADR-0009 item 2). The `crates/purse-testutil` test `skew` and the Go test `tools/oracle/internal/deps` hold the header and the dcrwallet column to the pins (item 3).
 
 - dcrwallet: `54b85b336077587eaf20112dc695355ce06fc76e`
-- dcroxide rev: `41d587f52b78d328bf022901171355363a97e9fe`
+- dcroxide rev: `0fe944ac0683fd256129150b05d6f42e99be428a`
 - dcroxide's dcrd pin: `fb1f4b708dc40e67070aef3dcc0008c31491e8a3`
 - Reference Go, dcr-purse: `go1.27.4`
 - Reference Go, dcroxide: `go1.27.3`
@@ -156,4 +156,10 @@ Open items for the owner:
 
 - **Pin:** Root `Cargo.toml`, `fuzz/Cargo.toml`, `tools/mempool-dcroxide/Cargo.toml`, `flake.nix`, and their three lockfiles move from dcroxide `ce2d9229` to `41d587f5` (1 commit).
 - **Linked-crate commits in `ce2d9229..41d587f5`:** `41d587f` (`dcroxide-txscript::sigcache` moves `draw_key` per shard in `ValidSigs` so shards evict independently instead of in lockstep).
+- **dcrd pin and reference Go:** Unchanged (`DCRD_COMMIT` remains `fb1f4b708dc40e67070aef3dcc0008c31491e8a3`, `GO_VERSION` remains `go1.27.3`), so no skew-table Delta or Observable cell changes.
+
+## 2026-12-25: dcroxide pin moved to `0fe944a`
+
+- **Pin:** Root `Cargo.toml`, `fuzz/Cargo.toml`, `tools/mempool-dcroxide/Cargo.toml`, `flake.nix`, and their three lockfiles move from dcroxide `41d587f5` to `0fe944ac` (1 commit).
+- **Linked-crate commits in `41d587f5..0fe944ac`:** `0fe944a` (hardens `dcroxide-mixing` PR amount validation, `sessions_by_tx_hash` cleanup, and `dcnet::add_vectors` bounds; hardens `dcroxide-connmgr` rate-limiter overflow/pre-epoch handling, `dcroxide-gotls` secret/cert file creation and CA caching, and `dcroxide-stake`/`dcroxide-blockchain`/`dcroxide-mempool` DB error propagation; optimizes `dcroxide-crypto`, `dcroxide-gcs` SipHash-2-4 streaming, and `dcroxide-txscript` `OP_CHECKMULTISIG`/sighash caching).
 - **dcrd pin and reference Go:** Unchanged (`DCRD_COMMIT` remains `fb1f4b708dc40e67070aef3dcc0008c31491e8a3`, `GO_VERSION` remains `go1.27.3`), so no skew-table Delta or Observable cell changes.

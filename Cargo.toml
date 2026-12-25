@@ -17,25 +17,25 @@ repository = "https://github.com/jzbz/dcr-purse"
 # Decred primitives come from dcroxide at one pinned revision (brief, D3).
 # Every dcroxide crate names the same `rev`; move them together.
 [workspace.dependencies]
-dcroxide-addrmgr = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
-dcroxide-base58 = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
-dcroxide-certgen = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
-dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
-dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
-dcroxide-connmgr = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
-dcroxide-crypto = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
-dcroxide-dcrec = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
-dcroxide-dcrjson = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
-dcroxide-gcs = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe", default-features = false }
-dcroxide-gotls = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
-dcroxide-mixing = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
-dcroxide-rpctypes = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
-dcroxide-stake = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe", default-features = false }
-dcroxide-standalone = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
-dcroxide-tlscrypto = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
-dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
-dcroxide-winsvc = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
-dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
+dcroxide-addrmgr = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
+dcroxide-base58 = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
+dcroxide-certgen = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
+dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
+dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
+dcroxide-connmgr = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
+dcroxide-crypto = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
+dcroxide-dcrec = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
+dcroxide-dcrjson = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
+dcroxide-gcs = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a", default-features = false }
+dcroxide-gotls = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
+dcroxide-mixing = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
+dcroxide-rpctypes = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
+dcroxide-stake = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a", default-features = false }
+dcroxide-standalone = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
+dcroxide-tlscrypto = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
+dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
+dcroxide-winsvc = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
+dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
 
 purse-config = { path = "crates/purse-config" }
 purse-ctx = { path = "crates/purse-ctx" }

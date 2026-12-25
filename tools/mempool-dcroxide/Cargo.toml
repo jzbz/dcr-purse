@@ -15,14 +15,14 @@ license = "ISC"
 [workspace]
 
 [dependencies]
-dcroxide-blockchain = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
-dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
-dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
-dcroxide-mempool = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
-dcroxide-stake = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e", default-features = false }
-dcroxide-standalone = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
-dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
-dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
+dcroxide-blockchain = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
+dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
+dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
+dcroxide-mempool = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
+dcroxide-stake = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe", default-features = false }
+dcroxide-standalone = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
+dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
+dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
 serde_json = "1"
 sha2 = { version = "0.11", default-features = false }
 

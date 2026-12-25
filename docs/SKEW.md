@@ -3,7 +3,7 @@
 dcrwallet links tagged releases of dcrd's modules; dcroxide ports dcrd master. This ledger records, per module, what each side carries, how the two differ, who could observe the difference, and how dcr-purse handles it ([ADR-0009](adr/0009-version-skew-against-dcroxide.md), decision D7). It is redone by the change that moves any pin below, from a dcrd clone and the Go module cache (ADR-0009 item 2). The `crates/purse-testutil` test `skew` and the Go test `tools/oracle/internal/deps` hold the header and the dcrwallet column to the pins (item 3).
 
 - dcrwallet: `54b85b336077587eaf20112dc695355ce06fc76e`
-- dcroxide rev: `ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e`
+- dcroxide rev: `41d587f52b78d328bf022901171355363a97e9fe`
 - dcroxide's dcrd pin: `fb1f4b708dc40e67070aef3dcc0008c31491e8a3`
 - Reference Go, dcr-purse: `go1.27.4`
 - Reference Go, dcroxide: `go1.27.3`
@@ -150,4 +150,10 @@ Open items for the owner:
 
 - **Pin:** Root `Cargo.toml`, `fuzz/Cargo.toml`, `tools/mempool-dcroxide/Cargo.toml`, `flake.nix`, and their three lockfiles move from dcroxide `d079eda8` to `ce2d9229` (1 commit), and `dcr-purse` moves `redb` from `=5.0.0` to `=5.0.1` (`purse_store::REDB_VERSION = "5.0.1"`) in lockstep under ADR-0006 rule 5.
 - **Linked-crate commits in `d079eda8..ce2d9229`:** `ce2d922` (lockfile-only bump of `redb` 5.0.0 → 5.0.1 in dcroxide's `Cargo.lock` and `fuzz/Cargo.lock`; no linked dcroxide crate source changed).
+- **dcrd pin and reference Go:** Unchanged (`DCRD_COMMIT` remains `fb1f4b708dc40e67070aef3dcc0008c31491e8a3`, `GO_VERSION` remains `go1.27.3`), so no skew-table Delta or Observable cell changes.
+
+## 2026-12-25: dcroxide pin moved to `41d587f`
+
+- **Pin:** Root `Cargo.toml`, `fuzz/Cargo.toml`, `tools/mempool-dcroxide/Cargo.toml`, `flake.nix`, and their three lockfiles move from dcroxide `ce2d9229` to `41d587f5` (1 commit).
+- **Linked-crate commits in `ce2d9229..41d587f5`:** `41d587f` (`dcroxide-txscript::sigcache` moves `draw_key` per shard in `ValidSigs` so shards evict independently instead of in lockstep).
 - **dcrd pin and reference Go:** Unchanged (`DCRD_COMMIT` remains `fb1f4b708dc40e67070aef3dcc0008c31491e8a3`, `GO_VERSION` remains `go1.27.3`), so no skew-table Delta or Observable cell changes.

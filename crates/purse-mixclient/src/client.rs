@@ -34,7 +34,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::blame::{
     BlameOutcome, BlamePeerSnapshot, BlamedIdentities, TimeoutStage, has_sr_mix_dimensions,
-    hex_bytes, log_session_debug, log_session_error, verify_revealed_secrets,
+    hex_bytes, log_session_debug, log_session_error, log_session_info, log_session_warn,
+    verify_revealed_secrets,
 };
 use crate::coinjoin::{
     CoinJoin, CoinJoinError, CoinJoinSigner, MSIZE, const_time_slot_search, secrets_commitment,
@@ -85,6 +86,14 @@ pub enum ClientError {
         /// Peer identity public key.
         identity: [u8; 33],
     },
+    /// Submitted pair request was excluded by the mixpool observer after
+    /// repeated session timeouts on one or more of its UTXOs.
+    ExcludedPR {
+        /// Pair request hash.
+        pr_hash: Hash,
+        /// Peer identity public key.
+        identity: [u8; 33],
+    },
     /// Context was canceled.
     Canceled,
     /// Local peer was removed during blame assignment (test-only disruption
@@ -108,6 +117,13 @@ impl fmt::Display for ClientError {
                 write!(
                     f,
                     "mixing pair request {pr_hash} by {} expired",
+                    hex_bytes(identity)
+                )
+            }
+            Self::ExcludedPR { pr_hash, identity } => {
+                write!(
+                    f,
+                    "mixing pair request {pr_hash} by {} excluded due to repeated session timeouts",
                     hex_bytes(identity)
                 )
             }
@@ -941,7 +957,18 @@ impl<W: MixWallet> Client<W> {
                     Ok(r) => r,
                     Err(_) => Err(ClientError::Stopping),
                 },
-                recv(done_rx) -> _ => Err(ClientError::Canceled),
+                recv(done_rx) -> _ => {
+                    let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !st.active_local_peers.contains_key(&id)
+                        && let Some(pending) = st.pending_pairings.get_mut(&pairing_id)
+                    {
+                        pending.local_peers.remove(&id);
+                        if pending.local_peers.is_empty() {
+                            st.pending_pairings.remove(&pairing_id);
+                        }
+                    }
+                    Err(ClientError::Canceled)
+                }
             }
         } else {
             res_rx.recv().unwrap_or(Err(ClientError::Stopping))
@@ -991,31 +1018,13 @@ impl<W: MixWallet> Client<W> {
         if hooks.test_tick.is_some() {
             return Ok(());
         }
-        let epoch = self.effective_epoch();
-        let epoch_secs = epoch.as_secs().max(1);
-        let now_sys = SystemTime::now();
-        let now_unix = now_sys
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let next_epoch_unix =
-            go_truncate_unix_secs(now_unix, epoch_secs).saturating_add(epoch_secs);
-        let epoch_sys = add_sys(UNIX_EPOCH, Duration::from_secs(next_epoch_unix));
-        let send_before_offset = self.stage_timeout.saturating_add(self.max_jitter);
-        let mut send_before = epoch_sys
-            .checked_sub(send_before_offset)
-            .unwrap_or(UNIX_EPOCH);
-        let send_after = add_sys(epoch_sys, self.stage_timeout);
-
-        let mut wait = Duration::ZERO;
-        if now_sys >= send_before {
-            wait = send_after.duration_since(now_sys).unwrap_or(Duration::ZERO);
-            send_before = add_sys(send_before, epoch);
-        }
-        let span = send_before
-            .duration_since(now_sys)
-            .unwrap_or(Duration::ZERO);
-        wait = wait
+        let (base_wait, span) = compute_pr_delay_window(
+            SystemTime::now(),
+            self.effective_epoch(),
+            self.stage_timeout,
+            self.max_jitter,
+        );
+        let wait = base_wait
             .saturating_add(p.msg_jitter(hooks.zero_jitter))
             .saturating_add(random_duration(span));
 
@@ -1112,7 +1121,7 @@ impl<W: MixWallet> Client<W> {
         for (pairing, group) in by_pairing {
             let kes = mp.receive_kes_by_pairing(&pairing, prev_epoch);
             if (kes.len() as u32) < MIN_PEERS {
-                return;
+                continue;
             }
             mp.remove_unresponsive_during_epoch(&group, prev_epoch);
         }
@@ -1194,24 +1203,74 @@ impl<W: MixWallet> Client<W> {
 
                 let pairing_keys: Vec<Vec<u8>> = st.pending_pairings.keys().cloned().collect();
                 for pairing_key in pairing_keys {
-                    let Some(pending) = st.pending_pairings.get(&pairing_key) else {
+                    let Some(pending_pairing) = st
+                        .pending_pairings
+                        .get(&pairing_key)
+                        .map(|p| p.pairing.clone())
+                    else {
                         continue;
                     };
-                    let mut prs = mp.compatible_prs(&pending.pairing);
-                    prs = mp.exclude_prs(&prs);
-
+                    let compatible = mp.compatible_prs(&pending_pairing);
+                    let compatible_ids: HashSet<[u8; 33]> =
+                        compatible.iter().map(|p| p.identity).collect();
+                    let mut prs = mp.exclude_prs(&compatible);
                     let prs_ids: HashSet<[u8; 33]> = prs.iter().map(|p| p.identity).collect();
+
+                    let mut canceled_ids = Vec::new();
+                    let mut excluded_ids = Vec::new();
                     let mut candidates: Vec<([u8; 33], Peer)> = Vec::new();
-                    for (&id, peer) in &pending.local_peers {
-                        if prs_ids.contains(&id) && !st.active_local_peers.contains_key(&id) {
-                            let must_regen = peer.secrets_revealed.load(Ordering::Acquire);
-                            let mut cloned = peer.clone_local(must_regen);
-                            if must_regen && let Err(e) = cloned.gen_dicemix_keys() {
-                                cloned.send_res(Err(e));
+                    if let Some(pending) = st.pending_pairings.get(&pairing_key) {
+                        for (&id, peer) in &pending.local_peers {
+                            if st.active_local_peers.contains_key(&id) {
                                 continue;
                             }
-                            candidates.push((id, cloned));
+                            if peer.is_remote_or_canceled() {
+                                canceled_ids.push(id);
+                                continue;
+                            }
+                            if prs_ids.contains(&id) {
+                                let must_regen = peer.secrets_revealed.load(Ordering::Acquire);
+                                let mut cloned = peer.clone_local(must_regen);
+                                if must_regen && let Err(e) = cloned.gen_dicemix_keys() {
+                                    cloned.send_res(Err(e));
+                                    continue;
+                                }
+                                candidates.push((id, cloned));
+                            } else if compatible_ids.contains(&id)
+                                && let Ok(pr_hash) = peer.pr.mix_hash()
+                            {
+                                excluded_ids.push((id, pr_hash));
+                            }
                         }
+                    }
+
+                    if (!canceled_ids.is_empty() || !excluded_ids.is_empty())
+                        && let Some(pending) = st.pending_pairings.get_mut(&pairing_key)
+                    {
+                        for id in canceled_ids {
+                            pending.local_peers.remove(&id);
+                        }
+                        for (id, pr_hash) in excluded_ids {
+                            if let Some(peer) = pending.local_peers.remove(&id) {
+                                if let Some(l) = &logger_opt {
+                                    l.warn(&format!(
+                                        "Local PR {pr_hash} (id={}) excluded from StakeShuffle++ pairing due to repeated session timeout strikes on its inputs",
+                                        hex_bytes(&id)
+                                    ));
+                                }
+                                peer.send_res(Err(ClientError::ExcludedPR {
+                                    pr_hash,
+                                    identity: id,
+                                }));
+                            }
+                        }
+                        if pending.local_peers.is_empty() {
+                            st.pending_pairings.remove(&pairing_key);
+                        }
+                    }
+
+                    if candidates.is_empty() {
+                        continue;
                     }
 
                     let mut local_peers = HashMap::with_capacity(candidates.len());
@@ -1225,7 +1284,7 @@ impl<W: MixWallet> Client<W> {
                     }
 
                     if let Some(l) = &logger_opt {
-                        l.debug(&format!(
+                        l.info(&format!(
                             "Have {} compatible/{} local PRs waiting for pairing {}",
                             prs.len(),
                             local_peers.len(),
@@ -1481,14 +1540,14 @@ impl<W: MixWallet> Client<W> {
                 RunOutcome::Alternate(altses) => {
                     let r = ps.runs.last().expect("runs non-empty");
                     if let Some(err) = &altses.err {
-                        log_session_debug(
+                        log_session_warn(
                             logger.as_ref(),
                             &r.sid,
                             r.idx,
                             &format!("Unable to recreate session: {err}"),
                         );
                     } else if r.sid != altses.sid {
-                        log_session_debug(
+                        log_session_info(
                             logger.as_ref(),
                             &r.sid,
                             r.idx,
@@ -1516,7 +1575,7 @@ impl<W: MixWallet> Client<W> {
                     let count = altses_counts.entry(altses.sid).or_insert(0);
                     *count = count.saturating_add(1);
                     if *count > 2 {
-                        log_session_debug(
+                        log_session_warn(
                             logger.as_ref(),
                             &r.sid,
                             r.idx,
@@ -1546,7 +1605,7 @@ impl<W: MixWallet> Client<W> {
                 RunOutcome::SizeLimited(sl) => {
                     let r = ps.runs.last().expect("runs non-empty");
                     if (sl.prs.len() as u32) < MIN_PEERS {
-                        log_session_debug(
+                        log_session_warn(
                             logger.as_ref(),
                             &r.sid,
                             r.idx,
@@ -1554,7 +1613,7 @@ impl<W: MixWallet> Client<W> {
                         );
                         break;
                     }
-                    log_session_debug(
+                    log_session_info(
                         logger.as_ref(),
                         &r.sid,
                         r.idx,
@@ -1594,7 +1653,7 @@ impl<W: MixWallet> Client<W> {
                         }
                         Err(e) => {
                             let r = &ps.runs[run_idx];
-                            log_session_debug(
+                            log_session_warn(
                                 logger.as_ref(),
                                 &r.sid,
                                 r.idx,
@@ -1612,7 +1671,7 @@ impl<W: MixWallet> Client<W> {
 
             if let Some((run_idx, blamed, revealed_this_run)) = blamed_opt {
                 let r = &ps.runs[run_idx];
-                log_session_debug(
+                log_session_warn(
                     logger.as_ref(),
                     &r.sid,
                     r.idx,
@@ -1620,7 +1679,7 @@ impl<W: MixWallet> Client<W> {
                 );
                 // Quirk Q28: subtract raw `blamed.len()`.
                 if r.prs.len().saturating_sub(blamed.len()) < MIN_PEERS as usize {
-                    log_session_debug(
+                    log_session_warn(
                         logger.as_ref(),
                         &r.sid,
                         r.idx,
@@ -1739,6 +1798,13 @@ impl<W: MixWallet> Client<W> {
                 continue;
             };
             if !mp.have_message(&pr_hash) {
+                if let Some(l) = &logger {
+                    l.warn(&format!("Local PR {pr_hash} expired while waiting to pair"));
+                }
+                p.send_res(Err(ClientError::ExpiredPR {
+                    pr_hash,
+                    identity: p.id,
+                }));
                 continue;
             }
             let must_regen = p.secrets_revealed.load(Ordering::Acquire);
@@ -1770,10 +1836,20 @@ impl<W: MixWallet> Client<W> {
                     continue;
                 }
             }
-            if let Ok(pr_hash) = p.pr.mix_hash()
-                && mp.have_message(&pr_hash)
-            {
-                to_insert.push(p);
+            if let Ok(pr_hash) = p.pr.mix_hash() {
+                if mp.have_message(&pr_hash) {
+                    to_insert.push(p);
+                } else {
+                    if let Some(l) = &logger {
+                        l.warn(&format!(
+                            "Local PR {pr_hash} expired before re-queueing for next epoch"
+                        ));
+                    }
+                    p.send_res(Err(ClientError::ExpiredPR {
+                        pr_hash,
+                        identity: p.id,
+                    }));
+                }
             }
         }
         if !to_insert.is_empty() {
@@ -2114,18 +2190,24 @@ impl<W: MixWallet> Client<W> {
             }
             run.fresh_gen = false;
             if let Err(e) = self.send_local_peer_msgs(ctx, ps.deadlines.recv_ke, run, MSG_KE) {
-                log_session_debug(logger.as_ref(), &run.sid, run.idx, &format!("{e}"));
+                log_session_warn(
+                    logger.as_ref(),
+                    &run.sid,
+                    run.idx,
+                    &format!("KE send failed: {e}"),
+                );
             }
 
             // Viability check: >= MinPeers and >= 1 solver (client.go:1571-1585).
             if (run.prs.len() as u32) < MIN_PEERS {
-                log_session_debug(
+                log_session_info(
                     logger.as_ref(),
                     &run.sid,
                     run.idx,
                     &format!(
-                        "pairing {}: minimum peer requirement unmet",
-                        hex_bytes(&ps.pairing)
+                        "pairing {}: minimum peer requirement unmet ({}/{MIN_PEERS} PRs)",
+                        hex_bytes(&ps.pairing),
+                        run.prs.len()
                     ),
                 );
                 return RunOutcome::OnlyKEsBroadcasted;
@@ -2135,7 +2217,7 @@ impl<W: MixWallet> Client<W> {
                 .iter()
                 .any(|pr| (pr.flags & PR_FLAG_CAN_SOLVE_ROOTS) != 0);
             if !have_solver {
-                log_session_debug(
+                log_session_warn(
                     logger.as_ref(),
                     &run.sid,
                     run.idx,
@@ -2351,7 +2433,12 @@ impl<W: MixWallet> Client<W> {
         if let Err(e) =
             self.send_local_peer_msgs(ctx, ps.deadlines.recv_ct, &mut ps.runs[run_idx], MSG_CT)
         {
-            log_session_debug(logger.as_ref(), &sid, run_idx, &format!("{e}"));
+            log_session_warn(
+                logger.as_ref(),
+                &sid,
+                run_idx,
+                &format!("CT send failed: {e}"),
+            );
         }
 
         // Receive all CT messages.
@@ -2381,7 +2468,7 @@ impl<W: MixWallet> Client<W> {
             }
         }
         if cts.len() != run_prs.len() {
-            log_session_debug(
+            log_session_warn(
                 logger.as_ref(),
                 &sid,
                 run_idx,
@@ -2488,7 +2575,12 @@ impl<W: MixWallet> Client<W> {
         if let Err(e) =
             self.send_local_peer_msgs(ctx, ps.deadlines.recv_sr, &mut ps.runs[run_idx], MSG_SR)
         {
-            log_session_debug(logger.as_ref(), &sid, run_idx, &format!("{e}"));
+            log_session_warn(
+                logger.as_ref(),
+                &sid,
+                run_idx,
+                &format!("SR send failed: {e}"),
+            );
         }
         if let Err(e) = sr_build_res {
             log_session_debug(logger.as_ref(), &sid, run_idx, &format!("{e}"));
@@ -2528,7 +2620,7 @@ impl<W: MixWallet> Client<W> {
             }
         }
         if srs.len() != run_prs.len() {
-            log_session_debug(
+            log_session_warn(
                 logger.as_ref(),
                 &sid,
                 run_idx,
@@ -2638,7 +2730,12 @@ impl<W: MixWallet> Client<W> {
             MSG_FP | MSG_DC,
         ) {
             // Fixed Q16 log: logs `e` (sendErr), not the outer error.
-            log_session_debug(logger.as_ref(), &sid, run_idx, &format!("{e}"));
+            log_session_warn(
+                logger.as_ref(),
+                &sid,
+                run_idx,
+                &format!("FP/DC send failed: {e}"),
+            );
         }
         if let Err(e) = dc_build_res {
             log_session_debug(
@@ -2683,7 +2780,7 @@ impl<W: MixWallet> Client<W> {
             }
         }
         if dcs.len() != run_prs.len() {
-            log_session_debug(
+            log_session_warn(
                 logger.as_ref(),
                 &sid,
                 run_idx,
@@ -2817,7 +2914,12 @@ impl<W: MixWallet> Client<W> {
         if let Err(e) =
             self.send_local_peer_msgs(ctx, ps.deadlines.recv_cm, &mut ps.runs[run_idx], MSG_CM)
         {
-            log_session_debug(logger.as_ref(), &sid, run_idx, &format!("{e}"));
+            log_session_warn(
+                logger.as_ref(),
+                &sid,
+                run_idx,
+                &format!("CM send failed: {e}"),
+            );
         }
 
         // Receive all CM messages, ignoring any late RS (client.go:2074-2088).
@@ -2842,7 +2944,7 @@ impl<W: MixWallet> Client<W> {
             }
         }
         if cms.len() != run_prs.len() {
-            log_session_debug(
+            log_session_warn(
                 logger.as_ref(),
                 &sid,
                 run_idx,
@@ -3400,6 +3502,38 @@ fn exclude_blamed(
     }
 }
 
+fn compute_pr_delay_window(
+    now_sys: SystemTime,
+    epoch: Duration,
+    stage_timeout: Duration,
+    max_jitter: Duration,
+) -> (Duration, Duration) {
+    let epoch_secs = epoch.as_secs().max(1);
+    let now_unix = now_sys
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let next_epoch_unix = go_truncate_unix_secs(now_unix, epoch_secs).saturating_add(epoch_secs);
+    let epoch_sys = add_sys(UNIX_EPOCH, Duration::from_secs(next_epoch_unix));
+    let send_before_offset = stage_timeout.saturating_add(max_jitter);
+    let mut send_before = epoch_sys
+        .checked_sub(send_before_offset)
+        .unwrap_or(UNIX_EPOCH);
+    let send_after = add_sys(epoch_sys, stage_timeout);
+
+    let (base_wait, window_start) = if now_sys >= send_before {
+        let delay = send_after.duration_since(now_sys).unwrap_or(Duration::ZERO);
+        send_before = add_sys(send_before, epoch);
+        (delay, send_after)
+    } else {
+        (Duration::ZERO, now_sys)
+    };
+    let span = send_before
+        .duration_since(window_start)
+        .unwrap_or(Duration::ZERO);
+    (base_wait, span)
+}
+
 fn sleep_with_ctx(ctx: &Ctx, dur: Duration) -> Result<(), ClientError> {
     if dur.is_zero() {
         return if ctx.is_done() {
@@ -3522,5 +3656,26 @@ mod tests {
             run0_template.secrets_revealed.load(Ordering::Acquire),
             "reformed run must not clear Run 0's secrets_revealed flag"
         );
+    }
+
+    #[test]
+    fn pr_delay_window_never_overshoots_next_epoch() {
+        let epoch = Duration::from_secs(180);
+        let stage_timeout = Duration::from_secs(10);
+        let max_jitter = Duration::from_secs(1);
+
+        // Pick a timestamp 5s before an epoch boundary (inside the forbidden
+        // send_before..send_after window: send_before = epoch - 11s).
+        let base_epoch = go_truncate_unix_secs(1_798_176_000, 180) + 180;
+        let now_sys = add_sys(UNIX_EPOCH, Duration::from_secs(base_epoch - 5));
+        let (base_wait, span) = compute_pr_delay_window(now_sys, epoch, stage_timeout, max_jitter);
+
+        // Must wait at least until send_after (+15s from now), and base_wait + span
+        // must land exactly at the NEXT epoch's send_before (base_epoch + 180 - 11),
+        // never overshooting into the next epoch's KE window!
+        assert_eq!(base_wait, Duration::from_secs(15));
+        let latest_send = add_sys(now_sys, base_wait + span);
+        let next_send_before = add_sys(UNIX_EPOCH, Duration::from_secs(base_epoch + 180 - 11));
+        assert_eq!(latest_send, next_send_before);
     }
 }

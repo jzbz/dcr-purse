@@ -1683,6 +1683,261 @@ fn handle_mix_invs_deduplicates_missing_prs() {
 }
 
 #[test]
+fn handle_mix_invs_deduplicates_duplicate_hashes_and_refetches_seen_missing_pr() {
+    use dcroxide_wire::{MsgMixKeyExchange, MsgMixPairReq};
+    use purse_errors::AnyError;
+    use purse_spv::{SpvMixAcceptError, SpvMixingHook};
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let seed = [0x45u8; 32];
+    let params = simnet_params();
+    let mut chain = Vec::new();
+    let mut prev = params.genesis_block.header;
+    for h in 1..=2u32 {
+        let blk = mine_simnet_block(&prev, 10, Vec::new(), h);
+        prev = blk.header;
+        chain.push(blk);
+    }
+
+    let id_a = [0x02u8; 33];
+    let pr1 = Message::MixPairReq(MsgMixPairReq {
+        signature: [0u8; 64],
+        identity: id_a,
+        expiry: 100,
+        mix_amount: 1 << 20,
+        script_class: "p2pkh-v0".to_string(),
+        tx_version: 1,
+        lock_time: 0,
+        message_count: 1,
+        input_value: 1 << 22,
+        utxos: Vec::new(),
+        change: None,
+        flags: 0,
+        pairing_flags: 0,
+    });
+    let pr1_hash = pr1.mix_hash().unwrap().unwrap();
+    let ke1 = Message::MixKeyExchange(Box::new(MsgMixKeyExchange {
+        signature: [0u8; 64],
+        identity: id_a,
+        session_id: [0x11; 32],
+        epoch: 1_760_000_000,
+        run: 0,
+        pos: 0,
+        ecdh: [0u8; 33],
+        pqpk: [0u8; 1218],
+        commitment: [0x01; 32],
+        seen_prs: vec![pr1_hash],
+    }));
+    let ke1_hash = ke1.mix_hash().unwrap().unwrap();
+
+    struct RefetchHook {
+        pr1_hash: Hash,
+        ke1_hash: Hash,
+        pr_accepts: Arc<AtomicUsize>,
+    }
+
+    impl SpvMixingHook for RefetchHook {
+        fn mixing_enabled(&self) -> bool {
+            true
+        }
+
+        fn mix_message(&self, _hash: &Hash) -> Result<Message, AnyError> {
+            Err(AnyError::new("not found"))
+        }
+
+        fn accept_mix_message_by_source(
+            &self,
+            msg: &Message,
+            _source_id: u64,
+        ) -> Result<(), SpvMixAcceptError> {
+            let h = msg.mix_hash().unwrap().unwrap();
+            if h == self.ke1_hash {
+                return Err(SpvMixAcceptError::MissingOwnPr {
+                    missing_pr: self.pr1_hash,
+                    err: AnyError::new("evicted pr"),
+                });
+            }
+            if h == self.pr1_hash {
+                self.pr_accepts.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    let pr_accepts = Arc::new(AtomicUsize::new(0));
+    let mut peer = FakePeerHandle::spawn(chain, PeerBehavior::default());
+    {
+        let mut st = peer.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.mix_msgs.insert(pr1_hash, pr1);
+        st.mix_msgs.insert(ke1_hash, ke1);
+    }
+
+    let wallet = create_simnet_wallet(tmp.path(), seed, None);
+    let book = Arc::new(AddrBook::new(tmp.path(), None));
+    let lp = LocalPeer::with_config(
+        wallet.chain_params(),
+        book,
+        None,
+        PeerConfig {
+            stall_timeout: Duration::from_secs(2),
+            handshake_read_timeout: Duration::from_secs(3),
+            ping_interval: Duration::from_secs(60),
+            pong_timeout: Duration::from_secs(5),
+            ..PeerConfig::default()
+        },
+    );
+    let syncer = Syncer::with_config(Arc::clone(&wallet), lp, None, SyncerConfig::default());
+    syncer.set_mixing_hook(Some(Arc::new(RefetchHook {
+        pr1_hash,
+        ke1_hash,
+        pr_accepts: Arc::clone(&pr_accepts),
+    })));
+    syncer.set_persistent_peers(vec![peer.addr_string()]);
+
+    let (ctx, cancel) = Ctx::background().with_cancel();
+    let s_bg = Arc::clone(&syncer);
+    let c_bg = ctx.clone();
+    let run_handle = thread::spawn(move || s_bg.run(&c_bg));
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            syncer.synced_status().0 && peer.sendheaders_seen()
+        }),
+        "syncer did not reach steady state"
+    );
+
+    // Step 1: announce pr1 so `seen_mix_msgs` records it.
+    peer.push(Message::Inv(MsgInv {
+        inv_list: vec![InvVect {
+            inv_type: InvType::MIX,
+            hash: pr1_hash,
+        }],
+    }));
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            pr_accepts.load(Ordering::SeqCst) == 1
+        }),
+        "initial pr1 must be accepted and marked seen"
+    );
+
+    // Step 2: announce DUPLICATE [ke1, ke1] in one inv (Q41), and have ke1
+    // trigger MissingOwnPr(pr1) even though pr1 is already in seen_mix_msgs (Q42).
+    peer.push(Message::Inv(MsgInv {
+        inv_list: vec![
+            InvVect {
+                inv_type: InvType::MIX,
+                hash: ke1_hash,
+            },
+            InvVect {
+                inv_type: InvType::MIX,
+                hash: ke1_hash,
+            },
+        ],
+    }));
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            pr_accepts.load(Ordering::SeqCst) == 2
+        }),
+        "duplicate inv hash must deduplicate and MissingOwnPr must bypass seen_mix_msgs (got {})",
+        pr_accepts.load(Ordering::SeqCst)
+    );
+
+    cancel.cancel();
+    let _ = run_handle.join().unwrap();
+    peer.shutdown();
+}
+
+#[test]
+fn publish_mix_messages_succeeds_when_one_peer_disconnects() {
+    use dcroxide_wire::MsgMixPairReq;
+    use purse_wallet::MixMessage;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let seed = [0x46u8; 32];
+    let params = simnet_params();
+    let mut chain = Vec::new();
+    let mut prev = params.genesis_block.header;
+    for h in 1..=2u32 {
+        let blk = mine_simnet_block(&prev, 10, Vec::new(), h);
+        prev = blk.header;
+        chain.push(blk);
+    }
+
+    let mut peer1 = FakePeerHandle::spawn(chain.clone(), PeerBehavior::default());
+    let mut peer2 = FakePeerHandle::spawn(chain, PeerBehavior::default());
+
+    let wallet = create_simnet_wallet(tmp.path(), seed, None);
+    let book = Arc::new(AddrBook::new(tmp.path(), None));
+    let lp = LocalPeer::with_config(
+        wallet.chain_params(),
+        book,
+        None,
+        PeerConfig {
+            stall_timeout: Duration::from_secs(2),
+            handshake_read_timeout: Duration::from_secs(3),
+            ping_interval: Duration::from_secs(60),
+            pong_timeout: Duration::from_secs(5),
+            ..PeerConfig::default()
+        },
+    );
+    let syncer = Syncer::with_config(Arc::clone(&wallet), lp, None, SyncerConfig::default());
+    syncer.set_persistent_peers(vec![peer1.addr_string(), peer2.addr_string()]);
+
+    let (ctx, cancel) = Ctx::background().with_cancel();
+    let s_bg = Arc::clone(&syncer);
+    let c_bg = ctx.clone();
+    let run_handle = thread::spawn(move || s_bg.run(&c_bg));
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let (synced, count) = syncer.synced_status();
+            synced && count == 2
+        }),
+        "syncer did not connect to both peers"
+    );
+
+    // Tear down peer2 so one peer fails while peer1 stays live.
+    peer2.shutdown();
+
+    let pr = MsgMixPairReq {
+        signature: [0u8; 64],
+        identity: [0x02u8; 33],
+        expiry: 100,
+        mix_amount: 1 << 20,
+        script_class: "p2pkh-v0".to_string(),
+        tx_version: 1,
+        lock_time: 0,
+        message_count: 1,
+        input_value: 1 << 22,
+        utxos: Vec::new(),
+        change: None,
+        flags: 0,
+        pairing_flags: 0,
+    };
+    let pr_hash = pr.mix_hash().unwrap();
+    syncer
+        .publish_mix_messages(&ctx, &[MixMessage::PairReq(pr)])
+        .expect("publish_mix_messages must succeed when at least one peer accepts the inv");
+
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            peer1
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .received_invs
+                .contains(&pr_hash)
+        }),
+        "live peer1 must still receive the mix inv"
+    );
+
+    cancel.cancel();
+    let _ = run_handle.join().unwrap();
+    peer1.shutdown();
+}
+
+#[test]
 fn stage2_resets_resolved_birth_height_on_pipeline_invalidation() {
     let params = simnet_params();
     let tmp = tempfile::tempdir().unwrap();

@@ -296,6 +296,12 @@ impl Drop for HeaderPeerGuard<'_> {
     }
 }
 
+#[derive(Default)]
+struct MixInFlightEntry {
+    active_peers: HashSet<u64>,
+    fallback_peers: Vec<Arc<RemotePeer>>,
+}
+
 /// Maximum total headers buffered ahead of Stream 0 across all `S8` parallel
 /// anchor prefetch streams (`600_000 * ~180 B` ≈ 108 MiB upper bound).
 const S8_MAX_BUFFERED_HEADERS: usize = 600_000;
@@ -337,7 +343,8 @@ pub struct Syncer {
     sidechains: Mutex<SidechainForest>,
     pub(crate) filter_state: Mutex<FilterState>,
     seen_txs: LruCache<Hash>,
-    seen_mix_msgs: LruCache<Hash>,
+    pub(crate) seen_mix_msgs: LruCache<Hash>,
+    mix_in_flight: Mutex<HashMap<Hash, MixInFlightEntry>>,
 
     pub(crate) mempool: Mutex<HashMap<Hash, MsgTx>>,
     mempool_evict_tx: Mutex<Option<Sender<Hash>>>,
@@ -409,6 +416,7 @@ impl Syncer {
             }),
             seen_txs: LruCache::new(SEEN_LRU_LIMIT),
             seen_mix_msgs: LruCache::new(SEEN_LRU_LIMIT),
+            mix_in_flight: Mutex::new(HashMap::new()),
             mempool: Mutex::new(HashMap::new()),
             mempool_evict_tx: Mutex::new(None),
             discovery_block_cache: Mutex::new(DiscoveryBlockCache::new(cache_cap)),
@@ -3847,12 +3855,17 @@ impl Syncer {
 
     fn receive_inv(self: &Arc<Self>, ctx: &Ctx) {
         const PER_PEER_QUEUE: usize = 128;
+        const MIX_INV_WORKERS: usize = 16;
+        const MIX_INV_QUEUE: usize = 512;
         enum PeerInvJob {
             Blocks(Vec<Hash>),
             Txs(Vec<Hash>),
-            Mix(Vec<Hash>),
         }
+        type MixInvJob = (Arc<RemotePeer>, Vec<Hash>);
         let mut workers: HashMap<u64, (Arc<RemotePeer>, Sender<PeerInvJob>)> = HashMap::new();
+        let (mix_ctx, mix_cancel) = ctx.with_cancel();
+        let mut mix_pool: Option<(Sender<MixInvJob>, Vec<thread::JoinHandle<()>>)> = None;
+
         while let Ok((rp, msg)) = self.lp.receive_inv(ctx) {
             workers.retain(|_, (peer, _)| !peer.is_disconnected());
             let mut block_hashes = Vec::new();
@@ -3865,12 +3878,78 @@ impl Syncer {
                     block_hashes.push(iv.hash);
                 } else if iv.inv_type == InvType::TX {
                     tx_hashes.push(iv.hash);
-                } else if iv.inv_type == InvType::MIX && mix_on {
+                } else if iv.inv_type == InvType::MIX
+                    && mix_on
+                    && !self.seen_mix_msgs.contains(&iv.hash)
+                {
                     mix_hashes.push(iv.hash);
                 }
             }
 
-            if block_hashes.is_empty() && tx_hashes.is_empty() && mix_hashes.is_empty() {
+            if !mix_hashes.is_empty() {
+                let mix_tx = if let Some((ref tx, _)) = mix_pool {
+                    Some(tx.clone())
+                } else {
+                    let (tx, rx) = bounded::<(Arc<RemotePeer>, Vec<Hash>)>(MIX_INV_QUEUE);
+                    let mut handles = Vec::with_capacity(MIX_INV_WORKERS);
+                    for _ in 0..MIX_INV_WORKERS {
+                        let s = Arc::clone(self);
+                        let c = mix_ctx.clone();
+                        let r = rx.clone();
+                        let retry_tx = tx.clone();
+                        if let Ok(h) = thread::Builder::new()
+                            .name("spv-mix-inv".to_string())
+                            .spawn(move || {
+                                let done_rx = c.done_rx();
+                                loop {
+                                    let job = if let Some(ref d) = done_rx {
+                                        select! {
+                                            recv(d) -> _ => break,
+                                            recv(r) -> res => match res {
+                                                Ok(j) => j,
+                                                Err(_) => break,
+                                            },
+                                        }
+                                    } else {
+                                        match r.recv() {
+                                            Ok(j) => j,
+                                            Err(_) => break,
+                                        }
+                                    };
+                                    let (peer, hashes) = job;
+                                    if c.is_done() || peer.is_disconnected() {
+                                        continue;
+                                    }
+                                    s.handle_mix_invs(&c, &peer, &hashes, None, Some(&retry_tx));
+                                }
+                            })
+                        {
+                            handles.push(h);
+                        }
+                    }
+                    if handles.is_empty() {
+                        None
+                    } else {
+                        mix_pool = Some((tx.clone(), handles));
+                        Some(tx)
+                    }
+                };
+
+                if let Some(mtx) = mix_tx {
+                    if mtx.try_send((Arc::clone(&rp), mix_hashes)).is_err()
+                        && let Some(l) = &self.log
+                    {
+                        l.debug(&format!(
+                            "spv.receiveInv({}): mix inv worker queue full; dropping duplicate batch",
+                            rp.remote_addr()
+                        ));
+                    }
+                } else {
+                    self.handle_mix_invs(&mix_ctx, &rp, &mix_hashes, None, None);
+                }
+            }
+
+            if block_hashes.is_empty() && tx_hashes.is_empty() {
                 continue;
             }
 
@@ -3892,7 +3971,6 @@ impl Syncer {
                             match job {
                                 PeerInvJob::Blocks(hashes) => s.handle_block_invs(&c, &p, &hashes),
                                 PeerInvJob::Txs(hashes) => s.handle_tx_invs(&c, &p, &hashes),
-                                PeerInvJob::Mix(hashes) => s.handle_mix_invs(&c, &p, &hashes, None),
                             }
                         }
                     }) {
@@ -3919,15 +3997,17 @@ impl Syncer {
             {
                 overloaded = true;
             }
-            if !overloaded
-                && !mix_hashes.is_empty()
-                && tx.try_send(PeerInvJob::Mix(mix_hashes)).is_err()
-            {
-                overloaded = true;
-            }
             if overloaded {
                 workers.remove(&pid);
                 rp.disconnect(Some(AnyError::new("peer inv queue saturated")));
+            }
+        }
+
+        mix_cancel.cancel();
+        if let Some((tx, handles)) = mix_pool {
+            drop(tx);
+            for h in handles {
+                let _ = h.join();
             }
         }
     }
@@ -4054,48 +4134,149 @@ impl Syncer {
     fn handle_mix_invs(
         &self,
         ctx: &Ctx,
-        rp: &RemotePeer,
+        rp: &Arc<RemotePeer>,
         hashes: &[Hash],
         only_by_id: Option<&HashSet<[u8; 33]>>,
+        retry_tx: Option<&Sender<(Arc<RemotePeer>, Vec<Hash>)>>,
     ) {
+        const MAX_CONCURRENT_MIX_FETCHES_PER_HASH: usize = 2;
+        const MAX_FALLBACK_MIX_PEERS: usize = 4;
+
         let Some(hook) = self.mixing_hook_snapshot() else {
             return;
         };
-        let unseen: Vec<Hash> = hashes
-            .iter()
-            .copied()
-            .filter(|h| !self.seen_mix_msgs.contains(h))
-            .collect();
-        if unseen.is_empty() {
+
+        let pid = rp.id();
+        let force_refetch = only_by_id.is_some();
+
+        // Deduplicate hashes within this batch (fixing Q41) and coordinate
+        // concurrent fetches across peers so at most 2 peers race per hash
+        // while keeping fallback peers if both fail. Recursive MissingOwnPR
+        // fetches (`only_by_id.is_some()`) bypass `seen_mix_msgs` (fixing Q42)
+        // so previously evicted PRs can still be re-fetched for live KEs.
+        let mut deduped: Vec<Hash> = Vec::with_capacity(hashes.len());
+        let mut batch_seen: HashSet<Hash> = HashSet::with_capacity(hashes.len());
+        for &h in hashes {
+            if batch_seen.insert(h) {
+                deduped.push(h);
+            }
+        }
+
+        let mut to_fetch: Vec<Hash> = Vec::with_capacity(deduped.len());
+        {
+            let mut in_flight = self
+                .mix_in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for h in deduped {
+                if !force_refetch && self.seen_mix_msgs.contains(&h) {
+                    continue;
+                }
+                let entry = in_flight.entry(h).or_default();
+                if entry.active_peers.contains(&pid) {
+                    continue;
+                }
+                if force_refetch || entry.active_peers.len() < MAX_CONCURRENT_MIX_FETCHES_PER_HASH {
+                    entry.active_peers.insert(pid);
+                    to_fetch.push(h);
+                } else if entry.fallback_peers.len() < MAX_FALLBACK_MIX_PEERS
+                    && !entry.fallback_peers.iter().any(|p| p.id() == pid)
+                {
+                    entry.fallback_peers.push(Arc::clone(rp));
+                }
+            }
+        }
+
+        if to_fetch.is_empty() {
             return;
         }
 
-        let (fetched, _not_found) = match rp.mix_messages(ctx, &unseen) {
-            Ok(v) => v,
+        let fetch_res = rp.mix_messages(ctx, &to_fetch);
+        let fetched = match fetch_res {
+            Ok((msgs, _not_found)) => Some(msgs),
             Err(err) => {
                 if !ctx.is_done()
                     && let Some(l) = &self.log
                 {
                     l.warn(&format!("spv.handleMixInvs({}): {err}", rp.remote_addr()));
                 }
-                return;
+                None
             }
+        };
+
+        // Mark successfully received hashes as seen before releasing in-flight
+        // entries so fallback peers are only triggered for genuinely unreceived
+        // hashes.
+        let mut received_hashes: HashSet<Hash> = HashSet::new();
+        if let Some(ref msgs) = fetched {
+            for (h, maybe_msg) in to_fetch.iter().zip(msgs) {
+                if maybe_msg.is_some() {
+                    self.seen_mix_msgs.add(*h);
+                    received_hashes.insert(*h);
+                }
+            }
+        }
+
+        // Release in-flight claims and schedule fallback peer retries for any
+        // hash whose active fetches all failed/notfound.
+        let mut fallback_retries: Vec<(Arc<RemotePeer>, Hash)> = Vec::new();
+        {
+            let mut in_flight = self
+                .mix_in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for &h in &to_fetch {
+                let mut remove_entry = false;
+                if let Some(entry) = in_flight.get_mut(&h) {
+                    entry.active_peers.remove(&pid);
+                    if received_hashes.contains(&h)
+                        || (!force_refetch && self.seen_mix_msgs.contains(&h))
+                    {
+                        remove_entry = entry.active_peers.is_empty();
+                        entry.fallback_peers.clear();
+                    } else if entry.active_peers.is_empty() {
+                        while let Some(next_peer) = entry.fallback_peers.pop() {
+                            if !next_peer.is_disconnected() {
+                                fallback_retries.push((next_peer, h));
+                                break;
+                            }
+                        }
+                        if entry.fallback_peers.is_empty() {
+                            remove_entry = true;
+                        }
+                    }
+                }
+                if remove_entry {
+                    in_flight.remove(&h);
+                }
+            }
+        }
+
+        if !ctx.is_done()
+            && let Some(rtx) = retry_tx
+        {
+            for (peer, h) in fallback_retries {
+                let _ = rtx.try_send((peer, vec![h]));
+            }
+        }
+
+        let Some(fetched) = fetched else {
+            return;
         };
 
         let mut missing_prs: Vec<Hash> = Vec::new();
         let mut seen_missing_prs: HashSet<Hash> = HashSet::new();
         let mut missing_ids: HashSet<[u8; 33]> = HashSet::new();
 
-        for (h, maybe_msg) in unseen.iter().zip(fetched) {
+        for maybe_msg in fetched {
             let Some(msg) = maybe_msg else { continue };
-            self.seen_mix_msgs.add(*h);
             if let Some(allowed) = only_by_id
                 && let Some(id) = mix_msg_identity(&msg)
                 && !allowed.contains(&id)
             {
                 continue;
             }
-            match hook.accept_mix_message_by_source(&msg, rp.id()) {
+            match hook.accept_mix_message_by_source(&msg, pid) {
                 Ok(()) => {}
                 Err(SpvMixAcceptError::MissingOwnPr { missing_pr, .. }) => {
                     if let Some(id) = mix_msg_identity(&msg) {
@@ -4114,7 +4295,7 @@ impl Syncer {
         }
 
         if !missing_prs.is_empty() && only_by_id.is_none() {
-            self.handle_mix_invs(ctx, rp, &missing_prs, Some(&missing_ids));
+            self.handle_mix_invs(ctx, rp, &missing_prs, Some(&missing_ids), retry_tx);
         }
     }
 

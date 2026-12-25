@@ -1693,3 +1693,172 @@ fn mixed_ticket_purchase_with_vsp_sub_sdiff_utxos_succeeds_via_reallocation() {
     );
     fx.w.stop_vsp_clients();
 }
+
+#[test]
+fn mixed_split_excludes_sstxchange_outputs() {
+    use dcroxide_txscript::OP_SSTXCHANGE;
+
+    let cfg = Config {
+        mixing_enabled: true,
+        mix_split_limit: 4,
+        account_gap_limit: 10,
+        relay_fee: Amount(10_000),
+        ..basic_config()
+    };
+    let mut fx = new_simnet_mix_fx(b"mixed-split-exclude-sstxchange!!", cfg, false);
+
+    // Fund `mixed_acct` ONLY with a matured OP_SSTXCHANGE-tagged P2PKH output
+    // worth 5 DCR (well above the 2 DCR simnet ticket price). `dcrd`'s mixpool
+    // rejects OP_SSTXCHANGE with bannable ErrInvalidUTXOProof, so `mixed_split`
+    // must exclude it and return InsufficientBalance instead of building a PR.
+    let addr =
+        fx.w.new_external_address(
+            &Ctx::background(),
+            fx.mixed_acct,
+            purse_wallet::GapPolicy::Ignore,
+        )
+        .expect("mixed addr");
+    let (_, p2pkh) = addr.payment_script();
+    let mut sstxchange_script = Vec::with_capacity(p2pkh.len() + 1);
+    sstxchange_script.push(OP_SSTXCHANGE);
+    sstxchange_script.extend_from_slice(&p2pkh);
+    let mut fake_in = [0u8; 32];
+    fake_in[0] = 0x77;
+    let tx = MsgTx {
+        version: 1,
+        tx_in: vec![TxIn {
+            previous_out_point: OutPoint {
+                hash: Hash(fake_in),
+                index: 0,
+                tree: 0,
+            },
+            sequence: u32::MAX,
+            value_in: 500_000_000,
+            block_height: 0,
+            block_index: 0,
+            signature_script: Vec::new(),
+        }],
+        tx_out: vec![TxOut {
+            value: 500_000_000,
+            version: 0,
+            pk_script: sstxchange_script,
+        }],
+        ..MsgTx::default()
+    };
+    fx.mine_tx_into_next_block(tx);
+    // Advance past SStxChangeMaturity (16 blocks on simnet) so the output is mature.
+    for _ in 0..20 {
+        fx.mine_empty_block();
+    }
+
+    let (wait_tx, wait_rx) = unbounded();
+    let (tick_tx, tick_rx) = unbounded();
+    fx.w.set_mix_test_hooks(make_fast_hooks(wait_tx, tick_rx));
+    let (run_ctx, run_cancel) = Ctx::background().with_cancel();
+    let w_run = Arc::clone(&fx.w);
+    let run_handle = thread::spawn(move || w_run.run(&run_ctx));
+    warm_mix_client(&wait_rx, &tick_tx);
+
+    let mut req = PurchaseTicketsRequest {
+        count: 1,
+        source_account: fx.mixed_acct,
+        voting_account: fx.mixed_acct,
+        change_account: 0,
+        min_conf: 1,
+        mixing: true,
+        mixed_account: fx.mixed_acct,
+        mixed_account_branch: 1,
+        mixed_split_account: fx.mixed_acct,
+        ..PurchaseTicketsRequest::default()
+    };
+    let err =
+        fx.w.purchase_tickets(&Ctx::background(), &*fx.backend, &mut req)
+            .expect_err("mixed_split must not select OP_SSTXCHANGE outputs");
+    run_cancel.cancel();
+    let _ = run_handle.join();
+    assert!(
+        err.is_kind(Kind::InsufficientBalance),
+        "expected InsufficientBalance when only OP_SSTXCHANGE is unspent, got: {err:?}"
+    );
+    assert!(
+        fx.w.mixpool().mix_prs().is_empty(),
+        "no PR may be submitted for an OP_SSTXCHANGE input"
+    );
+}
+
+#[test]
+fn mixed_split_cancels_promptly_when_ticket_price_changes() {
+    use purse_wallet::MainTipChangedNotification;
+
+    let cfg = Config {
+        mixing_enabled: true,
+        mix_split_limit: 4,
+        account_gap_limit: 10,
+        relay_fee: Amount(10_000),
+        ..basic_config()
+    };
+    let mut fx = new_simnet_mix_fx(b"mixed-split-sdiff-change-cancel!", cfg, false);
+    let _ = fx.fund_mined(fx.mixed_acct, &[500_000_000]);
+    fx.mine_empty_block();
+
+    let (wait_tx, wait_rx) = unbounded();
+    let (tick_tx, tick_rx) = unbounded();
+    fx.w.set_mix_test_hooks(make_fast_hooks(wait_tx, tick_rx));
+    let (run_ctx, run_cancel) = Ctx::background().with_cancel();
+    let w_run = Arc::clone(&fx.w);
+    let run_handle = thread::spawn(move || w_run.run(&run_ctx));
+    warm_mix_client(&wait_rx, &tick_tx);
+
+    let w_buy = Arc::clone(&fx.w);
+    let nb_buy = Arc::clone(&fx.backend);
+    let buy_handle = thread::spawn(move || {
+        let mut req = PurchaseTicketsRequest {
+            count: 1,
+            source_account: fx.mixed_acct,
+            voting_account: fx.mixed_acct,
+            change_account: 0,
+            min_conf: 1,
+            mixing: true,
+            mixed_account: fx.mixed_acct,
+            mixed_account_branch: 1,
+            mixed_split_account: fx.mixed_acct,
+            ..PurchaseTicketsRequest::default()
+        };
+        w_buy.purchase_tickets(&Ctx::background(), &*nb_buy, &mut req)
+    });
+
+    // Wait until the mixed split submits its PR at the old 2.00 DCR ticket price.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while fx.w.mixpool().mix_prs().is_empty() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fx.w.mixpool().mix_prs().len(), 1);
+
+    // Connect a new block with a higher sdiff (3.00 DCR) and emit the tip
+    // change notification (as SPV/RPC sync does at a difficulty window flip).
+    fx.sbits = 300_000_000;
+    fx.mine_empty_block();
+    fx.w.ntfn_server()
+        .notify_main_chain_tip_changed(MainTipChangedNotification {
+            attached_blocks: vec![fx.prev],
+            detached_blocks: Vec::new(),
+            new_height: fx.tip,
+        });
+
+    let err = buy_handle
+        .join()
+        .expect("purchase thread")
+        .expect_err("mixed_split must abort promptly when ticket price changes");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("ticket price changed"),
+        "expected ticket price changed error, got: {msg}"
+    );
+    assert!(
+        fx.w.locked_outpoints("*").unwrap().is_empty(),
+        "inputs must be unlocked after price-change abort"
+    );
+
+    run_cancel.cancel();
+    let _ = run_handle.join();
+}

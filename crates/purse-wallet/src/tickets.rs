@@ -7,13 +7,17 @@
 //! 922-992,1152-1668`, `wallet/wallet.go:1549-1701`; spec 11 §3.1, §4.1,
 //! §5.2, §5.3; Phase 9 OQ2 (a)).
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::select;
 use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
 use dcroxide_stake::{check_sstx, sstx_null_output_amounts};
+use dcroxide_txscript::OP_SSTXCHANGE;
 use dcroxide_txscript::stdaddr::Address;
 use dcroxide_wire::{MsgTx, OutPoint, TX_TREE_REGULAR, TxIn, TxOut};
 use purse_dcrutil::Amount;
@@ -922,7 +926,7 @@ impl Wallet {
         // Step 8: Split loop (decrement count on InsufficientBalance when > 1).
         let (split_tx, out_indexes) = loop {
             let split_res = if req.mixing {
-                self.mixed_split(ctx, req, needed, rng)
+                self.mixed_split(ctx, req, ticket_price, needed, rng)
             } else {
                 self.individual_split_with_backend(ctx, req, needed, rng, received, Some(n))
             };
@@ -1184,6 +1188,7 @@ impl Wallet {
         self: &Arc<Self>,
         ctx: &Ctx,
         req: &PurchaseTicketsRequest,
+        ticket_price: Amount,
         needed_per_ticket: Amount,
         rng: &mut (impl RandomSource + ?Sized),
     ) -> Result<(MsgTx, Vec<usize>), AnyError> {
@@ -1234,7 +1239,20 @@ impl Wallet {
             let authored = self.store().view(|dbtx| -> Result<_, AnyError> {
                 let mut r = dbtx;
                 let (_, tip_height) = self.tx_store().main_chain_tip(&mut r)?;
-                let ignore = |op: &OutPoint| locked.contains(&(op.hash, op.index));
+                // Spec 13 Q16: exclude OP_SSTXCHANGE outputs from mixed ticket
+                // split input selection; dcrd's mixpool only accepts UTXO
+                // opcodes in {0, OP_SSGEN, OP_SSRTX, OP_TGEN} and rejects
+                // OP_SSTXCHANGE with bannable ErrInvalidUTXOProof.
+                let mut unmixable: HashSet<(Hash, u32)> = HashSet::new();
+                for credit in self.tx_store().unspent_outputs(&mut r)? {
+                    if credit.pk_script.first().copied() == Some(OP_SSTXCHANGE) {
+                        unmixable.insert((credit.outpoint.hash, credit.outpoint.index));
+                    }
+                }
+                let ignore = |op: &OutPoint| {
+                    locked.contains(&(op.hash, op.index))
+                        || unmixable.contains(&(op.hash, op.index))
+                };
                 let mut input_source = self.tx_store().make_input_source(
                     &mut r,
                     rng,
@@ -1288,8 +1306,10 @@ impl Wallet {
             change = None;
         }
 
+        let (mix_ctx, mix_cancel_raw) = ctx.with_cancel();
+        let mix_cancel = Mutex::new(Some(mix_cancel_raw));
         let gen_fn = self.make_gen(
-            ctx.clone(),
+            mix_ctx.clone(),
             req.mixed_split_account,
             req.mixed_account_branch,
         );
@@ -1312,7 +1332,92 @@ impl Wallet {
             )?;
         }
 
-        self.dicemix(ctx, &mut cj)?;
+        // Cancel a waiting mixed split promptly if the stake difficulty changes
+        // at a window boundary: no network peers will pair at the stale ticket
+        // price, and waiting until `pr_expiry` (~1 hour on Testnet3) wastes the
+        // entire expiry window on an unspendable split amount.
+        let stop_watch = AtomicBool::new(false);
+        let price_changed: Mutex<Option<Amount>> = Mutex::new(None);
+        let dicemix_res = thread::scope(|s| {
+            let mut tip_sub = self.ntfn_server().main_tip_changed_notifications();
+            let stop_ref = &stop_watch;
+            let changed_ref = &price_changed;
+            let cancel_ref = &mix_cancel;
+            let log_ref = &log;
+            let watch_handle = thread::Builder::new()
+                .name("mix-sdiff-watch".to_string())
+                .spawn_scoped(s, move || {
+                    let check_price = || -> bool {
+                        if let Ok(new_price) = self.next_stake_difficulty()
+                            && new_price != ticket_price
+                        {
+                            *changed_ref
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) = Some(new_price);
+                            if let Some(l) = log_ref {
+                                l.warn(&format!(
+                                    "Ticket price changed from {ticket_price} to {new_price} while waiting for StakeShuffle++ mix; canceling stale split"
+                                ));
+                            }
+                            if let Some(c) = cancel_ref
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .take()
+                            {
+                                c.cancel();
+                            }
+                            return true;
+                        }
+                        false
+                    };
+                    if check_price() {
+                        tip_sub.done();
+                        return;
+                    }
+                    while !stop_ref.load(Ordering::Acquire) && !ctx.is_done() {
+                        match tip_sub.recv_timeout(Duration::from_millis(25)) {
+                            Ok(ntfn) => {
+                                if !ntfn.attached_blocks.is_empty() && check_price() {
+                                    break;
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    tip_sub.done();
+                });
+
+            let res = self.dicemix(&mix_ctx, &mut cj);
+            stop_watch.store(true, Ordering::Release);
+            if let Some(c) = mix_cancel
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                c.cancel();
+            }
+            if let Ok(h) = watch_handle {
+                let _ = h.join();
+            }
+            res
+        });
+
+        if let Err(err) = dicemix_res {
+            if ctx.err().is_none()
+                && let Some(new_price) =
+                    *price_changed.lock().unwrap_or_else(PoisonError::into_inner)
+            {
+                return Err(e!(
+                    Kind::Invalid,
+                    format!(
+                        "ticket price changed from {ticket_price} to {new_price} while waiting for StakeShuffle++ mix"
+                    )
+                )
+                .into());
+            }
+            return Err(err);
+        }
         change_updates.update_db(self, None)?;
 
         let split_tx = cj.tx().clone();

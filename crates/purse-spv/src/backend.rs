@@ -755,18 +755,30 @@ impl NetworkBackend for Syncer {
         let msg = Message::Inv(MsgInv {
             inv_list: inv_list.clone(),
         });
+        let mut sent_ok: usize = 0;
         let mut first_err: Option<AnyError> = None;
         for rp in peers {
             for iv in &inv_list {
                 rp.invs_sent().add(iv.hash);
             }
-            if let Err(err) = rp.send_message(ctx, msg.clone())
-                && first_err.is_none()
-            {
-                first_err = Some(err);
+            match rp.send_message(ctx, msg.clone()) {
+                Ok(()) => sent_ok = sent_ok.saturating_add(1),
+                Err(err) => {
+                    if let Some(l) = &self.log {
+                        l.debug(&format!(
+                            "spv.PublishTransactions: peer {} send failed: {err}",
+                            rp.remote_addr()
+                        ));
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
             }
         }
-        if let Some(err) = first_err {
+        if sent_ok == 0
+            && let Some(err) = first_err
+        {
             return Err(err);
         }
         Ok(())
@@ -829,30 +841,38 @@ impl NetworkBackend for Syncer {
         let msg = Message::Inv(MsgInv {
             inv_list: inv_list.clone(),
         });
-        let mut sent_any = false;
+        let mut mix_capable: usize = 0;
+        let mut sent_ok: usize = 0;
         let mut first_err: Option<AnyError> = None;
         for rp in peers {
             if rp.pver() < MIX_PVER {
                 continue;
             }
-            sent_any = true;
+            mix_capable = mix_capable.saturating_add(1);
             for iv in &inv_list {
                 rp.invs_sent().add(iv.hash);
             }
             for pr in &own_prs {
                 rp.invs_sent().add(*pr);
             }
-            if let Err(err) = rp.send_message(ctx, msg.clone())
-                && first_err.is_none()
-            {
-                first_err = Some(Error::from_parts(Op::from(OP), Kind::Other, Some(err)).into());
+            match rp.send_message(ctx, msg.clone()) {
+                Ok(()) => sent_ok = sent_ok.saturating_add(1),
+                Err(err) => {
+                    if let Some(l) = &self.log {
+                        l.debug(&format!(
+                            "spv.PublishMixMessages: peer {} send failed: {err}",
+                            rp.remote_addr()
+                        ));
+                    }
+                    if first_err.is_none() {
+                        first_err =
+                            Some(Error::from_parts(Op::from(OP), Kind::Other, Some(err)).into());
+                    }
+                }
             }
         }
 
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        if !sent_any {
+        if mix_capable == 0 {
             return Err(Error::from_parts(
                 Op::from(OP),
                 Kind::Protocol,
@@ -861,6 +881,16 @@ impl NetworkBackend for Syncer {
                 )),
             )
             .into());
+        }
+        if sent_ok == 0
+            && let Some(err) = first_err
+        {
+            return Err(err);
+        }
+        // Mark our own locally-accepted mix messages as seen so redundant inv
+        // echoes from other peers do not trigger unnecessary downloads.
+        for iv in &inv_list {
+            self.seen_mix_msgs.add(iv.hash);
         }
         Ok(())
     }

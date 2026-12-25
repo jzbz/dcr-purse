@@ -919,3 +919,293 @@ fn test_expired_pr_returns_expired_error() {
     run_cancel.cancel();
     let _ = r.join();
 }
+
+#[test]
+fn test_excluded_local_pr_fails_promptly_instead_of_hanging() {
+    use dcroxide_mixing::{PoolMessage, SCRIPT_CLASS_P2PKH_V0, sign_message, sort_prs_for_session};
+    use dcroxide_wire::{MsgMixCiphertexts, MsgMixKeyExchange, MsgMixPairReq, MsgMixSlotReserve};
+    use purse_mixclient::{PAIRING_VERSION_TESTNET, generate_secp256k1_from_reader};
+
+    let bc = TestBlockchain::new();
+    let w = TestWallet::new(bc);
+    let h = TestClientHarness::new(Arc::clone(&w), TestHooks::default());
+
+    let mut cjs = make_coinjoins(&w, &[1], 1);
+    let mut cj = cjs.pop().unwrap();
+    let local_utxos = cj.pr_utxos().to_vec();
+    let local_mix_val = cj.mix_value();
+    let local_input_val = cj.input_value();
+    let local_expiry = cj.pr_expiry();
+
+    // Synthesize two historical timed-out SR epochs where all 4 peers sent CT
+    // (making them active in the epoch) and peers 1..3 sent SR while peer 0
+    // (spending `local_utxos`) timed out before sending SR. `check_prev_epoch`
+    // records STRIKE_LIMIT (2) strikes on `local_utxos`.
+    let base_epoch = (now_unix_secs() / 180) * 180;
+    for round in 0..2u64 {
+        let epoch = base_epoch - 360 + round * 180;
+        let mut prs = Vec::with_capacity(4);
+        let mut keys = Vec::with_capacity(4);
+        for peer_i in 0..4usize {
+            let mut rng = OsRng;
+            let (pk, sk) = generate_secp256k1_from_reader(&mut rng).unwrap();
+            let id = pk.serialize_compressed();
+            let (utxos, input_val) = if peer_i == 0 {
+                (local_utxos.clone(), local_input_val)
+            } else {
+                let mut extra = make_coinjoins(&w, &[1], 1);
+                let ecj = extra.pop().unwrap();
+                (ecj.pr_utxos().to_vec(), ecj.input_value())
+            };
+            let mut pr = MsgMixPairReq {
+                signature: [0u8; 64],
+                identity: id,
+                expiry: local_expiry + 10 + round as u32,
+                mix_amount: local_mix_val,
+                script_class: SCRIPT_CLASS_P2PKH_V0.to_string(),
+                tx_version: 1,
+                lock_time: 0,
+                message_count: 1,
+                input_value: input_val,
+                utxos,
+                change: None,
+                flags: 1,
+                pairing_flags: PAIRING_VERSION_TESTNET,
+            };
+            sign_message(&mut pr, &sk).unwrap();
+            w.mixpool
+                .accept_message(&PoolMessage::PR(pr.clone()), 1)
+                .unwrap();
+            prs.push(pr);
+            keys.push((id, sk));
+        }
+        let sid = sort_prs_for_session(&mut prs, epoch);
+        let seen_prs: Vec<Hash> = prs.iter().map(|p| p.mix_hash().unwrap()).collect();
+        let mut seen_kes = Vec::with_capacity(4);
+        for (pos, pr) in prs.iter().enumerate() {
+            let (_, sk) = keys.iter().find(|(id, _)| *id == pr.identity).unwrap();
+            let mut ke = MsgMixKeyExchange {
+                signature: [0u8; 64],
+                identity: pr.identity,
+                session_id: sid,
+                epoch,
+                run: 0,
+                pos: pos as u32,
+                ecdh: pr.identity,
+                pqpk: [0u8; 1218],
+                commitment: [pos as u8 + 1; 32],
+                seen_prs: seen_prs.clone(),
+            };
+            sign_message(&mut ke, sk).unwrap();
+            seen_kes.push(ke.mix_hash().unwrap());
+            w.mixpool
+                .accept_message(&PoolMessage::KE(Box::new(ke)), 1)
+                .unwrap();
+        }
+        // All 4 peers send CT so all 4 enter `active_in_epoch`.
+        let mut seen_cts = Vec::with_capacity(4);
+        for pr in &prs {
+            let (_, sk) = keys.iter().find(|(id, _)| *id == pr.identity).unwrap();
+            let mut ct = MsgMixCiphertexts {
+                signature: [0u8; 64],
+                identity: pr.identity,
+                session_id: sid,
+                run: 0,
+                ciphertexts: vec![[0u8; 1047]; 4],
+                seen_key_exchanges: seen_kes.clone(),
+            };
+            sign_message(&mut ct, sk).unwrap();
+            seen_cts.push(ct.mix_hash().unwrap());
+            w.mixpool.accept_message(&PoolMessage::CT(ct), 1).unwrap();
+        }
+        // Peers 1..3 send SR; peer 0 (holding `local_utxos`) times out -> strike!
+        for pr in &prs {
+            if pr.identity == keys[0].0 {
+                continue;
+            }
+            let (_, sk) = keys.iter().find(|(id, _)| *id == pr.identity).unwrap();
+            let mut sr = MsgMixSlotReserve {
+                signature: [0u8; 64],
+                identity: pr.identity,
+                session_id: sid,
+                run: 0,
+                dc_mix: vec![vec![vec![1u8; 16]; 4]],
+                seen_ciphertexts: seen_cts.clone(),
+            };
+            sign_message(&mut sr, sk).unwrap();
+            w.mixpool.accept_message(&PoolMessage::SR(sr), 1).unwrap();
+        }
+        w.mixpool.check_prev_epoch(epoch).unwrap();
+        // Expire/clear the synthetic PRs so the real local PR with `local_utxos`
+        // can be accepted without double-spend expiry conflict.
+        w.mixpool.expire_messages(local_expiry + 20);
+    }
+
+    let (run_ctx, run_cancel) = Ctx::background().with_cancel();
+    let r = {
+        let c = Arc::clone(&h.client);
+        let ctx = run_ctx.clone();
+        thread::spawn(move || c.run(&ctx))
+    };
+
+    assert!(h.tick(base_epoch));
+    assert!(h.tick(base_epoch));
+
+    let (dm_tx, dm_rx) = unbounded();
+    let c_dm = Arc::clone(&h.client);
+    let dm_handle = thread::spawn(move || {
+        let _ = dm_tx.send(c_dm.dicemix(&Ctx::background(), &mut cj));
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while w.mixpool.mix_prs().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let pooled = w.mixpool.mix_prs();
+    assert_eq!(pooled.len(), 1);
+    assert!(
+        w.mixpool.exclude_prs(&pooled).is_empty(),
+        "precondition: local PR must be excluded by observer strikes"
+    );
+
+    // Next epoch tick: `exclude_prs` drops the strike-flagged local PR and must
+    // fail `dicemix` promptly with `ClientError::ExcludedPR` rather than hanging
+    // silently until `pr_expiry`.
+    assert!(h.tick(base_epoch + 180));
+
+    let dm_res = dm_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("dicemix must fail promptly instead of hanging");
+    assert!(
+        matches!(dm_res, Err(ClientError::ExcludedPR { .. })),
+        "expected ExcludedPR, got {dm_res:?}"
+    );
+
+    run_cancel.cancel();
+    let _ = dm_handle.join();
+    let _ = r.join();
+}
+
+#[test]
+fn test_remove_unresponsive_checks_all_pairings() {
+    use dcroxide_mixing::{PoolMessage, SCRIPT_CLASS_P2PKH_V0, sign_message, sort_prs_for_session};
+    use dcroxide_wire::{MsgMixKeyExchange, MsgMixPairReq};
+    use purse_mixclient::{PAIRING_VERSION_TESTNET, generate_secp256k1_from_reader};
+
+    let bc = TestBlockchain::new();
+    let w = TestWallet::new(bc);
+    let h = TestClientHarness::new(Arc::clone(&w), TestHooks::default());
+
+    let epoch = (now_unix_secs() / 180) * 180;
+
+    // Pairing A (small denom): 1 PR, 0 KEs (< MIN_PEERS).
+    let mut pr_small = {
+        let mut rng = OsRng;
+        let (pk, sk) = generate_secp256k1_from_reader(&mut rng).unwrap();
+        let mut ecj = make_coinjoins(&w, &[1], 1).pop().unwrap();
+        let mut pr = MsgMixPairReq {
+            signature: [0u8; 64],
+            identity: pk.serialize_compressed(),
+            expiry: ecj.pr_expiry() + 10,
+            mix_amount: 1 << 18,
+            script_class: SCRIPT_CLASS_P2PKH_V0.to_string(),
+            tx_version: 1,
+            lock_time: 0,
+            message_count: 1,
+            input_value: ecj.input_value(),
+            utxos: ecj.pr_utxos().to_vec(),
+            change: None,
+            flags: 1,
+            pairing_flags: PAIRING_VERSION_TESTNET,
+        };
+        let _ = &mut ecj;
+        sign_message(&mut pr, &sk).unwrap();
+        pr
+    };
+    let pr_small_hash = pr_small.mix_hash().unwrap();
+    w.mixpool
+        .accept_message(&PoolMessage::PR(pr_small.clone()), 1)
+        .unwrap();
+    let _ = &mut pr_small;
+
+    // Pairing B (1 << 20): 5 PRs where 4 peers send KE at `epoch` and 1 peer is
+    // unresponsive (no KE). Even when Pairing A has < MIN_PEERS KEs, warming's
+    // `remove_unresponsive_during_epoch` must still prune Pairing B's dead PR!
+    let mut prs_b = Vec::with_capacity(5);
+    let mut keys_b = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let mut rng = OsRng;
+        let (pk, sk) = generate_secp256k1_from_reader(&mut rng).unwrap();
+        let ecj = make_coinjoins(&w, &[1], 1).pop().unwrap();
+        let mut pr = MsgMixPairReq {
+            signature: [0u8; 64],
+            identity: pk.serialize_compressed(),
+            expiry: ecj.pr_expiry() + 10,
+            mix_amount: 1 << 20,
+            script_class: SCRIPT_CLASS_P2PKH_V0.to_string(),
+            tx_version: 1,
+            lock_time: 0,
+            message_count: 1,
+            input_value: ecj.input_value(),
+            utxos: ecj.pr_utxos().to_vec(),
+            change: None,
+            flags: 1,
+            pairing_flags: PAIRING_VERSION_TESTNET,
+        };
+        sign_message(&mut pr, &sk).unwrap();
+        w.mixpool
+            .accept_message(&PoolMessage::PR(pr.clone()), 1)
+            .unwrap();
+        prs_b.push(pr);
+        keys_b.push((pk.serialize_compressed(), sk));
+    }
+    let unresponsive_hash = prs_b[4].mix_hash().unwrap();
+    let mut responsive = prs_b[..4].to_vec();
+    let sid_b = sort_prs_for_session(&mut responsive, epoch);
+    let seen_b: Vec<Hash> = responsive.iter().map(|p| p.mix_hash().unwrap()).collect();
+    for (pos, pr) in responsive.iter().enumerate() {
+        let (_, sk) = keys_b.iter().find(|(id, _)| *id == pr.identity).unwrap();
+        let mut ke = MsgMixKeyExchange {
+            signature: [0u8; 64],
+            identity: pr.identity,
+            session_id: sid_b,
+            epoch,
+            run: 0,
+            pos: pos as u32,
+            ecdh: pr.identity,
+            pqpk: [0u8; 1218],
+            commitment: [pos as u8 + 1; 32],
+            seen_prs: seen_b.clone(),
+        };
+        sign_message(&mut ke, sk).unwrap();
+        w.mixpool
+            .accept_message(&PoolMessage::KE(Box::new(ke)), 1)
+            .unwrap();
+    }
+
+    let (run_ctx, run_cancel) = Ctx::background().with_cancel();
+    let r = {
+        let c = Arc::clone(&h.client);
+        let ctx = run_ctx.clone();
+        thread::spawn(move || c.run(&ctx))
+    };
+
+    // Tick 1 (first_epoch) + Tick 2 (warming_delay) invokes
+    // `remove_unresponsive_during_epoch(&prev_prs, first_epoch)`.
+    assert!(h.tick(epoch));
+    assert!(h.tick(epoch));
+    // Wait until the loop reaches the next epoch wait so warming cleanup finished.
+    assert!(h.waiting_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+
+    assert!(
+        !w.mixpool.have_message(&unresponsive_hash),
+        "unresponsive PR in pairing B must be removed even when pairing A has < MIN_PEERS KEs"
+    );
+    assert!(
+        w.mixpool.have_message(&pr_small_hash),
+        "PR in pairing A (< MIN_PEERS KEs) must remain in mixpool"
+    );
+
+    run_cancel.cancel();
+    let _ = r.join();
+}

@@ -39,6 +39,7 @@ type inMsg struct {
 	StartHeight    uint32   `json:"start_height,omitempty"`
 	MixValue       int64    `json:"mix_value,omitempty"`
 	Mcounts        []uint32 `json:"mcounts,omitempty"`
+	WithChange     bool     `json:"with_change,omitempty"`
 	CorruptGoCT    bool     `json:"corrupt_go_ct,omitempty"`
 	StageTimeoutMs int64    `json:"stage_timeout_ms,omitempty"`
 	EpochDurSecs   int64    `json:"epoch_dur_secs,omitempty"`
@@ -345,6 +346,7 @@ func main() {
 	// Build synthetic funded UTXOs & CoinJoins for the requested Go peers.
 	inputTx := wire.NewMsgTx()
 	privs := make([]*secp256k1.PrivateKey, len(start.Mcounts))
+	changeOuts := make([]*wire.TxOut, len(start.Mcounts))
 	for i, mc := range start.Mcounts {
 		script, priv, err := w.newP2PKHScript()
 		if err != nil {
@@ -352,8 +354,23 @@ func main() {
 			os.Exit(1)
 		}
 		privs[i] = priv
+		extra := int64(100_000)
+		if start.WithChange {
+			chScript, _, err := w.newP2PKHScript()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "newP2PKHScript(change): %v\n", err)
+				os.Exit(1)
+			}
+			chVal := int64(50_000_000 + i*10_000)
+			changeOuts[i] = &wire.TxOut{
+				Value:    chVal,
+				Version:  0,
+				PkScript: chScript,
+			}
+			extra += chVal
+		}
 		inputTx.TxOut = append(inputTx.TxOut, &wire.TxOut{
-			Value:    start.MixValue*int64(mc) + 100_000,
+			Value:    start.MixValue*int64(mc) + extra,
 			Version:  0,
 			PkScript: script,
 		})
@@ -363,7 +380,7 @@ func main() {
 	cjs := make([]*mixclient.CoinJoin, len(start.Mcounts))
 	scripts := make(map[string]string, len(start.Mcounts))
 	for i, mc := range start.Mcounts {
-		cj := mixclient.NewCoinJoin(w.genFunc(), nil, start.MixValue, expiry, mc)
+		cj := mixclient.NewCoinJoin(w.genFunc(), changeOuts[i], start.MixValue, expiry, mc)
 		op := wire.OutPoint{Hash: txHash, Index: uint32(i), Tree: wire.TxTreeRegular}
 		out := inputTx.TxOut[i]
 		txIn := wire.NewTxIn(&op, out.Value, nil)

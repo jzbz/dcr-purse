@@ -163,10 +163,13 @@ impl GoBridge {
         let _ = w.flush();
     }
 
-    fn spawn(
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_config(
         bin: &std::path::Path,
         rust_pool: MixPool<InteropChain>,
         go_mcounts: &[u32],
+        mix_value: i64,
+        with_change: bool,
         corrupt_go_ct: bool,
         epoch_dur_secs: u64,
         published_txs: Arc<Mutex<HashMap<Hash, MsgTx>>>,
@@ -185,8 +188,9 @@ impl GoBridge {
             &json!({
                 "type": "start",
                 "start_height": START_HEIGHT,
-                "mix_value": MIX_VALUE,
+                "mix_value": mix_value,
                 "mcounts": go_mcounts,
+                "with_change": with_change,
                 "corrupt_go_ct": corrupt_go_ct,
                 "stage_timeout_ms": STAGE_TIMEOUT_MS,
                 "epoch_dur_secs": epoch_dur_secs,
@@ -413,9 +417,46 @@ struct InteropOutcome {
     rust_tx_hashes: Vec<String>,
 }
 
+struct RustPeerSpec {
+    mcount: u32,
+    input_count: usize,
+    with_change: bool,
+}
+
 fn run_go_rust_interop(
     go_mcounts: &[u32],
     rust_mcounts: &[u32],
+    corrupt_go_ct: bool,
+    expected_go_ok: usize,
+    expected_rust_ok: usize,
+    extra_hooks: impl FnOnce(Sender<()>, Receiver<u64>) -> TestHooks,
+) -> Option<InteropOutcome> {
+    let rust_specs: Vec<RustPeerSpec> = rust_mcounts
+        .iter()
+        .map(|&mcount| RustPeerSpec {
+            mcount,
+            input_count: 1,
+            with_change: false,
+        })
+        .collect();
+    run_go_rust_interop_full(
+        go_mcounts,
+        &rust_specs,
+        MIX_VALUE,
+        false,
+        corrupt_go_ct,
+        expected_go_ok,
+        expected_rust_ok,
+        extra_hooks,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_go_rust_interop_full(
+    go_mcounts: &[u32],
+    rust_specs: &[RustPeerSpec],
+    mix_value: i64,
+    go_with_change: bool,
     corrupt_go_ct: bool,
     expected_go_ok: usize,
     expected_rust_ok: usize,
@@ -431,10 +472,12 @@ fn run_go_rust_interop(
     let published_txs = Arc::new(Mutex::new(HashMap::new()));
 
     let epoch_dur_secs = safe_epoch_dur_secs(now_unix_secs());
-    let bridge = GoBridge::spawn(
+    let bridge = GoBridge::spawn_with_config(
         &bin,
         rust_pool.clone(),
         go_mcounts,
+        mix_value,
+        go_with_change,
         corrupt_go_ct,
         epoch_dur_secs,
         Arc::clone(&published_txs),
@@ -458,36 +501,61 @@ fn run_go_rust_interop(
         version: 1,
         ..MsgTx::default()
     };
-    let mut rust_privs = Vec::with_capacity(rust_mcounts.len());
-    for &mc in rust_mcounts {
-        let (script, priv_key) = rust_wallet.new_output_script();
-        rust_privs.push(priv_key);
-        input_tx.tx_out.push(TxOut {
-            value: MIX_VALUE * i64::from(mc) + 100_000,
-            version: 0,
-            pk_script: script,
-        });
+    let mut rust_peer_inputs: Vec<Vec<(usize, PrivateKey)>> = Vec::with_capacity(rust_specs.len());
+    let mut rust_peer_changes: Vec<Option<TxOut>> = Vec::with_capacity(rust_specs.len());
+    for (p_idx, spec) in rust_specs.iter().enumerate() {
+        let change = if spec.with_change {
+            let (ch_script, _) = rust_wallet.new_output_script();
+            Some(TxOut {
+                value: 250_053_139 + (p_idx as i64) * 10_000,
+                version: 0,
+                pk_script: ch_script,
+            })
+        } else {
+            None
+        };
+        let change_val = change.as_ref().map_or(0, |c| c.value);
+        let total_needed = mix_value * i64::from(spec.mcount) + change_val + 100_000;
+        let n_in = spec.input_count.max(1);
+        let base_val = total_needed / (n_in as i64);
+        let rem_val = total_needed - base_val * (n_in as i64);
+        let mut inputs = Vec::with_capacity(n_in);
+        for k in 0..n_in {
+            let (script, priv_key) = rust_wallet.new_output_script();
+            let out_idx = input_tx.tx_out.len();
+            let val = if k == 0 { base_val + rem_val } else { base_val };
+            input_tx.tx_out.push(TxOut {
+                value: val,
+                version: 0,
+                pk_script: script,
+            });
+            inputs.push((out_idx, priv_key));
+        }
+        rust_peer_inputs.push(inputs);
+        rust_peer_changes.push(change);
     }
     let rust_in_hash = input_tx.tx_hash();
     let mut all_scripts: HashMap<(Hash, u32), Vec<u8>> = bridge.go_input_scripts.clone();
-    let mut rust_cjs = Vec::with_capacity(rust_mcounts.len());
-    for (i, &mc) in rust_mcounts.iter().enumerate() {
+    let mut rust_cjs = Vec::with_capacity(rust_specs.len());
+    for (i, spec) in rust_specs.iter().enumerate() {
         let mut cj = CoinJoin::new(
             rust_wallet.gen_func(),
-            None,
-            MIX_VALUE,
+            rust_peer_changes[i].clone(),
+            mix_value,
             START_HEIGHT + 10,
-            mc,
+            spec.mcount,
         );
-        let op = OutPoint {
-            hash: rust_in_hash,
-            index: i as u32,
-            tree: 0,
-        };
-        let out = &input_tx.tx_out[i];
-        cj.add_input(op, out.value, &out.pk_script, &rust_privs[i])
-            .expect("Rust add_input");
-        all_scripts.insert((op.hash, op.index), out.pk_script.clone());
+        for (out_idx, priv_key) in &rust_peer_inputs[i] {
+            let op = OutPoint {
+                hash: rust_in_hash,
+                index: *out_idx as u32,
+                tree: 0,
+            };
+            let out = &input_tx.tx_out[*out_idx];
+            cj.add_input(op, out.value, &out.pk_script, priv_key)
+                .expect("Rust add_input");
+            all_scripts.insert((op.hash, op.index), out.pk_script.clone());
+        }
         rust_cjs.push(cj);
     }
 
@@ -522,7 +590,7 @@ fn run_go_rust_interop(
 
     // Wait until all Go + Rust PRs have landed in the Rust mixpool, plus a brief
     // grace for Go's stdin reader to accept the last Rust PR.
-    let total_peers = go_mcounts.len() + rust_mcounts.len();
+    let total_peers = go_mcounts.len() + rust_specs.len();
     let pr_deadline = Instant::now() + Duration::from_secs(10);
     while rust_pool.mix_prs().len() < total_peers && Instant::now() < pr_deadline {
         thread::sleep(Duration::from_millis(10));
@@ -558,7 +626,7 @@ fn run_go_rust_interop(
     let mut go_blamed = 0usize;
     let mut rust_blamed = 0usize;
     let max_go_blamed = go_mcounts.len().saturating_sub(expected_go_ok);
-    let max_rust_blamed = rust_mcounts.len().saturating_sub(expected_rust_ok);
+    let max_rust_blamed = rust_specs.len().saturating_sub(expected_rust_ok);
 
     while (go_tx_hashes.len() < expected_go_ok || rust_tx_hashes.len() < expected_rust_ok)
         && Instant::now() < deadline
@@ -638,7 +706,12 @@ fn run_go_rust_interop(
 
     // Verify EVERY input's ECDSA secp256k1 signature (both Go AND Rust inputs!)
     // using validate_merged_coinjoin.
-    let expected_inputs = expected_go_ok + expected_rust_ok;
+    let expected_rust_inputs: usize = if expected_rust_ok == rust_specs.len() {
+        rust_specs.iter().map(|s| s.input_count.max(1)).sum()
+    } else {
+        expected_rust_ok
+    };
+    let expected_inputs = expected_go_ok + expected_rust_inputs;
     assert_eq!(pub_tx.tx_in.len(), expected_inputs);
     for ti in &pub_tx.tx_in {
         let op = ti.previous_out_point;
@@ -839,4 +912,52 @@ fn go_rust_go_peer_ct_disruption_blamed_by_rust() {
     };
     assert_eq!(res.tx.tx_in.len(), 4);
     assert_eq!(res.tx.tx_out.len(), 4);
+}
+
+#[test]
+fn go_rust_ticket_split_multi_input_with_change() {
+    // Replicates a Testnet3 mixed ticket split: 3 Go peers (1 ticket + change
+    // each) + 1 Rust peer with 7 inputs, change, and mcount=1 at 60.10389671 DCR.
+    let Some(res) = run_go_rust_interop_full(
+        &[1, 1, 1],
+        &[RustPeerSpec {
+            mcount: 1,
+            input_count: 7,
+            with_change: true,
+        }],
+        6_010_389_671,
+        true,
+        false,
+        3,
+        1,
+        base_hooks,
+    ) else {
+        return;
+    };
+    assert_eq!(res.tx.tx_in.len(), 10, "3 Go + 7 Rust inputs");
+    assert_eq!(res.tx.tx_out.len(), 8, "4 mixed + 4 change outputs");
+}
+
+#[test]
+fn go_rust_ticket_split_9_tickets_with_change() {
+    // Replicates a manual 9-ticket mixed split (mcount=9, 9 inputs, change)
+    // alongside 3 Go peers (mcount=1 + change each).
+    let Some(res) = run_go_rust_interop_full(
+        &[1, 1, 1],
+        &[RustPeerSpec {
+            mcount: 9,
+            input_count: 9,
+            with_change: true,
+        }],
+        6_010_389_671,
+        true,
+        false,
+        3,
+        1,
+        base_hooks,
+    ) else {
+        return;
+    };
+    assert_eq!(res.tx.tx_in.len(), 12, "3 Go + 9 Rust inputs");
+    assert_eq!(res.tx.tx_out.len(), 16, "12 mixed + 4 change outputs");
 }

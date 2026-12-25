@@ -151,6 +151,30 @@ pub(crate) fn log_session_debug(
     }
 }
 
+/// Log a session-scoped info message if `logger` is present.
+pub(crate) fn log_session_info(
+    logger: Option<&SubsystemLogger>,
+    sid: &[u8; 32],
+    run_idx: usize,
+    msg: &str,
+) {
+    if let Some(l) = logger {
+        l.info(&format!("sid={}/{run_idx} {msg}", hex_bytes(sid)));
+    }
+}
+
+/// Log a session-scoped warning message if `logger` is present.
+pub(crate) fn log_session_warn(
+    logger: Option<&SubsystemLogger>,
+    sid: &[u8; 32],
+    run_idx: usize,
+    msg: &str,
+) {
+    if let Some(l) = logger {
+        l.warn(&format!("sid={}/{run_idx} {msg}", hex_bytes(sid)));
+    }
+}
+
 /// Log a session-scoped error message if `logger` is present.
 pub(crate) fn log_session_error(
     logger: Option<&SubsystemLogger>,

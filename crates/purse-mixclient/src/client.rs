@@ -20,7 +20,7 @@ use dcroxide_chainhash::Hash;
 use dcroxide_dcrec::secp256k1::{PrivateKey, PublicKey};
 use dcroxide_mixing::{
     ChaCha20Prng, F, FieldInt, MIN_PEERS, MixBlockChain, PR_FLAG_CAN_SOLVE_ROOTS, PoolError,
-    PoolMessage, SCRIPT_CLASS_P2PKH_V0, SEED_SIZE, add_vectors, coefficients, dc_mix, dc_mix_pads,
+    PoolMessage, SCRIPT_CLASS_P2PKH_V0, SEED_SIZE, add_vectors, coefficients, dc_mix,
     in_field_be_bytes, int_vectors_from_bytes, int_vectors_to_bytes, is_root, sign_message,
     sort_prs_for_session, sr_mix, sr_mix_pads, xor_vectors,
 };
@@ -320,8 +320,7 @@ struct PeerRunState {
     my_vk: u32,
     my_start: u32,
 
-    sr_kp: Vec<Vec<Vec<u8>>>,
-    dc_kp: Vec<Vec<Vec<[u8; MSIZE]>>>,
+    dc_pads: Vec<Vec<[u8; MSIZE]>>,
 
     triggered_blame: bool,
 }
@@ -343,9 +342,32 @@ impl Default for PeerRunState {
             rs: None,
             my_vk: 0,
             my_start: 0,
-            sr_kp: Vec::new(),
-            dc_kp: Vec::new(),
+            dc_pads: Vec::new(),
             triggered_blame: false,
+        }
+    }
+}
+
+impl Drop for PeerRunState {
+    fn drop(&mut self) {
+        let zero_field = FieldInt::from_be_bytes(&[0u8; 16]);
+        self.sr_msg.fill(zero_field);
+        for m in &mut self.dc_msg {
+            m.zeroize();
+        }
+        for row in &mut self.dc_pads {
+            for elem in row {
+                elem.zeroize();
+            }
+        }
+        if let Some(rs) = &mut self.rs {
+            rs.seed.zeroize();
+            for m in &mut rs.slot_reserve_msgs {
+                m.zeroize();
+            }
+            for m in &mut rs.dc_net_msgs {
+                m.zeroize();
+            }
         }
     }
 }
@@ -539,6 +561,7 @@ struct SessionRun {
 
 struct PairedSessions {
     local_peers: HashMap<[u8; 33], Peer>,
+    peer_claims: HashMap<[u8; 33], u64>,
     pairing: Vec<u8>,
     runs: Vec<SessionRun>,
     epoch_unix: u64,
@@ -584,6 +607,11 @@ enum RunOutcome {
 
 struct SharedState {
     pending_pairings: HashMap<Vec<u8>, PendingPairing>,
+    /// Tracks local peers currently owned by an active `pair_session` epoch
+    /// along with a monotonic claim generation so excluded/re-queued peers can
+    /// never race into concurrent epochs or overwrite regenerated keys.
+    active_local_peers: HashMap<[u8; 33], u64>,
+    next_claim_gen: u64,
     height: u32,
     warming_done: bool,
     logger: Option<SubsystemLogger>,
@@ -678,6 +706,8 @@ impl<W: MixWallet> Client<W> {
             wallet,
             state: Mutex::new(SharedState {
                 pending_pairings: HashMap::new(),
+                active_local_peers: HashMap::new(),
+                next_claim_gen: 1,
                 height,
                 warming_done: false,
                 logger: None,
@@ -1162,16 +1192,36 @@ impl<W: MixWallet> Client<W> {
                     .unwrap_or(self.stage_timeout);
                 let logger_opt = st.logger.clone();
 
-                for pending in st.pending_pairings.values() {
+                let pairing_keys: Vec<Vec<u8>> = st.pending_pairings.keys().cloned().collect();
+                for pairing_key in pairing_keys {
+                    let Some(pending) = st.pending_pairings.get(&pairing_key) else {
+                        continue;
+                    };
                     let mut prs = mp.compatible_prs(&pending.pairing);
                     prs = mp.exclude_prs(&prs);
 
                     let prs_ids: HashSet<[u8; 33]> = prs.iter().map(|p| p.identity).collect();
-                    let mut local_peers = HashMap::new();
+                    let mut candidates: Vec<([u8; 33], Peer)> = Vec::new();
                     for (&id, peer) in &pending.local_peers {
-                        if prs_ids.contains(&id) {
-                            local_peers.insert(id, peer.clone_local(false));
+                        if prs_ids.contains(&id) && !st.active_local_peers.contains_key(&id) {
+                            let must_regen = peer.secrets_revealed.load(Ordering::Acquire);
+                            let mut cloned = peer.clone_local(must_regen);
+                            if must_regen && let Err(e) = cloned.gen_dicemix_keys() {
+                                cloned.send_res(Err(e));
+                                continue;
+                            }
+                            candidates.push((id, cloned));
                         }
+                    }
+
+                    let mut local_peers = HashMap::with_capacity(candidates.len());
+                    let mut peer_claims = HashMap::with_capacity(candidates.len());
+                    for (id, peer) in candidates {
+                        let gen_id = st.next_claim_gen;
+                        st.next_claim_gen = st.next_claim_gen.wrapping_add(1).max(1);
+                        st.active_local_peers.insert(id, gen_id);
+                        peer_claims.insert(id, gen_id);
+                        local_peers.insert(id, peer);
                     }
 
                     if let Some(l) = &logger_opt {
@@ -1179,7 +1229,7 @@ impl<W: MixWallet> Client<W> {
                             "Have {} compatible/{} local PRs waiting for pairing {}",
                             prs.len(),
                             local_peers.len(),
-                            hex_bytes(&pending.pairing)
+                            hex_bytes(&pairing_key)
                         ));
                     }
 
@@ -1203,7 +1253,8 @@ impl<W: MixWallet> Client<W> {
                     self.run_wg.add(1);
                     let ps = PairedSessions {
                         local_peers,
-                        pairing: pending.pairing.clone(),
+                        peer_claims,
+                        pairing: pairing_key,
                         runs: Vec::new(),
                         epoch_unix: epoch,
                         deadlines: StageDeadlines::start_from_epoch_unix(epoch, stage_timeout),
@@ -1217,6 +1268,7 @@ impl<W: MixWallet> Client<W> {
 
             for (ps, prs) in to_spawn {
                 let this = Arc::clone(self);
+                let claims_on_err = ps.peer_claims.clone();
                 if let Err(err) = thread::Builder::new()
                     .name("mix-pair-session".into())
                     .spawn(move || {
@@ -1225,7 +1277,15 @@ impl<W: MixWallet> Client<W> {
                     })
                 {
                     // RV-019: avoid permanently deadlocking `pairing_wg`/`run_wg`
-                    // if OS thread creation fails.
+                    // if OS thread creation fails, and release peer claims.
+                    {
+                        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        for (id, gen_id) in claims_on_err {
+                            if st.active_local_peers.get(&id) == Some(&gen_id) {
+                                st.active_local_peers.remove(&id);
+                            }
+                        }
+                    }
                     self.pairing_wg.done();
                     self.run_wg.done();
                     if let Some(l) = self.logger() {
@@ -1586,6 +1646,16 @@ impl<W: MixWallet> Client<W> {
                         ps.peer_agreement_run_idx = last_idx;
                     }
                 } else {
+                    // Release per-run DC pads from superseded runs so retries
+                    // never accumulate pads across reruns.
+                    for p in &mut ps.runs[last_idx].peers {
+                        for row in &mut p.run.dc_pads {
+                            for elem in row {
+                                elem.zeroize();
+                            }
+                        }
+                        p.run.dc_pads.clear();
+                    }
                     ps.runs.push(next_run);
                     init_latest_run = true;
                 }
@@ -1648,10 +1718,18 @@ impl<W: MixWallet> Client<W> {
         }
 
         if ps.local_peers.is_empty() {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            for (id, gen_id) in ps.peer_claims.drain() {
+                if st.active_local_peers.get(&id) == Some(&gen_id) {
+                    st.active_local_peers.remove(&id);
+                }
+            }
             return;
         }
 
-        // Re-queue remaining unmixed local peers into pending_pairings.
+        // Re-queue remaining unmixed local peers into pending_pairings while
+        // holding their `active_local_peers` claim tokens so no concurrent
+        // epoch can race with regeneration or re-insertion.
         // OQ2 Q6: regenerate fresh keys for any peer whose secrets were revealed
         // in ANY run of this pairing attempt!
         let mp = self.wallet.mixpool();
@@ -1673,17 +1751,40 @@ impl<W: MixWallet> Client<W> {
         }
 
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let pending = st
-            .pending_pairings
-            .entry(ps.pairing.clone())
-            .or_insert_with(|| PendingPairing {
-                local_peers: HashMap::new(),
-                pairing: ps.pairing.clone(),
-            });
-        for p in add_pending {
+        let mut owned_claims: HashSet<[u8; 33]> = HashSet::with_capacity(ps.peer_claims.len());
+        for (id, gen_id) in ps.peer_claims.drain() {
+            if st.active_local_peers.get(&id) == Some(&gen_id) {
+                st.active_local_peers.remove(&id);
+                owned_claims.insert(id);
+            }
+        }
+        let mut to_insert = Vec::with_capacity(add_pending.len());
+        for mut p in add_pending {
+            if !owned_claims.contains(&p.id) {
+                continue;
+            }
+            if p.secrets_revealed.load(Ordering::Acquire) {
+                p = p.clone_local(true);
+                if let Err(e) = p.gen_dicemix_keys() {
+                    p.send_res(Err(e));
+                    continue;
+                }
+            }
             if let Ok(pr_hash) = p.pr.mix_hash()
                 && mp.have_message(&pr_hash)
             {
+                to_insert.push(p);
+            }
+        }
+        if !to_insert.is_empty() {
+            let pending = st
+                .pending_pairings
+                .entry(ps.pairing.clone())
+                .or_insert_with(|| PendingPairing {
+                    local_peers: HashMap::new(),
+                    pairing: ps.pairing.clone(),
+                });
+            for p in to_insert {
                 pending.local_peers.insert(p.id, p);
             }
         }
@@ -2132,15 +2233,33 @@ impl<W: MixWallet> Client<W> {
             }
         }
 
-        // Remove paired local peers from pending_pairings (client.go:1703-1712).
+        // Remove paired local peers from pending_pairings (client.go:1703-1712)
+        // and release claims on any local peers excluded prior to KE pairing so
+        // the next epoch can pick them up without this epoch later overwriting
+        // their state on exit.
         {
+            let paired_ids = &ps.runs[run_idx].local_peer_ids;
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(pending) = st.pending_pairings.get_mut(&ps.pairing) {
-                for id in &ps.runs[run_idx].local_peer_ids {
+                for id in paired_ids {
                     pending.local_peers.remove(id);
                 }
                 if pending.local_peers.is_empty() {
                     st.pending_pairings.remove(&ps.pairing);
+                }
+            }
+            let excluded_ids: Vec<[u8; 33]> = ps
+                .local_peers
+                .keys()
+                .copied()
+                .filter(|id| !paired_ids.contains(id))
+                .collect();
+            for id in excluded_ids {
+                ps.local_peers.remove(&id);
+                if let Some(gen_id) = ps.peer_claims.remove(&id)
+                    && st.active_local_peers.get(&id) == Some(&gen_id)
+                {
+                    st.active_local_peers.remove(&id);
                 }
             }
         }
@@ -2306,8 +2425,8 @@ impl<W: MixWallet> Client<W> {
                 .kx
                 .as_ref()
                 .ok_or_else(|| ClientError::Other("missing KX".into()))?;
-            let shared = match kx.shared_secrets(&revealed, &sid, &mcounts) {
-                Ok(ss) => ss,
+            let mut shared = match kx.shared_pads(&revealed, &sid, &mcounts, true) {
+                Ok(sp) => sp,
                 Err(_) => {
                     p.run.triggered_blame = true;
                     return Err(ClientError::Other("blame required".into()));
@@ -2320,8 +2439,7 @@ impl<W: MixWallet> Client<W> {
                 let pads = sr_mix_pads(&shared.sr_secrets[i], my_pos);
                 sr_mix_vecs.push(sr_mix(&p.run.sr_msg[i], &pads));
             }
-            p.run.sr_kp = shared.sr_secrets.clone();
-            p.run.dc_kp = shared.dc_secrets.clone();
+            p.run.dc_pads = std::mem::take(&mut shared.dc_pads);
 
             let mut sr = MsgMixSlotReserve {
                 signature: [0u8; 64],
@@ -2482,9 +2600,7 @@ impl<W: MixWallet> Client<W> {
             }
             let mut dc_net = Vec::with_capacity(slots.len());
             for (i, &slot) in slots.iter().enumerate() {
-                let my_pos = p.run.my_start.saturating_add(i as u32);
-                let pads = dc_mix_pads(&p.run.dc_kp[i], my_pos);
-                dc_net.push(dc_mix(&pads, &p.run.dc_msg[i], slot));
+                dc_net.push(dc_mix(&p.run.dc_pads[i], &p.run.dc_msg[i], slot));
             }
             let mut dc = MsgMixDCNet {
                 signature: [0u8; 64],
@@ -2781,6 +2897,11 @@ impl<W: MixWallet> Client<W> {
         }
 
         let bad_sig_blamed = validate_merged_coinjoin_all_blamed(cj.tx(), &run_prs);
+        if bad_sig_blamed.contains(&[0u8; 33]) {
+            return RunOutcome::Error(ClientError::Other(
+                "merged coinjoin contains unknown input outpoint".into(),
+            ));
+        }
         if !bad_sig_blamed.is_empty() {
             let blamed = BlamedIdentities(bad_sig_blamed);
             log_session_debug(
@@ -3257,12 +3378,18 @@ fn exclude_blamed(
         }
         prs.push(p.pr.clone());
     }
+    // Never reuse sntrup4591761 encapsulation randomness across a changed peer
+    // set once any local peer has already built/broadcast CT in `prev_run`.
+    let ct_already_sent = prev_run
+        .peers
+        .iter()
+        .any(|p| !p.remote && p.run.ct.is_some());
     let sid = sort_prs_for_session(&mut prs, epoch_unix);
     SessionRun {
         sid,
         idx: prev_run.idx.saturating_add(1),
         mtot: 0,
-        fresh_gen: revealed_secrets,
+        fresh_gen: revealed_secrets || ct_already_sent,
         local_peer_ids: HashSet::new(),
         prs,
         kes: Vec::new(),

@@ -136,7 +136,10 @@ impl<'db> Cursor<'db> {
         let mut skipped = EmptyLeaves::default();
         while self.stack.len() > 1 && self.top_count() == 0 {
             self.skip_empty(&mut skipped)?;
-            self.prev_inner()?;
+            if matches!(self.prev_inner()?, PrevOutcome::Reset(_)) {
+                self.pos = None;
+                return Ok(None);
+            }
         }
         let item = if self.stack.is_empty() {
             None

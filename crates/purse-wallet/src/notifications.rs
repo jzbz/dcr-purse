@@ -60,7 +60,10 @@ use dcroxide_wire::BlockHeader;
 use purse_dcrutil::Amount;
 use purse_errors::{AnyError, Kind};
 use purse_hdkeychain::HARDENED_KEY_START;
-use purse_store::{BalanceClass, BalanceKey, Balances as BalanceSums, Hash32, Store};
+use purse_store::{
+    BalanceClass, BalanceKey, Balances as BalanceSums, Hash32, Store, UnminedCredits,
+    UnminedInputs, Unpublished,
+};
 use purse_udb::Manager;
 use purse_udb::addrmgr::{AccountProperties as UdbAccountProperties, MAX_ACCOUNT_NUM, StoreRead};
 use purse_udb::txstore::{TxDetails, TxRead, TxStore};
@@ -81,6 +84,11 @@ pub const DEFAULT_GLOBAL_QUEUE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 /// [`ConfirmationBatch`] (QK-0529) cannot accumulate unboundedly on a stalled
 /// client.
 const MIN_MESSAGE_CHARGE_BYTES: usize = 32;
+
+/// Approximate memory footprint per watched tx hash entry in
+/// [`ConfClientInner::watched`], used to bound watched sets against
+/// `client_cap_bytes`.
+const WATCHED_ENTRY_BYTES: usize = 64;
 
 /// Queue limits for a [`NotificationServer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -607,6 +615,15 @@ struct ConfClientInner {
     stop_cb: Mutex<Option<AfterFuncStop>>,
 }
 
+impl ConfClientInner {
+    fn clear_watched(&self) {
+        self.watched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
 struct TipClientEntry {
     id: u64,
     tx: SyncSender<Arc<MainTipChangedNotification>>,
@@ -704,6 +721,7 @@ impl ServerState {
             }
             ClientKind::Confirmation => {
                 let c = self.conf_clients.swap_remove(idx);
+                c.clear_watched();
                 c.queue.mark_overflow(reason);
             }
         }
@@ -887,7 +905,9 @@ impl ServerInner {
         let Some(pos) = st.conf_clients.iter().position(|c| c.id == client_id) else {
             return;
         };
-        if st.conf_clients[pos].ctx.is_done() {
+        if st.conf_clients[pos].ctx.is_done() || st.conf_clients[pos].queue.is_terminated() {
+            let c = st.conf_clients.swap_remove(pos);
+            c.clear_watched();
             return;
         }
         let size = confirmation_batch_encoded_size(&batch);
@@ -895,6 +915,7 @@ impl ServerInner {
         let queued = st.conf_clients[pos].queue.queued_bytes();
         if queued.saturating_add(size) > limits.client_cap_bytes {
             let c = st.conf_clients.swap_remove(pos);
+            c.clear_watched();
             c.queue.mark_overflow(OverflowReason::ClientCap {
                 cap_bytes: limits.client_cap_bytes,
                 queued_bytes: queued,
@@ -915,6 +936,7 @@ impl ServerInner {
         if self.global_used().saturating_add(size) > limits.global_budget_bytes {
             let used = self.global_used();
             let c = st.conf_clients.swap_remove(pos);
+            c.clear_watched();
             c.queue.mark_overflow(OverflowReason::GlobalBudget {
                 budget_bytes: limits.global_budget_bytes,
                 used_bytes: used,
@@ -926,18 +948,26 @@ impl ServerInner {
         st.conf_clients[pos].queue.push(item);
     }
 
-    fn remove_conf_client_canceled(&self, id: u64) {
-        let mut st = self.lock();
-        if let Some(pos) = st.conf_clients.iter().position(|c| c.id == id) {
-            let c = st.conf_clients.swap_remove(pos);
-            c.queue.mark_canceled();
+    /// Marks a confirmation client canceled without blocking on `self.state`
+    /// (safe to call from synchronous `Ctx::after_func` callbacks while
+    /// `notify_main_chain_tip_changed` holds `self.state`), removing it
+    /// immediately if the server mutex is uncontended or deferring cleanup to
+    /// the next server operation.
+    fn cancel_conf_client_nonblocking(&self, client: &ConfClientInner) {
+        client.clear_watched();
+        client.queue.mark_canceled();
+        if let Ok(mut st) = self.state.try_lock()
+            && let Some(pos) = st.conf_clients.iter().position(|c| c.id == client.id)
+        {
+            st.conf_clients.swap_remove(pos);
         }
     }
 }
 
 /// Computes Go's `NewBalances` for `accounts` from `purse-store`'s `Balances`
 /// running sums (OQ6 (a), O(touched accounts), sorted ascending by account
-/// number per ADR-0012 Rule 3(a)).
+/// number per ADR-0012 Rule 3(a)), excluding unpublished unmined credits so
+/// the result matches Go's `totalBalances` / `UnspentOutputs`.
 fn total_balances_for_accounts<R: TxRead + ?Sized>(
     r: &mut R,
     accounts: &BTreeSet<u32>,
@@ -961,13 +991,58 @@ fn total_balances_for_accounts<R: TxRead + ?Sized>(
             )
             .map_err(|e| AnyError::new(e.to_string()))?;
         let mut sum: i64 = 0;
-        for (_, row) in rows {
+        for (key, row) in rows {
+            if matches!(
+                key.class,
+                BalanceClass::UnminedRegularUnpublished | BalanceClass::UnminedCoinbaseUnpublished
+            ) {
+                continue;
+            }
             sum = sum.wrapping_add(row.sum);
         }
         out.push(AccountBalance {
             account,
             total_balance: Amount(sum),
         });
+    }
+
+    // Fast path: when no unpublished transactions exist (common case), the
+    // running sums above are already exact. Otherwise subtract any unspent
+    // unpublished stake/ticket/treasury credits whose BalanceClass merges
+    // published and unpublished unmined outputs.
+    let has_unpublished = !r
+        .keys::<Unpublished>(Bound::Unbounded, Bound::Unbounded, false, 1)
+        .map_err(|e| AnyError::new(e.to_string()))?
+        .is_empty();
+    if has_unpublished && !accounts.is_empty() {
+        let urows = r
+            .rows::<UnminedCredits>(Bound::Unbounded, Bound::Unbounded, false, usize::MAX)
+            .map_err(|e| AnyError::new(e.to_string()))?;
+        for (op, m) in urows {
+            if !accounts.contains(&m.account) {
+                continue;
+            }
+            if !matches!(
+                m.class,
+                BalanceClass::VotingAuthority
+                    | BalanceClass::UnminedStakeGen
+                    | BalanceClass::UnminedTicketChange
+                    | BalanceClass::UnminedTreasuryGen
+            ) {
+                continue;
+            }
+            if r.contains::<UnminedInputs>(&op)
+                .map_err(|e| AnyError::new(e.to_string()))?
+            {
+                continue;
+            }
+            if r.contains::<Unpublished>(&op.hash)
+                .map_err(|e| AnyError::new(e.to_string()))?
+                && let Ok(idx) = out.binary_search_by_key(&m.account, |ab| ab.account)
+            {
+                out[idx].total_balance = Amount(out[idx].total_balance.0.wrapping_sub(m.amount));
+            }
+        }
     }
     Ok(out)
 }
@@ -1081,6 +1156,7 @@ impl NotificationServer {
             c.mark_closed();
         }
         for c in st.conf_clients.drain(..) {
+            c.clear_watched();
             c.queue.mark_closed();
         }
         st.tip_clients.clear();
@@ -1149,6 +1225,13 @@ impl NotificationServer {
     /// (Go's `NotificationServer.ConfirmationNotifications`).
     pub fn confirmation_notifications(&self, ctx: Ctx) -> ConfirmationNotificationsClient {
         let mut st = self.inner.lock();
+        st.conf_clients.retain(|c| {
+            let alive = !c.ctx.is_done() && !c.queue.is_terminated();
+            if !alive {
+                c.clear_watched();
+            }
+            alive
+        });
         let id = st.alloc_id();
         let queue = Arc::new(ClientQueue::new(id));
         let client = Arc::new(ConfClientInner {
@@ -1164,7 +1247,8 @@ impl NotificationServer {
             st.conf_clients.push(Arc::clone(&client));
             drop(st);
             let srv = Arc::clone(&self.inner);
-            let stop = ctx.after_func(move || srv.remove_conf_client_canceled(id));
+            let client_cb = Arc::clone(&client);
+            let stop = ctx.after_func(move || srv.cancel_conf_client_nonblocking(&client_cb));
             *client
                 .stop_cb
                 .lock()
@@ -1227,6 +1311,14 @@ impl NotificationServer {
     /// is currently registered.
     pub fn has_tx_clients(&self) -> bool {
         !self.inner.lock().tx_clients.is_empty()
+    }
+
+    /// Returns `true` if any subscriber that observes chain-switch block
+    /// attachments (transaction, tip-change, or confirmation clients) is
+    /// currently registered.
+    pub fn has_any_chain_subscribers(&self) -> bool {
+        let st = self.inner.lock();
+        !st.tx_clients.is_empty() || !st.tip_clients.is_empty() || !st.conf_clients.is_empty()
     }
 
     /// Go's `notifyAttachedBlock(header, blockHash)`
@@ -1381,6 +1473,14 @@ impl NotificationServer {
         st.tip_clients
             .retain(|entry| entry.tx.send(Arc::clone(&shared)).is_ok());
 
+        // Lazily prune any clients canceled while `self.inner.state` was held.
+        st.conf_clients.retain(|c| {
+            let alive = !c.ctx.is_done() && !c.queue.is_terminated();
+            if !alive {
+                c.clear_watched();
+            }
+            alive
+        });
         if st.conf_clients.is_empty() {
             return;
         }
@@ -1737,32 +1837,80 @@ impl ConfirmationNotificationsClient {
             Ok(())
         });
 
-        let batch = match res {
-            Ok(()) => ConfirmationBatch {
-                results,
-                error: None,
-            },
-            Err(err) => ConfirmationBatch {
-                results: Vec::new(),
-                error: Some(err),
-            },
+        let (batch, ok_to_watch) = match res {
+            Ok(()) => (
+                ConfirmationBatch {
+                    results,
+                    error: None,
+                },
+                true,
+            ),
+            Err(err) => (
+                ConfirmationBatch {
+                    results: Vec::new(),
+                    error: Some(err),
+                },
+                false,
+            ),
         };
 
-        {
+        let client_cap_bytes = {
             let mut st = self.server.lock();
+            let cap = st.limits.client_cap_bytes;
             self.server.push_conf_batch(&mut st, self.inner.id, batch);
-        }
+            cap
+        };
 
-        if !remaining.is_empty() {
-            let mut watched = self
-                .inner
-                .watched
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for h in remaining {
-                watched.insert(h, stop_after);
+        if ok_to_watch && !remaining.is_empty() {
+            let max_watched = client_cap_bytes
+                .checked_div(WATCHED_ENTRY_BYTES)
+                .unwrap_or(0)
+                .max(1);
+            let mut overflowed_bytes: Option<(usize, usize)> = None;
+            {
+                let mut watched = self
+                    .inner
+                    .watched
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if self.inner.ctx.is_done() || self.inner.queue.is_terminated() {
+                    watched.clear();
+                    return;
+                }
+                let new_entries = remaining
+                    .iter()
+                    .filter(|h| !watched.contains_key(h))
+                    .count();
+                if watched.len().saturating_add(new_entries) > max_watched {
+                    overflowed_bytes = Some((
+                        watched.len().saturating_mul(WATCHED_ENTRY_BYTES),
+                        new_entries.saturating_mul(WATCHED_ENTRY_BYTES),
+                    ));
+                    watched.clear();
+                } else {
+                    for h in remaining {
+                        watched.insert(h, stop_after);
+                    }
+                }
+            }
+            if let Some((queued_bytes, incoming_bytes)) = overflowed_bytes {
+                let mut st = self.server.lock();
+                if let Some(pos) = st.conf_clients.iter().position(|c| c.id == self.inner.id) {
+                    st.conf_clients.swap_remove(pos);
+                }
+                self.inner.queue.mark_overflow(OverflowReason::ClientCap {
+                    cap_bytes: client_cap_bytes,
+                    queued_bytes,
+                    incoming_bytes,
+                });
             }
         }
+    }
+
+    /// Non-blocking termination helper safe to invoke from synchronous
+    /// `Ctx::after_func` callbacks without acquiring `ServerInner.state`.
+    pub fn cancel_nonblocking(&self) {
+        self.server.cancel_conf_client_nonblocking(&self.inner);
     }
 
     /// Blocks until the next confirmation batch arrives, overflows, closes, or
@@ -1791,6 +1939,7 @@ impl ConfirmationNotificationsClient {
             if let Some(pos) = st.conf_clients.iter().position(|c| c.id == self.inner.id) {
                 st.conf_clients.swap_remove(pos);
             }
+            self.inner.clear_watched();
             self.inner.queue.mark_closed();
         }
         if let Some(stop) = self

@@ -28,7 +28,7 @@ use dcroxide_wire::{BlockHeader, Cursor, MsgTx, OutPoint, TxOut};
 use purse_ctx::Ctx;
 use purse_dcrutil::Amount;
 use purse_errors::{AnyError, Kind, e};
-use purse_rpctypes::results::list_transactions_result;
+use purse_rpctypes::results::cached::list_transactions_result_slice;
 use purse_txauthor::ChangeSource;
 use purse_wallet::{
     ListTransactionsResult, LiveTicketQuerier, NetworkBackend, PreciseStakeQuerier, Wallet,
@@ -532,7 +532,7 @@ pub fn list_tx_to_go_value(item: &ListTransactionsResult) -> GoValue {
 /// Encode a slice of [`ListTransactionsResult`] as a JSON array (`[]` when empty).
 pub fn encode_list_transactions(items: &[ListTransactionsResult]) -> String {
     let slice: Vec<GoValue> = items.iter().map(list_tx_to_go_value).collect();
-    gojson::encode(&list_transactions_result().slice(), &GoValue::Array(slice))
+    gojson::encode(list_transactions_result_slice(), &GoValue::Array(slice))
 }
 
 /// Build a `dcrdtypes.TxRawResult` [`GoValue`] matching Go's `createTxRawResult`

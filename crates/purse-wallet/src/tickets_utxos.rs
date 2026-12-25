@@ -958,8 +958,7 @@ impl Wallet {
     pub fn vsp_host_for_ticket(&self, ticket_hash: &Hash) -> Result<String, AnyError> {
         let host = self.store().view(|tx| -> Result<Vec<u8>, AnyError> {
             let mut r = tx;
-            let data = purse_udb::vsp::get_vsp_ticket(&mut r, &Hash32(ticket_hash.0))?;
-            Ok(data.host)
+            purse_udb::vsp::get_vsp_ticket_host(&mut r, &Hash32(ticket_hash.0))
         })?;
         if host.is_empty() {
             return Err(e!(Kind::NotExist).into());
@@ -1019,9 +1018,17 @@ impl Wallet {
         self.store()
             .view(|tx| -> Result<(), AnyError> {
                 let mut r = tx;
+                let log = self.wallet_logger();
                 for &v in tickets {
-                    let Ok(msg_tx) = self.tx_store().tx(&mut r, &Hash32(v.0)) else {
-                        continue;
+                    let msg_tx = match self.tx_store().tx(&mut r, &Hash32(v.0)) {
+                        Ok(tx) => tx,
+                        Err(err) if err.is_kind(Kind::NotExist) => continue,
+                        Err(err) => {
+                            if let Some(l) = &log {
+                                l.error(&format!("Failed to load ticket {v}: {err}"));
+                            }
+                            return Err(err);
+                        }
                     };
                     if !is_sstx(&msg_tx) {
                         continue;

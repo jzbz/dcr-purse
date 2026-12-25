@@ -19,8 +19,7 @@ use serde::Deserialize;
 use tonic::Status;
 
 use crate::bridge::{
-    GuardedStream, STREAM_BRIDGE_CAPACITY, StreamSender, run_blocking, spawn_stream_blocking,
-    spawn_stream_thread,
+    GuardedStream, STREAM_BRIDGE_CAPACITY, StreamSender, run_blocking, spawn_stream_thread,
 };
 use crate::errors::{
     decode_block_range, decode_grpc_address, decode_hash, decode_hashes, raw_error_to_status,
@@ -262,7 +261,8 @@ pub(crate) async fn get_transactions(
     }
     let target_count = req.target_transaction_count;
 
-    Ok(spawn_stream_blocking(
+    spawn_stream_thread(
+        "grpc-get-txs",
         &ctx.parent_ctx,
         STREAM_BRIDGE_CAPACITY,
         move |stream_ctx, sender: StreamSender<pb::GetTransactionsResponse>| {
@@ -297,7 +297,7 @@ pub(crate) async fn get_transactions(
                 let _ = sender.send(Err(translate_error(&err)));
             }
         },
-    ))
+    )
 }
 
 /// `WalletService.GetTicket` (spec 19 §5.6.12).

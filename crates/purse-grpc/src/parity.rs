@@ -24,7 +24,9 @@ use tonic::body::Body as TonicBody;
 use tonic::{Code, Status};
 use tower_service::Service;
 
-use crate::errors::{MAX_RECV_MESSAGE_SIZE, format_grpc_status, go_quote, service_not_ready};
+use crate::errors::{
+    MAX_RECV_MESSAGE_SIZE, MAX_SEND_MESSAGE_SIZE, format_grpc_status, go_quote, service_not_ready,
+};
 
 /// Classification of a known `walletrpc` method path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,14 +364,10 @@ impl ParityBody {
             .unwrap_or("")
             .to_string();
 
-        // Rewrite tonic's OutOfRange oversize message to grpc-go's ResourceExhausted
-        // `grpc: received message larger than max (<got> vs. <max>)`.
+        // Rewrite tonic's OutOfRange oversize message to grpc-go's ResourceExhausted.
         if code == Code::OutOfRange
-            && let Some(got) = extract_tonic_oversize_len(&raw_msg)
+            && let Some(new_msg) = rewrite_tonic_oversize_msg(&raw_msg)
         {
-            let new_msg = format!(
-                "grpc: received message larger than max ({got} vs. {MAX_RECV_MESSAGE_SIZE})"
-            );
             code = Code::ResourceExhausted;
             trailers.insert("grpc-status", HeaderValue::from_static("8"));
             if let Ok(encoded) = HeaderValue::from_str(&percent_encode_grpc_msg(&new_msg)) {
@@ -695,10 +693,7 @@ where
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("")
                         .to_string();
-                    if let Some(got) = extract_tonic_oversize_len(&raw) {
-                        let new_msg = format!(
-                            "grpc: received message larger than max ({got} vs. {MAX_RECV_MESSAGE_SIZE})"
-                        );
+                    if let Some(new_msg) = rewrite_tonic_oversize_msg(&raw) {
                         code = Code::ResourceExhausted;
                         resp.headers_mut()
                             .insert("grpc-status", HeaderValue::from_static("8"));
@@ -766,15 +761,33 @@ where
     }
 }
 
-/// Extracts `<n>` from tonic's percent-encoded or plain oversize message
-/// `Error, decoded message length too large: found <n> bytes, the limit is: ...`.
-fn extract_tonic_oversize_len(msg: &str) -> Option<usize> {
+/// Rewrites tonic's percent-encoded or plain oversize receive/send message to
+/// grpc-go's `ResourceExhausted` text.
+fn rewrite_tonic_oversize_msg(msg: &str) -> Option<String> {
     let decoded = percent_decode_grpc_msg(msg);
-    let marker = "decoded message length too large: found ";
-    let idx = decoded.find(marker)?;
-    let rest = &decoded[idx.saturating_add(marker.len())..];
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
+    for (marker, label, limit) in [
+        (
+            "decoded message length too large: found ",
+            "received",
+            MAX_RECV_MESSAGE_SIZE,
+        ),
+        (
+            "encoded message length too large: found ",
+            "trying to send",
+            MAX_SEND_MESSAGE_SIZE,
+        ),
+    ] {
+        if let Some(idx) = decoded.find(marker) {
+            let rest = &decoded[idx.saturating_add(marker.len())..];
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(got) = digits.parse::<usize>() {
+                return Some(format!(
+                    "grpc: {label} message larger than max ({got} vs. {limit})"
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// Percent-encodes a `grpc-message` per the gRPC over HTTP/2 specification
@@ -818,14 +831,62 @@ pub fn percent_decode_grpc_msg(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Redacts sensitive seed words from `GRPC` error logs for `DecodeSeed`
-/// (RV-009 / `QK-0729`). The wire status returned to the caller is untouched.
-fn redact_grpc_log_message(full_method: &str, msg: &str) -> String {
-    if full_method != "/walletrpc.SeedService/DecodeSeed" {
+/// Sanitizes control characters (`\r`, `\n`, and other ASCII controls) from a
+/// gRPC status log message so untrusted error strings cannot forge log lines.
+fn sanitize_log_controls(msg: &str) -> String {
+    if !msg.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return msg.to_owned();
     }
     let mut out = String::with_capacity(msg.len());
-    let mut chars = msg.chars().peekable();
+    for ch in msg.chars() {
+        match ch {
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Redacts sensitive seed words from `GRPC` error logs for `DecodeSeed`
+/// (ADR-0017 S7 / `QK-0729`). The wire status returned to the caller is
+/// untouched. Scrubs both quoted substrings (`"..."`) and unquoted
+/// `WordError::Display` text (`word <word> is not in the PGP word list` /
+/// `word <word> is not valid at position <n>, ...`) and escapes control chars.
+fn redact_grpc_log_message(full_method: &str, msg: &str) -> String {
+    if full_method != "/walletrpc.SeedService/DecodeSeed" {
+        return sanitize_log_controls(msg);
+    }
+    // First redact unquoted `word <anything> is not ...` patterns emitted by
+    // `purse_seed::WordError::Display` (which may contain spaces or newlines).
+    let mut work = msg.to_owned();
+    for suffix in [" is not in the PGP word list", " is not valid at position "] {
+        let mut rebuilt = String::with_capacity(work.len());
+        let mut rest = work.as_str();
+        while let Some(end_idx) = rest.find(suffix) {
+            let prefix = &rest[..end_idx];
+            if let Some(word_pos) = prefix.rfind("word ") {
+                rebuilt.push_str(&prefix[..word_pos]);
+                rebuilt.push_str("word <REDACTED>");
+                rebuilt.push_str(suffix);
+                rest = &rest[end_idx.saturating_add(suffix.len())..];
+            } else {
+                rebuilt.push_str(&rest[..end_idx.saturating_add(suffix.len())]);
+                rest = &rest[end_idx.saturating_add(suffix.len())..];
+            }
+        }
+        rebuilt.push_str(rest);
+        work = rebuilt;
+    }
+
+    // Also redact any quoted substrings (`"..."`).
+    let mut out = String::with_capacity(work.len());
+    let mut chars = work.chars().peekable();
     let mut in_quotes = false;
     while let Some(ch) = chars.next() {
         if in_quotes {
@@ -843,7 +904,7 @@ fn redact_grpc_log_message(full_method: &str, msg: &str) -> String {
             out.push(ch);
         }
     }
-    out
+    sanitize_log_controls(&out)
 }
 
 const fn hex_nibble(b: u8) -> Option<u8> {
@@ -868,12 +929,46 @@ mod tests {
 
     #[test]
     fn redact_grpc_log_message_scrubs_decode_seed_words_only() {
-        let err_msg = r#"word "aardvark" is not in the wordlist"#;
-        let scrubbed = redact_grpc_log_message("/walletrpc.SeedService/DecodeSeed", err_msg);
+        let quoted = r#"word "aardvark" is not in the wordlist"#;
+        let scrubbed = redact_grpc_log_message("/walletrpc.SeedService/DecodeSeed", quoted);
         assert!(!scrubbed.contains("aardvark"));
         assert!(scrubbed.contains("\"<REDACTED>\""));
 
-        let other = redact_grpc_log_message("/walletrpc.WalletService/Balance", err_msg);
-        assert_eq!(other, err_msg);
+        // Actual unquoted purse_seed::WordError::Display formats (ADR-0017 S7 / QK-0729).
+        let unquoted_unknown = "word topsecretword is not in the PGP word list";
+        let s1 = redact_grpc_log_message("/walletrpc.SeedService/DecodeSeed", unquoted_unknown);
+        assert!(!s1.contains("topsecretword"));
+        assert_eq!(s1, "word <REDACTED> is not in the PGP word list");
+
+        let unquoted_pos =
+            "word aardvark\nforged is not valid at position 1, check for missing words";
+        let s2 = redact_grpc_log_message("/walletrpc.SeedService/DecodeSeed", unquoted_pos);
+        assert!(!s2.contains("aardvark"));
+        assert!(!s2.contains("forged"));
+        assert!(!s2.contains('\n'));
+        assert_eq!(
+            s2,
+            "word <REDACTED> is not valid at position 1, check for missing words"
+        );
+
+        let other = redact_grpc_log_message("/walletrpc.WalletService/Balance", quoted);
+        assert_eq!(other, quoted);
+
+        let injected = redact_grpc_log_message("/walletrpc.WalletService/Balance", "bad\r\nforged");
+        assert_eq!(injected, r"bad\r\nforged");
+    }
+
+    #[test]
+    fn rewrite_tonic_oversize_msg_handles_recv_and_send() {
+        let recv = "Error, decoded message length too large: found 5000000 bytes, the limit is: 4194304 bytes";
+        assert_eq!(
+            rewrite_tonic_oversize_msg(recv).as_deref(),
+            Some("grpc: received message larger than max (5000000 vs. 4194304)")
+        );
+        let send = "Error, encoded message length too large: found 2147483648 bytes, the limit is: 2147483647 bytes";
+        assert_eq!(
+            rewrite_tonic_oversize_msg(send).as_deref(),
+            Some("grpc: trying to send message larger than max (2147483648 vs. 2147483647)")
+        );
     }
 }

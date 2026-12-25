@@ -8,6 +8,9 @@
 //! and strict non-200 [`ErrorResponse`] decoding.
 
 use std::collections::BTreeMap;
+use std::fmt;
+
+use zeroize::Zeroize;
 
 use serde_json::{Map, Value};
 
@@ -80,7 +83,7 @@ pub struct FeeAddressResponse {
 }
 
 /// `POST /api/v3/payfee` request (`types.PayFeeRequest`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct PayFeeRequest {
     /// Client Unix timestamp in seconds.
     pub timestamp: i64,
@@ -88,7 +91,7 @@ pub struct PayFeeRequest {
     pub ticket_hash: String,
     /// Lowercase hex full serialization of the signed fee transaction.
     pub fee_tx: String,
-    /// WIF-encoded voting private key.
+    /// WIF-encoded voting private key (zeroized on drop and redacted in `Debug`).
     pub voting_key: String,
     /// Agenda ID -> choice ID map (always serialized as `{}` when empty).
     pub vote_choices: BTreeMap<String, String>,
@@ -98,13 +101,48 @@ pub struct PayFeeRequest {
     pub treasury_policy: BTreeMap<String, String>,
 }
 
+impl fmt::Debug for PayFeeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PayFeeRequest")
+            .field("timestamp", &self.timestamp)
+            .field("ticket_hash", &self.ticket_hash)
+            .field("fee_tx", &self.fee_tx)
+            .field("voting_key", &"<REDACTED>")
+            .field("vote_choices", &self.vote_choices)
+            .field("tspend_policy", &self.tspend_policy)
+            .field("treasury_policy", &self.treasury_policy)
+            .finish()
+    }
+}
+
+impl Drop for PayFeeRequest {
+    fn drop(&mut self) {
+        self.voting_key.zeroize();
+    }
+}
+
 /// `POST /api/v3/payfee` response (`types.PayFeeResponse`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct PayFeeResponse {
     /// Server Unix timestamp in seconds.
     pub timestamp: i64,
-    /// Exact request bytes echoed by the server.
+    /// Exact request bytes echoed by the server (zeroized on drop and redacted in `Debug`).
     pub request: Vec<u8>,
+}
+
+impl fmt::Debug for PayFeeResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PayFeeResponse")
+            .field("timestamp", &self.timestamp)
+            .field("request", &"<REDACTED>")
+            .finish()
+    }
+}
+
+impl Drop for PayFeeResponse {
+    fn drop(&mut self) {
+        self.request.zeroize();
+    }
 }
 
 /// `POST /api/v3/setvotechoices` request (`types.SetVoteChoicesRequest`).

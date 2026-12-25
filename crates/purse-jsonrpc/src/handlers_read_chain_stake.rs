@@ -24,10 +24,11 @@ const TX_VERSION_TREASURY: u16 = 3;
 use purse_ctx::Ctx;
 use purse_dcrutil::Amount;
 use purse_errors::Kind;
-use purse_rpctypes::results::{
-    get_cfilter_v2_result, get_peer_info_result, get_stake_info_result, get_tickets_result,
-    get_vote_choices_result, info_result, sync_status_result, ticket_info_result,
-    treasury_policy_result, tspend_policy_result, wallet_info_result,
+use purse_rpctypes::results::cached::{
+    get_cfilter_v2_result, get_peer_info_result_slice, get_stake_info_result, get_tickets_result,
+    get_vote_choices_result, info_result, sync_status_result, ticket_info_result_slice,
+    treasury_policy_result, treasury_policy_result_slice, tspend_policy_result,
+    tspend_policy_result_slice, wallet_info_result,
 };
 use purse_udb::treasury::{TREASURY_VOTE_NO, TREASURY_VOTE_YES};
 use purse_wallet::{
@@ -423,7 +424,7 @@ pub fn handle_get_cfilter_v2(
         GoValue::String(hex_encode(filter.bytes())),
         GoValue::String(hex_encode(&key)),
     ]);
-    Ok(encode_go(&get_cfilter_v2_result(), &val))
+    Ok(encode_go(get_cfilter_v2_result(), &val))
 }
 
 // -----------------------------------------------------------------------------
@@ -512,7 +513,7 @@ pub fn handle_get_info(
         GoValue::Float64(relay_fee),
         GoValue::String(errors_str),
     ]);
-    Ok(encode_go(&info_result(), &val))
+    Ok(encode_go(info_result(), &val))
 }
 
 /// `walletinfo` (`methods.go:5468-5541`).
@@ -601,7 +602,7 @@ pub fn handle_wallet_info(
         GoValue::String(birth_hash),
         GoValue::Uint(u64::from(birth_height)),
     ]);
-    Ok(encode_go(&wallet_info_result(), &val))
+    Ok(encode_go(wallet_info_result(), &val))
 }
 
 /// `getwalletfee` (`methods.go:2848-2855`).
@@ -644,10 +645,10 @@ pub fn handle_get_peer_info(
                 let raw = caller
                     .call_raw(ctx, "getpeerinfo", &[])
                     .map_err(|err| err.into_rpc_error())?;
-                let ty = get_peer_info_result().slice();
-                let decoded = gojson::decode(&ty, &raw)
+                let ty = get_peer_info_result_slice();
+                let decoded = gojson::decode(ty, &raw)
                     .map_err(|err| rpc_error(err_rpc_internal().code, format!("{err:?}")))?;
-                return Ok(encode_go(&ty, &decoded));
+                return Ok(encode_go(ty, &decoded));
             }
             let _ = w.network_backend().map_err(|err| convert_any_error(&err))?;
             Ok("null".to_string())
@@ -674,7 +675,7 @@ pub fn handle_get_peer_info(
                 })
                 .collect();
             Ok(encode_go(
-                &get_peer_info_result().slice(),
+                get_peer_info_result_slice(),
                 &GoValue::Array(items),
             ))
         }
@@ -729,7 +730,7 @@ pub fn handle_sync_status(
         GoValue::Bool(wallet_best_block_too_old),
         GoValue::Float32(headers_fetch_progress),
     ]);
-    Ok(encode_go(&sync_status_result(), &val))
+    Ok(encode_go(sync_status_result(), &val))
 }
 
 /// `validatepredcp0005cf` (`methods.go:5392-5400`, ADR-0019 FB3).
@@ -797,7 +798,7 @@ pub fn handle_get_stake_info(
         GoValue::Float64(proportion_missed),
         GoValue::Uint(u64::from(sinfo.expired)),
     ]);
-    Ok(encode_go(&get_stake_info_result(), &val))
+    Ok(encode_go(get_stake_info_result(), &val))
 }
 
 /// `gettickets` (`methods.go:2595-2617`).
@@ -822,7 +823,7 @@ pub fn handle_get_tickets(
         .map(|h| GoValue::String(h.to_string()))
         .collect();
     let val = GoValue::Struct(vec![GoValue::Array(hash_vals)]);
-    Ok(encode_go(&get_tickets_result(), &val))
+    Ok(encode_go(get_tickets_result(), &val))
 }
 
 /// `ticketinfo` (`methods.go:4402-4482`).
@@ -918,7 +919,7 @@ pub fn handle_ticket_info(
     .map_err(|err| convert_any_error(&err))?;
 
     Ok(encode_go(
-        &ticket_info_result().slice(),
+        ticket_info_result_slice(),
         &GoValue::Array(results),
     ))
 }
@@ -967,7 +968,7 @@ pub fn handle_get_vote_choices(
         GoValue::Uint(u64::from(version)),
         GoValue::Array(choice_vals),
     ]);
-    Ok(encode_go(&get_vote_choices_result(), &val))
+    Ok(encode_go(get_vote_choices_result(), &val))
 }
 
 /// `treasurypolicy` (`methods.go:3792-3852`).
@@ -999,7 +1000,7 @@ pub fn handle_treasury_policy(
             GoValue::String(policy.to_string()),
             GoValue::String(ticket_opt.unwrap_or("").to_string()),
         ]);
-        return Ok(encode_go(&treasury_policy_result(), &val));
+        return Ok(encode_go(treasury_policy_result(), &val));
     }
 
     let policies = w.treasury_key_policies();
@@ -1020,7 +1021,7 @@ pub fn handle_treasury_policy(
         })
         .collect();
     Ok(encode_go(
-        &treasury_policy_result().slice(),
+        treasury_policy_result_slice(),
         &GoValue::Array(items),
     ))
 }
@@ -1054,7 +1055,7 @@ pub fn handle_tspend_policy(
             GoValue::String(policy.to_string()),
             GoValue::String(ticket_opt.unwrap_or("").to_string()),
         ]);
-        return Ok(encode_go(&tspend_policy_result(), &val));
+        return Ok(encode_go(tspend_policy_result(), &val));
     }
 
     let tspends = w.get_all_tspends();
@@ -1075,7 +1076,7 @@ pub fn handle_tspend_policy(
         })
         .collect();
     Ok(encode_go(
-        &tspend_policy_result().slice(),
+        tspend_policy_result_slice(),
         &GoValue::Array(items),
     ))
 }

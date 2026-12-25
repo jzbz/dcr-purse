@@ -65,37 +65,64 @@ fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
-struct DumpVisitor<'w> {
-    out: BufWriter<&'w mut dyn Write>,
+/// Streams lower-case hex into `w` using a fixed stack buffer so dumping large
+/// values never allocates a line buffer proportional to value length.
+fn write_hex<W: Write>(w: &mut W, bytes: &[u8]) -> std::io::Result<()> {
+    const RAW_CHUNK: usize = 4096;
+    let mut chunk_buf = [0u8; RAW_CHUNK * 2];
+    for chunk in bytes.chunks(RAW_CHUNK) {
+        let mut dst = 0usize;
+        for &b in chunk {
+            chunk_buf[dst] = HEX[usize::from(b >> 4)];
+            chunk_buf[dst.saturating_add(1)] = HEX[usize::from(b & 0x0f)];
+            dst = dst.saturating_add(2);
+        }
+        w.write_all(&chunk_buf[..dst])?;
+    }
+    Ok(())
+}
+
+struct HashingWriter<'w> {
+    out: &'w mut dyn Write,
     hasher: Sha256,
-    entries: u64,
     bytes: u64,
+}
+
+impl Write for HashingWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.out.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.bytes = self.bytes.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
+struct DumpVisitor<'w> {
+    out: BufWriter<HashingWriter<'w>>,
+    entries: u64,
     /// Path of the innermost open bucket. Memory stays linear in the
     /// nesting depth: each level appends to it and `lens` remembers where
     /// to cut it back to.
     path: Vec<u8>,
     lens: Vec<usize>,
-    line: Vec<u8>,
 }
 
 impl DumpVisitor<'_> {
-    fn emit(&mut self) -> Result<()> {
-        self.line.push(b'\n');
-        self.hasher.update(&self.line);
-        self.out.write_all(&self.line)?;
-        self.entries = self.entries.saturating_add(1);
-        self.bytes = self.bytes.saturating_add(self.line.len() as u64);
+    fn write_prefix(&mut self, kind: u8) -> Result<()> {
+        self.out.write_all(&[kind, b' '])?;
+        self.out.write_all(&self.path)?;
+        self.out.write_all(b" ")?;
         Ok(())
     }
 
-    fn start_line(&mut self, kind: u8) -> Vec<u8> {
-        let mut line = std::mem::take(&mut self.line);
-        line.clear();
-        line.push(kind);
-        line.push(b' ');
-        line.extend_from_slice(&self.path);
-        line.push(b' ');
-        line
+    fn finish_line(&mut self) -> Result<()> {
+        self.out.write_all(b"\n")?;
+        self.entries = self.entries.saturating_add(1);
+        Ok(())
     }
 }
 
@@ -107,12 +134,10 @@ impl<'db> Visitor<'db> for DumpVisitor<'_> {
             self.lens.push(1);
             return Ok(());
         };
-        let mut line = self.start_line(b'b');
-        push_hex(&mut line, name);
-        line.push(b' ');
-        line.extend_from_slice(bucket.sequence().to_string().as_bytes());
-        self.line = line;
-        self.emit()?;
+        self.write_prefix(b'b')?;
+        write_hex(&mut self.out, name)?;
+        write!(self.out, " {}", bucket.sequence())?;
+        self.finish_line()?;
         self.lens.push(self.path.len());
         if self.path.len() > 1 {
             self.path.push(b'/');
@@ -137,12 +162,11 @@ impl<'db> Visitor<'db> for DumpVisitor<'_> {
             // The line is written on entering the bucket.
             return Ok(true);
         }
-        let mut line = self.start_line(b'k');
-        push_hex(&mut line, item.key());
-        line.push(b' ');
-        push_hex(&mut line, item.raw_value());
-        self.line = line;
-        self.emit()?;
+        self.write_prefix(b'k')?;
+        write_hex(&mut self.out, item.key())?;
+        self.out.write_all(b" ")?;
+        write_hex(&mut self.out, item.raw_value())?;
+        self.finish_line()?;
         Ok(false)
     }
 }
@@ -156,20 +180,22 @@ pub fn dump(db: &Db, out: &mut dyn Write) -> Result<DumpSummary> {
 /// Writes the canonical dump of `bucket` and everything below it, with
 /// paths relative to the bucket (it is written as if it were the root).
 pub fn dump_bucket(bucket: &Bucket<'_>, out: &mut dyn Write) -> Result<DumpSummary> {
-    let mut v = DumpVisitor {
-        out: BufWriter::with_capacity(1 << 20, out),
+    let hw = HashingWriter {
+        out,
         hasher: Sha256::new(),
-        entries: 0,
         bytes: 0,
+    };
+    let mut v = DumpVisitor {
+        out: BufWriter::with_capacity(1 << 20, hw),
+        entries: 0,
         path: b"/".to_vec(),
         lens: Vec::new(),
-        line: Vec::new(),
     };
     walk(bucket, &mut v)?;
-    v.out.flush()?;
+    let hw = v.out.into_inner().map_err(|e| e.into_error())?;
     Ok(DumpSummary {
         entries: v.entries,
-        bytes: v.bytes,
-        sha256: v.hasher.finalize().into(),
+        bytes: hw.bytes,
+        sha256: hw.hasher.finalize().into(),
     })
 }

@@ -64,8 +64,18 @@ pub(crate) fn handle_account_sync_address_index(
     let index_raw = req_i64(fields, 2)?;
 
     let account = account_number_or_not_found(&w, acct_name)?;
-    let branch = branch_raw as u32;
-    let index = index_raw as u32;
+    let branch = u32::try_from(branch_raw).map_err(|_| {
+        rpc_error(
+            codes::INVALID_PARAMETER,
+            format!("account branch {branch_raw} out of range"),
+        )
+    })?;
+    let index = u32::try_from(index_raw).map_err(|_| {
+        rpc_error(
+            codes::INVALID_PARAMETER,
+            format!("child index {index_raw} exceeds the maximum child index for an account"),
+        )
+    })?;
 
     if index >= HARDENED_KEY_START {
         return Err(rpc_error(

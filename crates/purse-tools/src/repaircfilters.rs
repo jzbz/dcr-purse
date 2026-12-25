@@ -235,6 +235,8 @@ pub fn run_repaircfilters_with_io<R: BufRead, W: Write>(
     let mut read_offset: usize = 0;
     let mut hasher = Blake256::new();
 
+    let mut list_json = String::with_capacity(READ_BUF_SIZE.saturating_mul(2).saturating_add(1024));
+
     let stream_res: Result<(), String> = (|| {
         loop {
             let n = file
@@ -242,7 +244,9 @@ pub fn run_repaircfilters_with_io<R: BufRead, W: Write>(
                 .map_err(|e| format!("cfiltersfile read error: {e}"))?;
             let total = read_offset.saturating_add(n);
             let mut pos: usize = 0;
-            let mut batch: Vec<String> = Vec::new();
+            let mut batch_count: usize = 0;
+            list_json.clear();
+            list_json.push('[');
 
             while total.saturating_sub(pos) >= 2 {
                 let len_hi = buf[pos];
@@ -255,21 +259,26 @@ pub fn run_repaircfilters_with_io<R: BufRead, W: Write>(
                 }
                 let filter_bytes = &buf[data_start..rec_end];
                 hasher.update(filter_bytes);
-                batch.push(encode_hex_lower(filter_bytes));
+                if batch_count > 0 {
+                    list_json.push(',');
+                }
+                list_json.push('"');
+                push_hex_lower(&mut list_json, filter_bytes);
+                list_json.push('"');
+                batch_count = batch_count.saturating_add(1);
                 pos = rec_end;
             }
 
-            if !batch.is_empty() {
+            if batch_count > 0 {
+                list_json.push(']');
                 let h_raw = RawValue::from_string(height.to_string())
                     .map_err(|e| format!("failed to import cfilters: {e}"))?;
-                let list_json = serde_json::to_string(&batch)
-                    .map_err(|e| format!("failed to import cfilters: {e}"))?;
-                let list_raw = RawValue::from_string(list_json)
+                let list_raw = RawValue::from_string(list_json.clone())
                     .map_err(|e| format!("failed to import cfilters: {e}"))?;
                 client
                     .call_void(&ctx, "importcfiltersv2", &[h_raw, list_raw])
                     .map_err(|e| format!("failed to import cfilters: {e}"))?;
-                let batch_len = i32::try_from(batch.len()).unwrap_or(i32::MAX);
+                let batch_len = i32::try_from(batch_count).unwrap_or(i32::MAX);
                 height = height.wrapping_add(batch_len);
             }
 
@@ -378,12 +387,11 @@ fn option_specs() -> [OptSpec; 6] {
     ]
 }
 
-fn encode_hex_lower(bytes: &[u8]) -> String {
+fn push_hex_lower(out: &mut String, bytes: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    out.reserve(bytes.len().saturating_mul(2));
     for &b in bytes {
         out.push(HEX[usize::from(b >> 4)] as char);
         out.push(HEX[usize::from(b & 0x0f)] as char);
     }
-    out
 }

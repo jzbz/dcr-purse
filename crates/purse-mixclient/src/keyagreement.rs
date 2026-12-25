@@ -276,8 +276,27 @@ impl Drop for SharedSecrets {
     }
 }
 
-/// Compact XOR-folded DC-net and slot-reservation pads computed for one peer.
-pub type SharedPads = (Vec<Vec<Vec<u8>>>, Vec<Vec<[u8; 20]>>);
+/// Compact XOR-folded DC-net and slot-reservation pads computed for one peer,
+/// zeroized automatically on drop.
+pub(crate) struct SharedPads {
+    pub(crate) sr_secrets: Vec<Vec<Vec<u8>>>,
+    pub(crate) dc_pads: Vec<Vec<[u8; 20]>>,
+}
+
+impl Drop for SharedPads {
+    fn drop(&mut self) {
+        for row in &mut self.sr_secrets {
+            for cell in row {
+                cell.zeroize();
+            }
+        }
+        for row in &mut self.dc_pads {
+            for elem in row {
+                elem.zeroize();
+            }
+        }
+    }
+}
 
 impl Kx {
     /// Generate a mixing identity's ECDH and `sntrup4591761` key pairs from
@@ -511,6 +530,18 @@ impl Kx {
         compute_dc: bool,
     ) -> Result<SharedPads, KeyAgreementError> {
         let peer_count = mcounts.len();
+        if k.ecdh_public_keys.len() != peer_count {
+            return Err(KeyAgreementError::EcdhKeyCountMismatch {
+                got: k.ecdh_public_keys.len(),
+                want: peer_count,
+            });
+        }
+        if k.ciphertexts.len() != peer_count {
+            return Err(KeyAgreementError::CiphertextCountMismatch {
+                got: k.ciphertexts.len(),
+                want: peer_count,
+            });
+        }
         let my_idx = k.my_index as usize;
         if my_idx >= peer_count {
             return Err(KeyAgreementError::MyIndexOutOfRange {
@@ -526,22 +557,6 @@ impl Kx {
         }
 
         let mcount = mcounts[my_idx];
-        let mtot: u32 = mcounts.iter().copied().sum();
-        let mtot_usize = mtot as usize;
-
-        let mut sr_secrets = vec![vec![Vec::new(); mtot_usize]; mcount as usize];
-        let mut dc_pads = if compute_dc {
-            vec![vec![[0u8; 20]; mtot_usize]; mcount as usize]
-        } else {
-            Vec::new()
-        };
-
-        let sid_len = sid.len();
-        let key_end = sid_len.saturating_add(32);
-        let total_len = key_end.saturating_add(4);
-        let mut preimage = Zeroizing::new(vec![0u8; total_len]);
-        preimage[..sid_len].copy_from_slice(sid);
-
         let mut peer_shared_keys: Vec<Option<Zeroizing<[u8; 32]>>> = Vec::with_capacity(peer_count);
         if mcount > 0 {
             for peer_usize in 0..peer_count {
@@ -576,6 +591,121 @@ impl Kx {
             }
         }
 
+        Ok(self.derive_pads_from_shared_keys(
+            &peer_shared_keys,
+            k.my_index,
+            sid,
+            mcounts,
+            compute_dc,
+        ))
+    }
+
+    /// Compute SR shared secrets and optional pre-folded DC-net XOR pads using
+    /// already-recovered per-peer `sntrup4591761` cleartexts (used by blame
+    /// Stage 4 after Stage 2 has verified every peer's ciphertexts against
+    /// their recovered PRNGs, avoiding `n^2` redundant decapsulations).
+    pub(crate) fn shared_pads_from_cleartexts(
+        &self,
+        ecdh_public_keys: &[PublicKey],
+        my_index: u32,
+        peer_pq_cleartexts: &[&SntrupSharedKey],
+        sid: &[u8],
+        mcounts: &[u32],
+        compute_dc: bool,
+    ) -> Result<SharedPads, KeyAgreementError> {
+        let peer_count = mcounts.len();
+        if ecdh_public_keys.len() != peer_count {
+            return Err(KeyAgreementError::EcdhKeyCountMismatch {
+                got: ecdh_public_keys.len(),
+                want: peer_count,
+            });
+        }
+        if peer_pq_cleartexts.len() != peer_count {
+            return Err(KeyAgreementError::CiphertextCountMismatch {
+                got: peer_pq_cleartexts.len(),
+                want: peer_count,
+            });
+        }
+        let my_idx = my_index as usize;
+        if my_idx >= peer_count {
+            return Err(KeyAgreementError::MyIndexOutOfRange {
+                my_index,
+                peer_count,
+            });
+        }
+        if self.pq_cleartexts.len() != peer_count {
+            return Err(KeyAgreementError::CleartextCountMismatch {
+                got: self.pq_cleartexts.len(),
+                want: peer_count,
+            });
+        }
+
+        let mcount = mcounts[my_idx];
+        let mut peer_shared_keys: Vec<Option<Zeroizing<[u8; 32]>>> = Vec::with_capacity(peer_count);
+        if mcount > 0 {
+            for peer_usize in 0..peer_count {
+                let peer = peer_usize as u32;
+                if peer == my_index && mcount == 1 {
+                    peer_shared_keys.push(None);
+                    continue;
+                }
+                let mut shared_key =
+                    ecdh_shared_key(&self.ecdh_private_key, &ecdh_public_keys[peer_usize]);
+                for (dst, &src) in shared_key
+                    .iter_mut()
+                    .zip(peer_pq_cleartexts[peer_usize].as_bytes().iter())
+                {
+                    *dst ^= src;
+                }
+                if peer != my_index {
+                    for (dst, &src) in shared_key
+                        .iter_mut()
+                        .zip(self.pq_cleartexts[peer_usize].as_bytes().iter())
+                    {
+                        *dst ^= src;
+                    }
+                }
+                peer_shared_keys.push(Some(shared_key));
+            }
+        }
+
+        Ok(
+            self.derive_pads_from_shared_keys(
+                &peer_shared_keys,
+                my_index,
+                sid,
+                mcounts,
+                compute_dc,
+            ),
+        )
+    }
+
+    fn derive_pads_from_shared_keys(
+        &self,
+        peer_shared_keys: &[Option<Zeroizing<[u8; 32]>>],
+        my_index: u32,
+        sid: &[u8],
+        mcounts: &[u32],
+        compute_dc: bool,
+    ) -> SharedPads {
+        let my_idx = my_index as usize;
+        let mcount = mcounts[my_idx];
+        let mtot: u32 = mcounts.iter().copied().sum();
+        let mtot_usize = mtot as usize;
+
+        let mut sr_secrets = vec![vec![Vec::new(); mtot_usize]; mcount as usize];
+        let mut dc_pads = if compute_dc {
+            vec![vec![[0u8; 20]; mtot_usize]; mcount as usize]
+        } else {
+            Vec::new()
+        };
+
+        let sid_len = sid.len();
+        let key_end = sid_len.saturating_add(32);
+        let total_len = key_end.saturating_add(4);
+        let mut preimage = Zeroizing::new(vec![0u8; total_len]);
+        preimage[..sid_len].copy_from_slice(sid);
+
         let mut tmp_msg = Zeroizing::new([0u8; 20]);
         for i in 0..mcount {
             let mut m = 0usize;
@@ -589,17 +719,16 @@ impl Kx {
                 preimage[sid_len..key_end].copy_from_slice(&**shared_key);
 
                 for j in 0..peer_mcount {
-                    if k.my_index == peer && j == i {
+                    if my_index == peer && j == i {
                         m = m.saturating_add(1);
                         continue;
                     }
 
-                    let (seed_counter, nonce) =
-                        if k.my_index > peer || (k.my_index == peer && j > i) {
-                            (j, i)
-                        } else {
-                            (i, j)
-                        };
+                    let (seed_counter, nonce) = if my_index > peer || (my_index == peer && j > i) {
+                        (j, i)
+                    } else {
+                        (i, j)
+                    };
                     preimage[key_end..total_len].copy_from_slice(&seed_counter.to_le_bytes());
 
                     let mut prng_seed = Zeroizing::new(blake256::sum256(&preimage));
@@ -621,7 +750,10 @@ impl Kx {
             }
         }
 
-        Ok((sr_secrets, dc_pads))
+        SharedPads {
+            sr_secrets,
+            dc_pads,
+        }
     }
 }
 

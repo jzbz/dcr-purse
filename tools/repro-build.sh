@@ -26,6 +26,11 @@ TAG="$1"
 OUT_DIR="$2"
 TARGET="x86_64-unknown-linux-gnu"
 
+if [[ ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || [[ "$TAG" == *".."* ]]; then
+  echo "repro-build: invalid version tag '${TAG}'" >&2
+  exit 2
+fi
+
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
 RUSTC_SYSROOT="$(rustc --print sysroot)"
@@ -36,6 +41,7 @@ if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
   SOURCE_DATE_EPOCH="$(git -C "$REPO_ROOT" log -1 --format=%ct HEAD)"
 fi
 export SOURCE_DATE_EPOCH
+export PURSE_RELEASE_BUILD="${PURSE_RELEASE_BUILD:-1}"
 
 # Pure-Rust rule: no crate build script may invoke a C/C++ compiler.
 # rustc links the final Linux executable through the system linker driver, so

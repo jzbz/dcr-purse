@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 use dcroxide_chaincfg::Params;
@@ -1063,8 +1063,16 @@ fn handle_ws_route(
         return;
     }
 
-    // Clear the 10 s handshake read timeout for long-lived WebSocket sessions.
-    let _ = reader.set_read_timeout(None);
+    // Only clear the 10 s read timeout once authenticated (ADR-0017 S8 / QK-0448):
+    // unauthenticated upgraded WebSocket connections keep a hard deadline until
+    // `authenticate` succeeds so idle clients cannot hold active_ws slots forever.
+    let auth_deadline = if authenticated {
+        let _ = reader.set_read_timeout(None);
+        None
+    } else {
+        let _ = reader.set_read_timeout(Some(crate::transport::RPC_READ_TIMEOUT));
+        Instant::now().checked_add(crate::transport::RPC_READ_TIMEOUT)
+    };
 
     let (session_ctx, session_cancel) = srv.base_ctx.with_cancel();
     let session_cancel = Arc::new(Mutex::new(Some(session_cancel)));
@@ -1108,6 +1116,17 @@ fn handle_ws_route(
             || closer.closed_flag().load(Ordering::SeqCst)
         {
             break;
+        }
+        // Enforce remaining pre-auth wall-clock deadline so trickle frames/pings
+        // cannot hold a WebSocket slot indefinitely before authenticating.
+        if !is_authed && let Some(dl) = auth_deadline {
+            let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            let _ = reader.set_read_timeout(Some(rem));
         }
         // RV-007: Enforce a tight 64 KiB frame limit before WebSocket authentication.
         let max_msg_size = if is_authed {
@@ -1158,6 +1177,7 @@ fn handle_ws_route(
                         break;
                     }
                     is_authed = true;
+                    let _ = reader.set_read_timeout(None);
                     let id = if is_valid_rpc_id(&req.id) {
                         req.id
                     } else {

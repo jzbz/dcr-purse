@@ -49,14 +49,15 @@ fuzz_target!(|data: &[u8]| {
         }
         _ => {
             if let Ok(s) = std::str::from_utf8(payload) {
-                let _ = normalize_vsp_url(s);
-                if let Ok(url) = ParsedUrl::parse(s) {
+                let (base, loc) = s.split_once('\n').unwrap_or((s, s));
+                let _ = normalize_vsp_url(base);
+                if let Ok(url) = ParsedUrl::parse(base) {
                     let _ = url.port();
                     let _ = url.dial_addr();
                     let _ = url.host_header();
                     let _ = url.canonical_string();
                     let _ = url.request_target();
-                    let _ = url.resolve_redirect(s);
+                    let _ = url.resolve_redirect(loc);
                 }
             }
         }

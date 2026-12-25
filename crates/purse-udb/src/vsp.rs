@@ -156,6 +156,42 @@ pub fn delete_vsp_ticket(tx: &mut WriteTx<'_>, ticket: &Hash32) -> Result<(), An
     Ok(())
 }
 
+/// Reads only the raw `VspTickets` row for `ticket` without fetching
+/// `VspHosts` or `VspPubKeys`.
+///
+/// # Errors
+///
+/// No record: kind `NotExist`, `no VSP info for ticket <hash>`. The store's.
+pub fn get_vsp_ticket_row(
+    r: &mut (impl TxRead + ?Sized),
+    ticket: &Hash32,
+) -> Result<VspTicketRow, AnyError> {
+    r.get::<VspTickets>(ticket)
+        .map_err(store_err)?
+        .ok_or_else(|| not_exist(format!("no VSP info for ticket {}", Hash(ticket.0))))
+}
+
+/// Reads the VSP host bytes for `ticket` without fetching `VspPubKeys` (empty
+/// when host id is 0).
+///
+/// # Errors
+///
+/// No record: kind `NotExist`, `no VSP info for ticket <hash>`. The store's.
+pub fn get_vsp_ticket_host(
+    r: &mut (impl TxRead + ?Sized),
+    ticket: &Hash32,
+) -> Result<Vec<u8>, AnyError> {
+    let row = get_vsp_ticket_row(r, ticket)?;
+    if row.host_id != 0
+        && let Some(host) = r
+            .get::<VspHosts>(&VspHostId(row.host_id))
+            .map_err(store_err)?
+    {
+        return Ok(host.0);
+    }
+    Ok(Vec::new())
+}
+
 /// `GetVSPTicket`: `ticket`'s record with its host and the host's public
 /// key resolved (both empty for host id 0).
 ///
@@ -167,10 +203,7 @@ pub fn get_vsp_ticket(
     r: &mut (impl TxRead + ?Sized),
     ticket: &Hash32,
 ) -> Result<VspTicket, AnyError> {
-    let row = r
-        .get::<VspTickets>(ticket)
-        .map_err(store_err)?
-        .ok_or_else(|| not_exist(format!("no VSP info for ticket {}", Hash(ticket.0))))?;
+    let row = get_vsp_ticket_row(r, ticket)?;
     let mut t = ticket_of(&row);
     if row.host_id != 0
         && let Some(host) = r

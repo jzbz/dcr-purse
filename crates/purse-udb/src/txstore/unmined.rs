@@ -396,6 +396,19 @@ impl TxStore {
         r.keys::<TxUnmined>(Bound::Unbounded, Bound::Unbounded, false, usize::MAX)
             .map_err(store_err)
     }
+
+    /// O(1) check whether at least one unmined transaction row exists without
+    /// decoding or topologically sorting `TxUnmined`.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    pub fn has_unmined_txs(&self, r: &mut (impl TxRead + ?Sized)) -> Result<bool, AnyError> {
+        Ok(!r
+            .keys::<TxUnmined>(Bound::Unbounded, Bound::Unbounded, false, 1)
+            .map_err(store_err)?
+            .is_empty())
+    }
 }
 
 /// Records a ticket in the ticket set unless it is there (Go's value −1 is

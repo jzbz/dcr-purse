@@ -134,16 +134,14 @@ fuzz_target!(|data: &[u8]| {
             stream.extend_from_slice(&tail);
             stream.extend_from_slice(&tail[..POLY]);
             let mut src = finite(&stream);
-            let (pk, sk) = generate_key(&mut src).expect("enough for a rejected g");
-            let mut consumed = finite(&stream);
-            // Replay to count what was drawn: two polynomials, or three
-            // when the chosen g was rejected.
             let mut drawn = 0usize;
-            let mut count = |buf: &mut [u8]| {
-                drawn += buf.len();
-                consumed(buf)
+            let (pk, sk) = {
+                let mut count = |buf: &mut [u8]| {
+                    drawn += buf.len();
+                    src(buf)
+                };
+                generate_key(&mut count).expect("enough for a rejected g")
             };
-            generate_key(&mut count).expect("the same stream");
             if drawn == 3 * POLY {
                 let (pk2, sk2) = generate_key(&mut finite(&tail)).expect("two polynomials");
                 assert_eq!(pk, pk2, "a rejected g changed the key");
@@ -156,15 +154,24 @@ fuzz_target!(|data: &[u8]| {
             assert!(bool::from(ok) && bool::from(k.ct_eq(&k2)));
         }
         _ => {
-            let rest = &rest[..rest.len().min(2 * POLY + 8)];
-            let mut src = finite(rest);
+            // Expand into a fuzzed finite stream up to 3 * POLY + 8 bytes so
+            // short-stream exhaustion AND successful keygen/encapsulate are both
+            // reachable even under `-max_len=4096`.
+            let max_len = 3 * POLY + 8;
+            let target_len = match rest {
+                [lo, hi, ..] => usize::from(u16::from_le_bytes([*lo, *hi])) % (max_len + 1),
+                _ => rest.len(),
+            };
+            let mut buf = vec![0u8; target_len];
+            expander(rest)(&mut buf).expect("endless");
+            let mut src = finite(&buf);
             match generate_key(&mut src) {
                 Ok((pk, _)) => {
-                    assert!(rest.len() >= 2 * POLY);
+                    assert!(target_len >= 2 * POLY);
                     let _ = encapsulate(&mut src, &pk);
                 }
                 // Too short for g and f, or for a rejected g and then f.
-                Err(()) => assert!(rest.len() < 3 * POLY),
+                Err(()) => assert!(target_len < 3 * POLY),
             }
         }
     }

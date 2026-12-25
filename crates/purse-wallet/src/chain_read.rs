@@ -776,14 +776,24 @@ impl Wallet {
                 let (h, ht) = self.tx_store().main_chain_tip(r)?;
                 (Hash(h.0), ht)
             }
-            Some(n) => (n.hash, n.header.height as i32),
+            Some(n) => (
+                n.hash,
+                i32::try_from(n.header.height)
+                    .map_err(|_| e!(Kind::Invalid, "sidechain block height exceeds i32::MAX"))?,
+            ),
         };
 
         let first_height = height;
         let mut locators = Vec::with_capacity(16);
         locators.push(first_hash);
 
-        let side_base = sidechain.first().map(|n| n.header.height as i32);
+        let side_base = match sidechain.first() {
+            Some(n) => Some(
+                i32::try_from(n.header.height)
+                    .map_err(|_| e!(Kind::Invalid, "sidechain block height exceeds i32::MAX"))?,
+            ),
+            None => None,
+        };
         let mut step: i32 = 1;
         while height >= 0 {
             if let Some(base) = side_base
@@ -863,12 +873,14 @@ impl Wallet {
         }
         let (tip_hash, _) = self.main_chain_tip();
         if bs.set_from_height {
+            let birth_height = i32::try_from(bs.height)
+                .map_err(|_| e!(OP, Kind::Invalid, "birth height exceeds i32::MAX"))?;
             let bh = self
                 .store()
                 .view(|tx| -> Result<_, AnyError> {
                     let mut r = tx;
                     self.tx_store()
-                        .get_main_chain_block_hash_for_height(&mut r, bs.height as i32)
+                        .get_main_chain_block_hash_for_height(&mut r, birth_height)
                 })
                 .map_err(wrap(OP))?;
             bs.hash = bh;

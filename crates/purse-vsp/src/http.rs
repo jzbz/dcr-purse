@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -60,10 +60,54 @@ pub struct ParsedUrl {
     pub path: String,
 }
 
+fn contains_unsafe_url_chars(s: &str) -> bool {
+    s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
+fn is_non_public_host(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    let Ok(ip) = host.parse::<IpAddr>() else {
+        return false;
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return mapped.is_loopback()
+                    || mapped.is_private()
+                    || mapped.is_link_local()
+                    || mapped.is_unspecified()
+                    || mapped.is_broadcast()
+                    || (mapped.octets()[0] == 100 && (mapped.octets()[1] & 0xc0) == 64);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
+}
+
 impl ParsedUrl {
     /// Parses an `http://` or `https://` URL.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
+        if contains_unsafe_url_chars(trimmed) {
+            return Err(format!(
+                "invalid URL {raw:?}: contains whitespace or control characters"
+            ));
+        }
         let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
             return Err(format!("invalid URL {raw:?}: missing scheme"));
         };
@@ -83,6 +127,9 @@ impl ParsedUrl {
         };
         if authority.is_empty() {
             return Err(format!("invalid URL {raw:?}: empty host"));
+        }
+        if authority.contains('@') {
+            return Err(format!("invalid URL {raw:?}: userinfo not allowed"));
         }
         let (host, explicit_port) = if let Some(inner) = authority.strip_prefix('[') {
             let Some(end) = inner.find(']') else {
@@ -170,21 +217,45 @@ impl ParsedUrl {
         }
     }
 
+    /// Returns whether two URLs share the same scheme, host (case-insensitive),
+    /// and effective port.
+    #[must_use]
+    pub fn same_origin(&self, other: &Self) -> bool {
+        self.scheme == other.scheme
+            && self.host.eq_ignore_ascii_case(&other.host)
+            && self.port() == other.port()
+    }
+
     /// Resolves a redirect `Location` header relative to this URL.
     pub fn resolve_redirect(&self, location: &str) -> Result<Self, String> {
         let loc = location.trim();
-        if loc.starts_with("http://") || loc.starts_with("https://") {
+        if contains_unsafe_url_chars(loc) {
+            return Err(format!(
+                "invalid redirect {location:?}: contains whitespace or control characters"
+            ));
+        }
+        if loc
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || loc
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        {
             return Self::parse(loc);
         }
         if loc.starts_with("//") {
             return Self::parse(&format!("{}:{loc}", self.scheme));
         }
-        if loc.starts_with('/') {
+        let loc_no_frag = match loc.find('#') {
+            Some(h) => &loc[..h],
+            None => loc,
+        };
+        if loc_no_frag.starts_with('/') {
             return Ok(Self {
                 scheme: self.scheme.clone(),
                 host: self.host.clone(),
                 explicit_port: self.explicit_port,
-                path: loc.to_string(),
+                path: loc_no_frag.to_string(),
             });
         }
         let base_dir = match self.path.rfind('/') {
@@ -195,7 +266,7 @@ impl ParsedUrl {
             scheme: self.scheme.clone(),
             host: self.host.clone(),
             explicit_port: self.explicit_port,
-            path: format!("{base_dir}{loc}"),
+            path: format!("{base_dir}{loc_no_frag}"),
         })
     }
 }
@@ -251,43 +322,74 @@ pub(crate) fn build_tls_client_config(
     Ok(Arc::new(cfg))
 }
 
-/// Scrubs every occurrence of `"<field>":"..."` from a JSON payload string.
+/// Scrubs every occurrence of `"<field>" : "..."` (case-insensitive key name,
+/// optional JSON whitespace around `:`) from a JSON payload string.
 fn redact_json_field(text: &str, field: &str) -> String {
-    let needle = format!("\"{field}\":\"");
-    let mut rest = text;
+    let bytes = text.as_bytes();
+    let field_len = field.len();
     let mut out = String::new();
+    let mut copy_from = 0usize;
+    let mut i = 0usize;
     let mut matched = false;
-    while let Some(start) = rest.find(&needle) {
-        if !matched {
-            out.reserve(text.len());
-            matched = true;
+
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let key_start = i.saturating_add(1);
+            let key_end = key_start.saturating_add(field_len);
+            if key_end < bytes.len()
+                && bytes[key_end] == b'"'
+                && text.is_char_boundary(key_start)
+                && text.is_char_boundary(key_end)
+                && text[key_start..key_end].eq_ignore_ascii_case(field)
+            {
+                let mut j = key_end.saturating_add(1);
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j = j.saturating_add(1);
+                }
+                if j < bytes.len() && bytes[j] == b':' {
+                    j = j.saturating_add(1);
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j = j.saturating_add(1);
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        let val_start = j.saturating_add(1);
+                        if !matched {
+                            out.reserve(text.len());
+                            matched = true;
+                        }
+                        out.push_str(&text[copy_from..val_start]);
+                        out.push_str("<REDACTED>");
+                        let after_val = &text[val_start..];
+                        let mut escaped = false;
+                        let mut end_rel = after_val.len();
+                        for (off, ch) in after_val.char_indices() {
+                            if escaped {
+                                escaped = false;
+                                continue;
+                            }
+                            if ch == '\\' {
+                                escaped = true;
+                                continue;
+                            }
+                            if ch == '"' {
+                                end_rel = off;
+                                break;
+                            }
+                        }
+                        let val_end = val_start.saturating_add(end_rel);
+                        copy_from = val_end;
+                        i = val_end.saturating_add(1);
+                        continue;
+                    }
+                }
+            }
         }
-        let val_start = start.saturating_add(needle.len());
-        out.push_str(&rest[..val_start]);
-        out.push_str("<REDACTED>");
-        let after_val = &rest[val_start..];
-        let mut escaped = false;
-        let mut end_rel = after_val.len();
-        for (i, ch) in after_val.char_indices() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-                continue;
-            }
-            if ch == '"' {
-                end_rel = i;
-                break;
-            }
-        }
-        rest = &after_val[end_rel..];
+        i = i.saturating_add(1);
     }
     if !matched {
         return text.to_string();
     }
-    out.push_str(rest);
+    out.push_str(&text[copy_from..]);
     out
 }
 
@@ -312,8 +414,10 @@ pub(crate) fn execute_http(
     ctx: &Ctx,
     opts: &HttpRequestOptions<'_>,
 ) -> Result<RawHttpResponse, io::Error> {
-    let mut cur_url = ParsedUrl::parse(opts.full_url)
+    let initial_url = ParsedUrl::parse(opts.full_url)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let initial_is_non_public = is_non_public_host(&initial_url.host);
+    let mut cur_url = initial_url;
     let mut cur_method = opts.method;
     let mut cur_body = opts.body;
     let mut cur_sig = opts.client_signature_b64;
@@ -329,16 +433,35 @@ pub(crate) fn execute_http(
             if hop == MAX_REDIRECTS {
                 return Err(io::Error::other("stopped after 10 redirects"));
             }
-            cur_url = cur_url
+            let next_url = cur_url
                 .resolve_redirect(loc)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if cur_url.scheme == "https" && next_url.scheme != "https" {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing HTTPS to HTTP redirect downgrade",
+                ));
+            }
+            if !initial_is_non_public && is_non_public_host(&next_url.host) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing redirect to loopback or private address",
+                ));
+            }
+            let cross_origin = !cur_url.same_origin(&next_url);
             if resp.status == 303
                 || ((resp.status == 301 || resp.status == 302) && cur_method == "POST")
             {
                 cur_method = "GET";
                 cur_body = None;
                 cur_sig = None;
+            } else if cross_origin && (cur_body.is_some() || cur_sig.is_some()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing cross-origin redirect with sensitive request body or signature",
+                ));
             }
+            cur_url = next_url;
             continue;
         }
         return Ok(resp);
@@ -783,6 +906,43 @@ mod tests {
         assert_eq!(u.dial_addr(), "[::1]:8443");
         let r = u.resolve_redirect("/api/v3/vspinfo").unwrap();
         assert_eq!(r.canonical_string(), "https://[::1]:8443/api/v3/vspinfo");
+
+        // Case-insensitive redirect scheme.
+        let r2 = u
+            .resolve_redirect("HTTPS://vsp.example.com/api/v3/vspinfo")
+            .unwrap();
+        assert_eq!(
+            r2.canonical_string(),
+            "https://vsp.example.com/api/v3/vspinfo"
+        );
+
+        // Reject CRLF, whitespace, and userinfo injection.
+        assert!(ParsedUrl::parse("https://vsp.example.com/a\r\nX-Bad: 1").is_err());
+        assert!(ParsedUrl::parse("https://user@vsp.example.com/a").is_err());
+        assert!(u.resolve_redirect("/ok\r\nInjected: yes").is_err());
+    }
+
+    #[test]
+    fn redact_response_body_handles_whitespace_and_case() {
+        let raw = br#"{ "Request" : "{\"VotingKey\" : \"PtSecretWIF123\"}" , "votingkey" : "PtSecret2" }"#;
+        let scrubbed = redact_response_body(raw);
+        assert!(!scrubbed.contains("PtSecretWIF123"));
+        assert!(!scrubbed.contains("PtSecret2"));
+        assert!(scrubbed.contains("<REDACTED>"));
+    }
+
+    #[test]
+    fn non_public_host_detects_loopback_and_rfc1918() {
+        assert!(is_non_public_host("localhost"));
+        assert!(is_non_public_host("127.0.0.1"));
+        assert!(is_non_public_host("::1"));
+        assert!(is_non_public_host("10.0.0.1"));
+        assert!(is_non_public_host("192.168.1.1"));
+        assert!(is_non_public_host("169.254.169.254"));
+        assert!(is_non_public_host("fc00::1"));
+        assert!(is_non_public_host("::ffff:127.0.0.1"));
+        assert!(!is_non_public_host("vsp.example.com"));
+        assert!(!is_non_public_host("8.8.8.8"));
     }
 
     #[test]

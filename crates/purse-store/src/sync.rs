@@ -46,11 +46,11 @@ use crate::chain::{Caller, ChainBlock};
 use crate::error::{Error, Result};
 use crate::keys::Hash32;
 use crate::schema::{
-    BlockByHash, Blocks, CFilters, CFiltersDetached, Headers, HeadersDetached, Table,
+    BlockByHash, Blocks, CFilters, CFiltersDetached, Headers, HeadersDetached, Table, TableId,
 };
 use crate::store::{CommitMode, Store};
 use crate::txn::WriteTx;
-use crate::values::{BlockRow, CFilterRow, HeaderBytes, Tip};
+use crate::values::{BirthState, BlockRow, CFilterRow, HeaderBytes, Tip};
 
 /// The largest number of consecutive commits whose last is durable: at
 /// least one durable commit every 50 (ADR-0003 Open point 4, as decided),
@@ -121,6 +121,12 @@ impl<'s> InitialSync<'s> {
     /// before it durable.
     pub fn finish(mut self) -> Result<()> {
         self.finished = true;
+        self.flush()
+    }
+
+    /// Forces a durable commit if any relaxed batches are pending, ensuring
+    /// prior batches are fsynced before externally visible notifications fire.
+    pub fn flush_durable(&mut self) -> Result<()> {
         self.flush()
     }
 
@@ -257,6 +263,21 @@ impl SyncBatch<'_, '_> {
     /// marker).
     pub fn set_processed_marker(&mut self, hash: &Hash32) -> Result<()> {
         self.tx.set_processed_marker(hash)
+    }
+
+    /// Whether the store currently records at least one unmined transaction.
+    pub fn has_unmined_txs(&mut self) -> Result<bool> {
+        Ok(!self.tx.is_empty(TableId::TxUnmined)?)
+    }
+
+    /// Whether the `have_cfilters` flag is set in the store metadata.
+    pub fn have_cfilters(&mut self) -> Result<bool> {
+        self.tx.have_cfilters()
+    }
+
+    /// The stored wallet birthday state, if any.
+    pub fn birth_state(&mut self) -> Result<Option<BirthState>> {
+        self.tx.birth_state()
     }
 }
 

@@ -27,14 +27,14 @@ use purse_dcrutil::Amount;
 use purse_errors::{AnyError, Kind, Op, e};
 use purse_logging::SubsystemLogger;
 use purse_snacl::RandomSource;
-use purse_store::Hash32;
+use purse_store::{Hash32, VspTSpendKey, VspTreasuryKey};
 use purse_txrules::txsizes::{
     P2PKH_PK_SCRIPT_SIZE, REDEEM_P2PKH_SIG_SCRIPT_SIZE, estimate_serialize_size,
 };
 use purse_udb::treasury::{TREASURY_VOTE_NO, TREASURY_VOTE_YES};
 use purse_udb::vsp::{
     VSP_FEE_PROCESS_CONFIRMED, VSP_FEE_PROCESS_ERRORED, VSP_FEE_PROCESS_PAID,
-    VSP_FEE_PROCESS_STARTED, VspTicket as UdbVspTicket, get_vsp_ticket,
+    VSP_FEE_PROCESS_STARTED, VspTicket as UdbVspTicket, get_vsp_ticket, get_vsp_ticket_row,
     get_vsp_tickets_by_fee_status, set_vsp_ticket,
 };
 use purse_vsp::{
@@ -397,14 +397,20 @@ impl VspTicket {
         };
         let settings = w.stake_settings_lock();
         let target = Hash32(self.hash.0);
+        let start = VspTSpendKey {
+            ticket: target,
+            tspend: Hash32([0u8; 32]),
+        };
         let mut out = BTreeMap::new();
-        for (k, &policy) in &settings.vsp_tspend_policy {
-            if k.ticket == target {
-                out.insert(
-                    Hash(k.tspend.0).to_string(),
-                    policy_byte_to_str(policy).to_string(),
-                );
-            }
+        for (k, &policy) in settings
+            .vsp_tspend_policy
+            .range(start..)
+            .take_while(|(k, _)| k.ticket == target)
+        {
+            out.insert(
+                Hash(k.tspend.0).to_string(),
+                policy_byte_to_str(policy).to_string(),
+            );
         }
         out
     }
@@ -421,11 +427,17 @@ impl VspTicket {
         };
         let settings = w.stake_settings_lock();
         let target = Hash32(self.hash.0);
+        let start = VspTreasuryKey {
+            ticket: target,
+            pikey: Vec::new(),
+        };
         let mut out = BTreeMap::new();
-        for (k, &policy) in &settings.vsp_tspend_key_policy {
-            if k.ticket == target {
-                out.insert(hex_encode(&k.pikey), policy_byte_to_str(policy).to_string());
-            }
+        for (k, &policy) in settings
+            .vsp_tspend_key_policy
+            .range(start..)
+            .take_while(|(k, _)| k.ticket == target)
+        {
+            out.insert(hex_encode(&k.pikey), policy_byte_to_str(policy).to_string());
         }
         out
     }
@@ -1241,6 +1253,14 @@ impl VspFeePayment {
                         self.ticket.hash()
                     ));
                 }
+                {
+                    let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.fee_submitted = false;
+                    st.fee = Amount(0);
+                    st.fee_addr = None;
+                    st.fee_hash = Hash::default();
+                    st.fee_tx = None;
+                }
                 self.schedule(Some(JobTask::ReconcilePayment));
             }
             other => {
@@ -1587,6 +1607,14 @@ impl VspClient {
                             ticket.hash()
                         ));
                     }
+                    // Clear any pre-reserved unbuilt fee_tx so callers that
+                    // unlock inputs on error cannot leave stale inputs in state.
+                    {
+                        let mut st = fp.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        if st.fee_tx.as_ref().is_some_and(|tx| tx.tx_out.is_empty()) {
+                            st.fee_tx = None;
+                        }
+                    }
                     fp.schedule(Some(JobTask::ReconcilePayment));
                     return ticket.update_fee_errored(self.url(), self.pub_key());
                 }
@@ -1617,11 +1645,48 @@ impl VspClient {
                         if fee_hash != Hash::default()
                             && let Some(w) = self.wallet.upgrade()
                         {
-                            let _ = w.set_published(&fee_hash, true);
-                            let _ = ticket.update_fee_paid(fee_hash, self.url(), self.pub_key());
+                            if let Err(err) = w.set_published(&fee_hash, true)
+                                && let Some(l) = &self.log
+                            {
+                                l.warn(&format!(
+                                    "Ticket {}: failed to mark fee tx {fee_hash} published: {err}",
+                                    ticket.hash()
+                                ));
+                            }
+                            if let Err(err) =
+                                ticket.update_fee_paid(fee_hash, self.url(), self.pub_key())
+                                && let Some(l) = &self.log
+                            {
+                                l.warn(&format!(
+                                    "Ticket {}: failed to persist fee-paid status for {fee_hash}: {err}",
+                                    ticket.hash()
+                                ));
+                            }
                         }
                         fp.schedule(Some(JobTask::ConfirmPayment));
                         Ok(())
+                    }
+                    Err(VspSubmitError::Api {
+                        code: ErrorCode::INVALID_FEE_TX | ErrorCode::CANNOT_BROADCAST_FEE,
+                        err,
+                    }) => {
+                        {
+                            let mut st = fp.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            st.fee = Amount(0);
+                            st.fee_addr = None;
+                            st.fee_hash = Hash::default();
+                            st.fee_tx = None;
+                        }
+                        if let Err(db_err) = ticket.update_fee_errored(self.url(), self.pub_key())
+                            && let Some(l) = &self.log
+                        {
+                            l.warn(&format!(
+                                "Ticket {}: failed to persist fee-errored status: {db_err}",
+                                ticket.hash()
+                            ));
+                        }
+                        fp.schedule(Some(JobTask::ReconcilePayment));
+                        Err(err)
                     }
                     Err(VspSubmitError::Api {
                         code: ErrorCode::TICKET_CANNOT_VOTE,
@@ -2130,8 +2195,8 @@ impl Wallet {
     pub fn vsp_fee_hash_for_ticket(&self, ticket_hash: &Hash) -> Result<Hash, AnyError> {
         let fee_hash = self.store().view(|tx| -> Result<Hash, AnyError> {
             let mut r = tx;
-            let data = get_vsp_ticket(&mut r, &Hash32(ticket_hash.0))?;
-            Ok(Hash(data.fee_hash.0))
+            let row = get_vsp_ticket_row(&mut r, &Hash32(ticket_hash.0))?;
+            Ok(Hash(row.fee_hash.0))
         })?;
         if fee_hash == Hash::default() {
             return Err(e!(Kind::NotExist).into());
@@ -2144,8 +2209,8 @@ impl Wallet {
     pub fn is_vsp_ticket_confirmed(&self, ticket_hash: &Hash) -> Result<bool, AnyError> {
         self.store().view(|tx| -> Result<bool, AnyError> {
             let mut r = tx;
-            let data = get_vsp_ticket(&mut r, &Hash32(ticket_hash.0))?;
-            Ok(data.fee_tx_status == VSP_FEE_PROCESS_CONFIRMED)
+            let row = get_vsp_ticket_row(&mut r, &Hash32(ticket_hash.0))?;
+            Ok(row.fee_status == VSP_FEE_PROCESS_CONFIRMED)
         })
     }
 
@@ -2167,17 +2232,19 @@ impl Wallet {
     pub fn unprocessed_tickets(self: &Arc<Self>) -> Result<Vec<Arc<VspTicket>>, AnyError> {
         let mut hashes = Vec::new();
         self.for_unspent_unexpired_tickets(|hash| {
-            let has_fee_hash = match self.vsp_fee_hash_for_ticket(hash) {
-                Ok(_) => true,
-                Err(err) if err.is_kind(Kind::NotExist) => false,
-                Err(err) => return Err(err),
-            };
-            let confirmed = match self.is_vsp_ticket_confirmed(hash) {
-                Ok(c) => c,
-                Err(err) if err.is_kind(Kind::NotExist) => false,
-                Err(err) => return Err(err),
-            };
-            if !has_fee_hash && !confirmed {
+            let include = self.store().view(|tx| -> Result<bool, AnyError> {
+                let mut r = tx;
+                match get_vsp_ticket_row(&mut r, &Hash32(hash.0)) {
+                    Ok(row) => {
+                        let has_fee_hash = Hash(row.fee_hash.0) != Hash::default();
+                        let confirmed = row.fee_status == VSP_FEE_PROCESS_CONFIRMED;
+                        Ok(!has_fee_hash && !confirmed)
+                    }
+                    Err(err) if err.is_kind(Kind::NotExist) => Ok(true),
+                    Err(err) => Err(err),
+                }
+            })?;
+            if include {
                 hashes.push(*hash);
             }
             Ok(())

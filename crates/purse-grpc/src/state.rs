@@ -56,6 +56,8 @@ pub struct GrpcServiceContext {
     pub dial_fn: Option<DialFn>,
     /// Whether `dial_fn` routes through a proxy (`LocalPeer` DNS-leak protection).
     pub proxy_enabled: bool,
+    /// Whether `--nodcrdproxy` disables proxying for `RpcSync` connections to `dcrd`.
+    pub no_dcrd_proxy: bool,
     /// Whether `--spvdisablerelaytx` is configured (OQ4 (a)).
     pub spv_disable_relay_tx: bool,
     /// Optional daemon hook tracking active gRPC-launched syncers.
@@ -97,6 +99,7 @@ impl GrpcServiceContext {
             parent_ctx,
             dial_fn: None,
             proxy_enabled: false,
+            no_dcrd_proxy: false,
             spv_disable_relay_tx: false,
             active_sync_hook: None,
             rpc_sync_logger: None,
@@ -252,10 +255,9 @@ impl Drop for SyncGuard {
 /// Implements Go's temporary unlock pattern (`P-UNLOCK`, spec 19 §5.4.1):
 /// unlocks `wallet` with a capacity-1 channel timeout if `passphrase` is
 /// non-empty, triggers the lock channel on [`Self::fire_now`] or drop, and
-/// wipes the passphrase buffer via [`Zeroizing`].
+/// wipes the passphrase buffer immediately upon return from [`Self::acquire`].
 pub struct TempUnlockGuard {
     lock_ch: Mutex<Option<(Sender<()>, Receiver<()>)>>,
-    _secret: Zeroizing<Vec<u8>>,
 }
 
 impl TempUnlockGuard {
@@ -270,7 +272,6 @@ impl TempUnlockGuard {
         if secret.is_empty() {
             return Ok(Self {
                 lock_ch: Mutex::new(None),
-                _secret: secret,
             });
         }
         let (tx, rx) = bounded::<()>(1);
@@ -288,7 +289,6 @@ impl TempUnlockGuard {
             .map_err(|err| translate_error(&err))?;
         Ok(Self {
             lock_ch: Mutex::new(Some((tx, done_rx))),
-            _secret: secret,
         })
     }
 
@@ -305,6 +305,12 @@ impl TempUnlockGuard {
             let _ = tx.try_send(());
             let _ = done_rx.recv_timeout(Duration::from_secs(5));
         }
+    }
+
+    /// Offloads [`Self::fire_now`] onto tokio's blocking pool so async callers
+    /// never park a tokio worker thread while waiting for the wallet relock.
+    pub async fn release_async(self) {
+        let _ = tokio::task::spawn_blocking(move || drop(self)).await;
     }
 }
 

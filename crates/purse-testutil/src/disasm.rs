@@ -109,18 +109,25 @@ pub fn parse_objdump(text: &str) -> Vec<Insn> {
         }
         // Drop a trailing comment (`# 1234 <symbol>`).
         let rest = rest.split('#').next().unwrap_or("").trim();
-        if rest.is_empty() || rest.contains("nop") || rest.starts_with("int3") {
+        if rest.is_empty() {
             continue;
         }
         let (mnemonic, operands) = match rest.split_once(char::is_whitespace) {
             Some((m, o)) => (m.to_string(), o.trim().to_string()),
             None => (rest.to_string(), String::new()),
         };
-        out.push(Insn {
+        let insn = Insn {
             addr: addr.to_string(),
             mnemonic,
             operands,
-        });
+        };
+        // Check only the prefix-stripped operation mnemonic so a target symbol
+        // name containing "nop" (e.g. `<unop>`, `<nopad>`) is never dropped.
+        let op = operation(&insn);
+        if op.starts_with("nop") || op.starts_with("int3") {
+            continue;
+        }
+        out.push(insn);
     }
     out
 }
@@ -134,19 +141,36 @@ fn is_division(mnemonic: &str) -> bool {
         .any(|prefix| mnemonic.starts_with(prefix))
 }
 
+/// Splits leading x86 instruction prefixes (`rex.*`, `lock`, `rep*`, segment,
+/// `data16`, `addr32`, `notrack`, `bnd`) off `insn`, returning `(op, operands)`.
+fn operation_and_operands(insn: &Insn) -> (&str, &str) {
+    const PREFIXES: [&str; 15] = [
+        "rex", "lock", "rep", "repz", "repe", "repnz", "repne", "cs", "ds", "es", "ss", "data16",
+        "addr32", "notrack", "bnd",
+    ];
+    let is_prefix = |w: &str| PREFIXES.contains(&w) || w.starts_with("rex.");
+    if !is_prefix(&insn.mnemonic) {
+        return (insn.mnemonic.as_str(), insn.operands.as_str());
+    }
+    let mut rest = insn.operands.trim_start();
+    while !rest.is_empty() {
+        let (word, after) = match rest.split_once(char::is_whitespace) {
+            Some((w, a)) => (w, a.trim_start()),
+            None => (rest, ""),
+        };
+        if !is_prefix(word) {
+            return (word, after);
+        }
+        rest = after;
+    }
+    ("", "")
+}
+
 /// The instruction's own mnemonic: [`Insn::mnemonic`], or, when objdump
 /// printed a prefix there (`rex.W`, `lock`, `data16`), the first word of
 /// the operands that is not one.
 fn operation(insn: &Insn) -> &str {
-    const PREFIXES: [&str; 14] = [
-        "rex", "lock", "rep", "repz", "repe", "repnz", "repne", "cs", "ds", "es", "ss", "data16",
-        "addr32", "notrack",
-    ];
-    let is_prefix = |w: &str| PREFIXES.contains(&w) || w.starts_with("rex.");
-    std::iter::once(insn.mnemonic.as_str())
-        .chain(insn.operands.split_whitespace())
-        .find(|w| !is_prefix(w))
-        .unwrap_or("")
+    operation_and_operands(insn).0
 }
 
 /// Whether `mnemonic` is a conditional transfer of control.
@@ -204,14 +228,14 @@ fn register_family(name: &str) -> Option<&'static str> {
 /// The register an instruction writes, if its last operand is a register
 /// and its mnemonic is not one that only reads (`cmp`, `test`, `bt`).
 fn written_register(insn: &Insn) -> Option<&'static str> {
-    let m = insn.mnemonic.as_str();
+    let (m, ops) = operation_and_operands(insn);
     let reads_only = (m.starts_with("cmp") && !m.starts_with("cmpxchg"))
         || m.starts_with("test")
         || matches!(m, "bt" | "btw" | "btl" | "btq");
     if reads_only {
         return None;
     }
-    let last = insn.operands.rsplit(',').next()?.trim();
+    let last = ops.rsplit(',').next()?.trim();
     if last.ends_with(')') {
         return None;
     }
@@ -220,7 +244,8 @@ fn written_register(insn: &Insn) -> Option<&'static str> {
 
 /// The target address of a jump (`b5746 <symbol+0x196>`), if it is direct.
 fn jump_target(insn: &Insn) -> Option<u64> {
-    let first = insn.operands.split_whitespace().next()?;
+    let (_, ops) = operation_and_operands(insn);
+    let first = ops.split_whitespace().next()?;
     u64::from_str_radix(first, 16).ok()
 }
 
@@ -232,7 +257,10 @@ pub fn violations(insns: &[Insn], shape: Shape) -> Vec<String> {
     // The last backward jump: past it, a forward jump leaves every loop.
     let last_back_edge = insns
         .iter()
-        .filter(|insn| is_conditional_jump(&insn.mnemonic) || insn.mnemonic.starts_with("jmp"))
+        .filter(|insn| {
+            let m = operation(insn);
+            is_conditional_jump(m) || m.starts_with("jmp")
+        })
         .filter_map(|insn| Some((address(insn)?, jump_target(insn)?)))
         .filter(|&(from, to)| to <= from)
         .map(|(from, _)| from)
@@ -240,18 +268,18 @@ pub fn violations(insns: &[Insn], shape: Shape) -> Vec<String> {
     // Registers that hold a stack address (StraightLine).
     let mut stack_registers: Vec<&str> = vec!["%rsp", "%rbp"];
     for insn in insns {
-        let m = insn.mnemonic.as_str();
-        if is_division(operation(insn)) {
+        let (m, ops) = operation_and_operands(insn);
+        if is_division(m) {
             out.push(format!("a division: {}", insn.line()));
         }
         if shape != Shape::Branching {
             if m.starts_with("call") {
                 out.push(format!("a call: {}", insn.line()));
             }
-            if m.starts_with("jmp") && insn.operands.starts_with('*') {
+            if m.starts_with("jmp") && ops.starts_with('*') {
                 out.push(format!("an indirect jump: {}", insn.line()));
             }
-            if m.starts_with("lea") && insn.operands.contains("(%rip)") {
+            if m.starts_with("lea") && ops.contains("(%rip)") {
                 out.push(format!("a table's address taken: {}", insn.line()));
             }
         }
@@ -261,7 +289,7 @@ pub fn violations(insns: &[Insn], shape: Shape) -> Vec<String> {
                 if is_conditional_jump(m) {
                     out.push(format!("a conditional jump: {}", insn.line()));
                 }
-                let mems = memory_operands(&insn.operands);
+                let mems = memory_operands(ops);
                 if !m.starts_with("lea") {
                     for mem in &mems {
                         let base = mem.trim_start_matches('(').trim_end_matches(')');
@@ -612,5 +640,32 @@ Disassembly of section .text:
         assert_eq!(register_family("%r10"), Some("%r10"));
         assert_eq!(register_family("%r1"), None);
         assert_eq!(register_family("%xmm0"), None);
+    }
+
+    #[test]
+    fn prefixed_instructions_and_nop_symbols_do_not_bypass_checks() {
+        let code = "
+   10:\tcall   aa000 <my_unop_helper>
+   15:\tbnd call aa100 <helper>
+   1a:\tnotrack jmp *%rax
+   1d:\trex.W lea 0x5678(%rip),%r8
+   24:\tcs je  40 <nopad+0x10>
+   28:\tcs nopw 0x0(%rax,%rax,1)
+   30:\tret
+";
+        let insns = parse_objdump(code);
+        assert_eq!(insns.len(), 6, "{insns:?}");
+        let v = violations(&insns, Shape::StraightLine);
+        assert_eq!(
+            kinds(&v),
+            [
+                "a call",
+                "a call",
+                "an indirect jump",
+                "a table's address taken",
+                "a conditional jump",
+            ],
+            "{v:#?}"
+        );
     }
 }

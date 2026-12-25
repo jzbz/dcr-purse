@@ -65,7 +65,7 @@ pub(crate) fn spawn_rpc_sync_loop(
     wallet_source.set_backend_kind(BackendKind::DcrdRpc);
 
     let certs = read_ca_file(&cfg, &dcrw_log);
-    let (client_cert, client_key) = read_client_cert_key(&cfg, &dcrw_log);
+    let (client_cert, client_key) = read_client_cert_key(&cfg, &dcrw_log)?;
     let default_port = cfg.active_net().json_rpc_client_port().to_string();
 
     let dial_fn = if cfg.no_dcrd_proxy || cfg.proxy.is_empty() {
@@ -142,25 +142,26 @@ fn read_ca_file(cfg: &Config, log: &SubsystemLogger) -> Vec<u8> {
     }
 }
 
-fn read_client_cert_key(cfg: &Config, log: &SubsystemLogger) -> (Vec<u8>, Vec<u8>) {
+fn read_client_cert_key(cfg: &Config, log: &SubsystemLogger) -> Result<(Vec<u8>, Vec<u8>), String> {
     if cfg.dcrd_auth_type != AUTH_TYPE_CLIENT_CERT {
-        return (Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
-    let cert = match fs::read(&cfg.dcrd_client_cert.value) {
-        Ok(b) => b,
-        Err(err) => {
-            log.warn(&format!("Cannot open dcrd RPC client certificate: {err}"));
-            Vec::new()
-        }
-    };
-    let key = match fs::read(&cfg.dcrd_client_key.value) {
-        Ok(b) => b,
-        Err(err) => {
-            log.warn(&format!("Cannot open dcrd RPC client key: {err}"));
-            Vec::new()
-        }
-    };
-    (cert, key)
+    let cert = fs::read(&cfg.dcrd_client_cert.value).map_err(|err| {
+        let msg = format!("Cannot open dcrd RPC client certificate: {err}");
+        log.error(&msg);
+        msg
+    })?;
+    let key = fs::read(&cfg.dcrd_client_key.value).map_err(|err| {
+        let msg = format!("Cannot open dcrd RPC client key: {err}");
+        log.error(&msg);
+        msg
+    })?;
+    if cert.is_empty() || key.is_empty() {
+        let msg = "dcrd RPC client certificate or key file is empty".to_string();
+        log.error(&msg);
+        return Err(msg);
+    }
+    Ok((cert, key))
 }
 
 /// Spawns the SPV P2P synchronization loop on a dedicated OS thread

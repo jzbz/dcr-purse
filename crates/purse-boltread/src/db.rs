@@ -499,33 +499,61 @@ impl Db {
         if first_end > file_pages {
             return Err(oob(first_end));
         }
+        let max = self.max_page_bytes as u64;
+        if ps > max {
+            return Err(corrupt(id, Corruption::PageTooLarge { bytes: ps, max }));
+        }
+        let ps_usize = usize::try_from(ps).map_err(|_| oob(first_end))?;
         // id < file_pages, so these products are below the file length.
         let offset = id.saturating_mul(ps);
-        let mut header = [0u8; PAGE_HEADER_SIZE];
-        self.src.read_exact_at(&mut header, offset)?;
-        let overflow = le_u32(&header, 12).unwrap_or_default();
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(ps_usize)
+            .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, e)))?;
+        buf.resize(ps_usize, 0);
+        self.src.read_exact_at(&mut buf, offset)?;
+
+        let overflow = le_u32(&buf, 12).unwrap_or_default();
         let end_page = first_end
             .checked_add(u64::from(overflow))
             .ok_or_else(|| oob(u64::MAX))?;
         if end_page > file_pages {
             return Err(oob(end_page));
         }
-        // Bounded by the file length and by the page limit.
         let bytes = end_page.saturating_sub(id).saturating_mul(ps);
-        let max = self.max_page_bytes as u64;
         if bytes > max {
             return Err(corrupt(id, Corruption::PageTooLarge { bytes, max }));
         }
-        let total = usize::try_from(bytes).map_err(|_| oob(end_page))?;
-        let mut buf = Vec::new();
-        // A failed allocation (a huge overflow count in a sparse file) is an
-        // error, not an abort.
-        buf.try_reserve_exact(total)
-            .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, e)))?;
-        buf.resize(total, 0);
-        self.src.read_exact_at(&mut buf, offset)?;
+
+        // Validate page header (id and type) after overflow bounds checks and
+        // before allocating or reading overflow pages so corrupt pages fail fast
+        // while preserving PageOutOfBounds/PageTooLarge error precedence.
+        if check {
+            let found = le_u64(&buf, 0).unwrap_or_default();
+            if found != id {
+                return Err(corrupt(id, Corruption::PageIdMismatch { found }));
+            }
+            let flags = le_u16(&buf, 8).unwrap_or_default();
+            if !matches!(
+                flags,
+                BRANCH_PAGE_FLAG | LEAF_PAGE_FLAG | META_PAGE_FLAG | FREELIST_PAGE_FLAG
+            ) {
+                return Err(corrupt(id, Corruption::UnexpectedPageType { flags }));
+            }
+        }
+
+        if overflow > 0 {
+            let total = usize::try_from(bytes).map_err(|_| oob(end_page))?;
+            let extra = total.saturating_sub(ps_usize);
+            // A failed allocation (a huge overflow count in a sparse file) is an
+            // error, not an abort.
+            buf.try_reserve_exact(extra)
+                .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, e)))?;
+            buf.resize(total, 0);
+            self.src
+                .read_exact_at(&mut buf[ps_usize..], offset.saturating_add(ps))?;
+        }
         let buf = Arc::new(buf);
-        let page = self.decode(buf.clone(), id, check)?;
+        let page = self.decode(buf.clone(), id, false)?;
         let wanted = match keep {
             Keep::All => true,
             Keep::Branches => page.flags == BRANCH_PAGE_FLAG,

@@ -765,9 +765,9 @@ fn vsp_utxo_split_retry_and_q6_unlock_on_publish_failure() {
         })
         .unwrap();
     client2.set_jitter_override(Some(Duration::from_millis(15)));
-    // Publish order: call 0 = individualSplit publish, call 1 = purchaseTickets
-    // split re-publish, call 2 = ticket #1 publish, call 3 = ticket #2 publish (FAIL!).
-    backend2.set_fail_publish_at(3);
+    // Publish order: call 0 = individualSplit publish, call 1 = ticket #1
+    // publish, call 2 = ticket #2 publish (FAIL!).
+    backend2.set_fail_publish_at(2);
 
     let mut req2 = PurchaseTicketsRequest {
         count: 2,

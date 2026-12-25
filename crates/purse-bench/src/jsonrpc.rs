@@ -243,7 +243,8 @@ fn build_ws_masked_text_frame(payload: &[u8]) -> Vec<u8> {
 }
 
 struct WsConn {
-    stream: TcpStream,
+    writer: TcpStream,
+    reader: std::io::BufReader<TcpStream>,
     buf: Vec<u8>,
 }
 
@@ -262,10 +263,12 @@ impl WsConn {
              Sec-WebSocket-Version: 13\r\n\r\n"
         );
         s.write_all(upgrade.as_bytes()).expect("write ws upgrade");
+        let r_clone = s.try_clone().expect("clone ws stream");
+        let mut reader = std::io::BufReader::with_capacity(16 * 1024, r_clone);
         let mut hdr = Vec::with_capacity(256);
         let mut b = [0u8; 1];
         while !hdr.ends_with(b"\r\n\r\n") {
-            s.read_exact(&mut b).expect("read ws upgrade header");
+            reader.read_exact(&mut b).expect("read ws upgrade header");
             hdr.push(b[0]);
         }
         assert!(
@@ -274,34 +277,35 @@ impl WsConn {
             String::from_utf8_lossy(&hdr)
         );
         Self {
-            stream: s,
+            writer: s,
+            reader,
             buf: Vec::with_capacity(8192),
         }
     }
 
     fn send_and_read(&mut self, frame: &[u8]) -> usize {
-        self.stream.write_all(frame).expect("write ws frame");
+        self.writer.write_all(frame).expect("write ws frame");
         self.buf.clear();
         loop {
             let mut hdr = [0u8; 2];
-            self.stream.read_exact(&mut hdr).expect("read ws hdr");
+            self.reader.read_exact(&mut hdr).expect("read ws hdr");
             let fin = (hdr[0] & 0x80) != 0;
             let opcode = hdr[0] & 0x0f;
             let len7 = (hdr[1] & 0x7f) as usize;
             let len = if len7 == 126 {
                 let mut ext = [0u8; 2];
-                self.stream.read_exact(&mut ext).expect("read ws len16");
+                self.reader.read_exact(&mut ext).expect("read ws len16");
                 u16::from_be_bytes(ext) as usize
             } else if len7 == 127 {
                 let mut ext = [0u8; 8];
-                self.stream.read_exact(&mut ext).expect("read ws len64");
+                self.reader.read_exact(&mut ext).expect("read ws len64");
                 u64::from_be_bytes(ext) as usize
             } else {
                 len7
             };
             let start = self.buf.len();
             self.buf.resize(start + len, 0);
-            self.stream
+            self.reader
                 .read_exact(&mut self.buf[start..])
                 .expect("read ws payload");
             if opcode == 0x8 {
@@ -368,35 +372,41 @@ fn bench_ws_concurrent<W: Write>(
     let mut per_reps = Vec::with_capacity(reps);
 
     for _ in 0..reps {
-        let barrier = Arc::new(Barrier::new(clients));
-        let start_wall = Instant::now();
+        let ready = Arc::new(Barrier::new(clients + 1));
+        let done = Arc::new(Barrier::new(clients + 1));
         let mut lats = Vec::with_capacity(actual_total);
         let mut sink_acc = 0u64;
+        let mut wall_ns = 0.0;
 
         thread::scope(|s| {
             let mut handles = Vec::with_capacity(clients);
             for c in &mut conns {
-                let b = Arc::clone(&barrier);
+                let rb = Arc::clone(&ready);
+                let db = Arc::clone(&done);
                 let fr = Arc::clone(&frame);
                 handles.push(s.spawn(move || {
                     let mut local = Vec::with_capacity(reqs_per_client);
                     let mut s_acc = 0u64;
-                    b.wait();
+                    rb.wait();
                     for _ in 0..reqs_per_client {
                         let t0 = Instant::now();
                         s_acc ^= c.send_and_read(&fr) as u64;
                         local.push(t0.elapsed().as_nanos() as f64);
                     }
+                    db.wait();
                     (local, s_acc)
                 }));
             }
+            ready.wait();
+            let start_wall = Instant::now();
+            done.wait();
+            wall_ns = start_wall.elapsed().as_nanos() as f64;
             for handle in handles {
                 let (local, s_acc) = handle.join().expect("ws worker");
                 lats.extend(local);
                 sink_acc ^= s_acc;
             }
         });
-        let wall_ns = start_wall.elapsed().as_nanos() as f64;
         h.mix_sink(sink_acc);
         lats.sort_by(f64::total_cmp);
         p50_reps.push(percentile_ns(&lats, 50));
@@ -443,20 +453,22 @@ fn bench_http_concurrent<W: Write>(
     let mut per_reps = Vec::with_capacity(reps);
 
     for _ in 0..reps {
-        let barrier = Arc::new(Barrier::new(clients));
-        let start_wall = Instant::now();
+        let ready = Arc::new(Barrier::new(clients + 1));
+        let done = Arc::new(Barrier::new(clients + 1));
         let mut lats = Vec::with_capacity(actual_total);
         let mut sink_acc = 0u64;
+        let mut wall_ns = 0.0;
 
         thread::scope(|s| {
             let mut handles = Vec::with_capacity(clients);
             for _ in 0..clients {
-                let b = Arc::clone(&barrier);
+                let rdy = Arc::clone(&ready);
+                let dn = Arc::clone(&done);
                 let rb = Arc::clone(&req_bytes);
                 handles.push(s.spawn(move || {
                     let mut local = Vec::with_capacity(reqs_per_client);
                     let mut s_acc = 0u64;
-                    b.wait();
+                    rdy.wait();
                     for _ in 0..reqs_per_client {
                         let t0 = Instant::now();
                         let resp = http_post_raw(addr, &rb);
@@ -464,16 +476,20 @@ fn bench_http_concurrent<W: Write>(
                         s_acc ^= resp.len() as u64;
                         local.push(t0.elapsed().as_nanos() as f64);
                     }
+                    dn.wait();
                     (local, s_acc)
                 }));
             }
+            ready.wait();
+            let start_wall = Instant::now();
+            done.wait();
+            wall_ns = start_wall.elapsed().as_nanos() as f64;
             for handle in handles {
                 let (local, s_acc) = handle.join().expect("http worker");
                 lats.extend(local);
                 sink_acc ^= s_acc;
             }
         });
-        let wall_ns = start_wall.elapsed().as_nanos() as f64;
         h.mix_sink(sink_acc);
         lats.sort_by(f64::total_cmp);
         p50_reps.push(percentile_ns(&lats, 50));

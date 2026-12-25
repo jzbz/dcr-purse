@@ -953,18 +953,23 @@ impl Wallet {
             })
             .map_err(wrap)?;
         let mut watch = Vec::new();
+        let mut existed_before = false;
         if relevant {
             let mut locked = self.outpoints();
-            watch = self
+            let (existed, ops) = self
                 .store()
-                .update(|dbtx| -> Result<Vec<OutPoint>, AnyError> {
+                .update(|dbtx| -> Result<(bool, Vec<OutPoint>), AnyError> {
+                    let existed = self.tx_store().exists_tx(dbtx, &Hash32(hash.0))?;
                     let rec = TxRecord::from_msg_tx(tx.clone(), received)?;
-                    self.process_transaction_record(ctx, dbtx, &mut locked, &rec)
+                    let ops = self.process_transaction_record(ctx, dbtx, &mut locked, &rec)?;
+                    Ok((existed, ops))
                 })
                 .map_err(wrap)?;
+            existed_before = existed;
+            watch = ops;
         }
         if let Err(err) = n.publish_transactions(ctx, std::slice::from_ref(tx)) {
-            if relevant {
+            if relevant && !existed_before {
                 // Go logs "Failed to abandon unmined transaction".
                 let _ = self.abandon_transaction(&hash);
             }

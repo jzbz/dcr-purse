@@ -117,19 +117,18 @@ fuzz_target!(|data: &[u8]| {
     }
     let (image, record) = base();
     let mut image = image.clone();
+    let img_len = image.len();
     let mut p = rest;
-    while p.len() >= 4 {
-        let offset = usize::from(p[0]) << 16 | usize::from(p[1]) << 8 | usize::from(p[2]);
-        let len = usize::from(p[3]);
+    while p.len() >= 4 && img_len > 0 {
+        let raw_off = usize::from(p[0]) << 16 | usize::from(p[1]) << 8 | usize::from(p[2]);
+        let offset = raw_off % img_len;
+        let len = (usize::from(p[3]) & 0x0f) + 1;
         let Some(patch) = p.get(4..4 + len) else {
             break;
         };
-        if let Some(dst) = offset
-            .checked_add(len)
-            .and_then(|end| image.get_mut(offset..end))
-        {
-            dst.copy_from_slice(patch);
-        }
+        let end = offset.saturating_add(len).min(img_len);
+        let copy_len = end.saturating_sub(offset);
+        image[offset..end].copy_from_slice(&patch[..copy_len]);
         p = &p[4 + len..];
     }
     if let Ok(v) = verify_backup_on_backend(Image(Arc::new(Mutex::new(image))), Some("simnet")) {

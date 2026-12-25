@@ -46,21 +46,41 @@ impl Visited {
         }
     }
 
-    /// Marks `page` and its overflow pages, failing if any was marked.
+    /// Returns `true` if `pgid` already lies inside a visited range.
+    fn contains(&self, pgid: u64) -> bool {
+        self.ranges
+            .range(..=pgid)
+            .next_back()
+            .is_some_and(|(_, &end)| end >= pgid)
+    }
+
+    /// Marks `page` and its overflow pages, failing if any was marked, and
+    /// coalesces adjacent contiguous intervals so sequential walks stay O(1)
+    /// in map size.
     fn mark(&mut self, page: &PageRef) -> Result<()> {
-        let first = page.pgid;
-        let last = first.saturating_add(u64::from(page.overflow));
+        let mut first = page.pgid;
+        let mut last = first.saturating_add(u64::from(page.overflow));
         // The interval starting at or before `last` with the greatest start
         // is the only one that can overlap [first, last].
-        if let Some((&start, &end)) = self.ranges.range(..=last).next_back()
-            && end >= first
+        if let Some((&start, &end)) = self.ranges.range(..=last).next_back() {
+            if end >= first {
+                return Err(corrupt(
+                    first,
+                    Corruption::PageReferencedTwice {
+                        pgid: start.max(first),
+                    },
+                ));
+            }
+            // Coalesce with immediately preceding contiguous interval.
+            if end.checked_add(1) == Some(first) {
+                first = start;
+            }
+        }
+        // Coalesce with immediately following contiguous interval.
+        if let Some(next_start) = last.checked_add(1)
+            && let Some(next_end) = self.ranges.remove(&next_start)
         {
-            return Err(corrupt(
-                first,
-                Corruption::PageReferencedTwice {
-                    pgid: start.max(first),
-                },
-            ));
+            last = next_end;
         }
         self.ranges.insert(first, last);
         Ok(())
@@ -84,6 +104,9 @@ enum Step<'db> {
 pub(crate) fn walk<'db, V: Visitor<'db>>(bucket: &Bucket<'db>, v: &mut V) -> Result<()> {
     let mut visited = Visited::new();
     let mut load = |b: &Bucket<'db>, pgid: u64| -> Result<PageRef> {
+        if !(b.is_inline() && pgid == 0) && visited.contains(pgid) {
+            return Err(corrupt(pgid, Corruption::PageReferencedTwice { pgid }));
+        }
         let page = b.page_node(pgid, Keep::Nothing)?;
         if !page.inline {
             visited.mark(&page)?;

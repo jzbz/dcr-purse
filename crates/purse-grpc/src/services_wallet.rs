@@ -338,7 +338,7 @@ impl pb::wallet_service_server::WalletService for WalletServiceImpl {
             let c_done = Arc::clone(&client);
             let stop_on_cancel = Arc::clone(&stop_tx);
             inner_ctx.after_func(move || {
-                c_done.done();
+                c_done.cancel_nonblocking();
                 let _ = stop_on_cancel.send(true);
             });
         }

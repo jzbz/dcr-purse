@@ -1597,7 +1597,7 @@ impl Syncer {
             lease: CFilterPeerLease,
             hashes: &[Hash],
             contiguous: bool,
-            op_name: &'static str,
+            _op_name: &'static str,
         ) -> (
             Arc<RemotePeer>,
             Result<Vec<purse_p2p::FilterProof>, AnyError>,
@@ -1605,27 +1605,7 @@ impl Syncer {
         ) {
             let t0 = Instant::now();
             let res = if contiguous && hashes.len() > 1 && lease.rp.pver() >= PVER {
-                let first = hashes[0];
-                let last = hashes[hashes.len().saturating_sub(1)];
-                match lease.rp.batched_cfilters_v2(c, first, last) {
-                    Ok(fps) if fps.len() == hashes.len() => Ok(fps),
-                    Ok(fps) => {
-                        let msg = format!(
-                            "peer returned unexpected number of filters (got {}, want {})",
-                            fps.len(),
-                            hashes.len()
-                        );
-                        let err: AnyError = Error::from_parts(
-                            Op::from(op_name),
-                            Kind::Protocol,
-                            Some(AnyError::new(msg)),
-                        )
-                        .into();
-                        lease.rp.disconnect(Some(AnyError::new(err.to_string())));
-                        Err(err)
-                    }
-                    Err(err) => Err(err),
-                }
+                lease.rp.batched_cfilters_v2_for_hashes(c, hashes)
             } else {
                 lease.rp.cfilters_v2(c, hashes)
             };

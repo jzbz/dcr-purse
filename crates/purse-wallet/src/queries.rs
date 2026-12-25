@@ -908,7 +908,13 @@ impl Wallet {
                 }
 
                 let stop_height = if min_conf > 0 {
-                    tip_height.wrapping_sub(min_conf).wrapping_add(1)
+                    match tip_height
+                        .checked_sub(min_conf)
+                        .and_then(|h| h.checked_add(1))
+                    {
+                        Some(h) if h >= 0 => h,
+                        _ => return Ok(results),
+                    }
                 } else {
                     -1
                 };
@@ -962,7 +968,13 @@ impl Wallet {
                 let mut r = tx;
                 let (_, tip_height) = self.tx_store().main_chain_tip(&mut r)?;
                 let stop_height = if min_conf > 0 {
-                    tip_height.wrapping_sub(min_conf).wrapping_add(1)
+                    match tip_height
+                        .checked_sub(min_conf)
+                        .and_then(|h| h.checked_add(1))
+                    {
+                        Some(h) if h >= 0 => h,
+                        _ => return Ok(Amount(0)),
+                    }
                 } else {
                     -1
                 };

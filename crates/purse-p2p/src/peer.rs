@@ -2345,8 +2345,148 @@ impl RemotePeer {
         };
 
         self.record_latency(started.elapsed());
+        if cfs
+            .cfilters
+            .first()
+            .is_none_or(|cf| cf.block_hash != start_hash)
+            || cfs
+                .cfilters
+                .last()
+                .is_none_or(|cf| cf.block_hash != end_hash)
+        {
+            let err = err_op(
+                op,
+                Kind::Protocol,
+                "cfiltersv2 response block hash mismatch",
+            );
+            self.disconnect(Some(AnyError::new(err.to_string())));
+            return Err(err);
+        }
         let mut out = Vec::with_capacity(cfs.cfilters.len());
         for cf in cfs.cfilters {
+            out.push(decode_filter_proof(cf, &op)?);
+        }
+        Ok(out)
+    }
+
+    /// Fetches a batch of consecutive version-2 committed filters for the exact
+    /// block `hashes` via `getcfsv2` and verifies every returned filter's
+    /// `block_hash` matches the requested hash in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns protocol-version, duplicate-request, stall, disconnect, cancel,
+    /// block-hash mismatch, or GCS decode error.
+    pub fn batched_cfilters_v2_for_hashes(
+        &self,
+        ctx: &Ctx,
+        hashes: &[Hash],
+    ) -> Result<Vec<FilterProof>, AnyError> {
+        let Some(&start_hash) = hashes.first() else {
+            return Ok(Vec::new());
+        };
+        let end_hash = *hashes.last().unwrap_or(&start_hash);
+        let op = format!("remotepeer({}).CFilterV2({start_hash})", self.remote_addr);
+        if self.pver < PVER {
+            return Err(err_op(
+                op,
+                Kind::Protocol,
+                format!(
+                    "protocol version {} is too low to fetch batched cfiltersv2 from this peer",
+                    self.pver
+                ),
+            ));
+        }
+
+        let rx = {
+            let mut map = self
+                .requested_cfilters_many
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if map.contains_key(&start_hash) {
+                return Err(err_op(
+                    op,
+                    Kind::Invalid,
+                    "cfiltersv2 is already being requested from this peer for this block",
+                ));
+            }
+            let (tx, rx) = bounded(1);
+            map.insert(start_hash, tx);
+            rx
+        };
+
+        let started = Instant::now();
+        let cd = ctx_done(ctx);
+        let deadline = after(self.lp.cfg.stall_timeout);
+        if let Err(err) = self.send_message(
+            ctx,
+            Message::GetCFsV2(MsgGetCFsV2 {
+                start_hash,
+                end_hash,
+            }),
+        ) {
+            self.requested_cfilters_many
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&start_hash);
+            return Err(AnyError::new(format!("{op}: {err}")));
+        }
+
+        let cfs = select! {
+            recv(rx) -> res => res.map_err(|_| self.disconnect_err())?,
+            recv(self.done_rx) -> _ => {
+                self.requested_cfilters_many
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&start_hash);
+                return Err(self.disconnect_err());
+            }
+            recv(cd) -> _ => {
+                self.requested_cfilters_many
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&start_hash);
+                return Err(ctx_err(ctx));
+            }
+            recv(deadline) -> _ => {
+                self.requested_cfilters_many
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&start_hash);
+                let err = err_op(op, Kind::Io, "peer appears stalled");
+                self.disconnect(Some(AnyError::new(err.to_string())));
+                return Err(err);
+            }
+        };
+
+        self.record_latency(started.elapsed());
+        if cfs.cfilters.len() != hashes.len() {
+            let err = err_op(
+                op,
+                Kind::Protocol,
+                format!(
+                    "peer returned unexpected number of filters (got {}, want {})",
+                    cfs.cfilters.len(),
+                    hashes.len()
+                ),
+            );
+            self.disconnect(Some(AnyError::new(err.to_string())));
+            return Err(err);
+        }
+        let mut out = Vec::with_capacity(cfs.cfilters.len());
+        for (cf, expected) in cfs.cfilters.into_iter().zip(hashes) {
+            if cf.block_hash != *expected {
+                let err = err_op(
+                    op,
+                    Kind::Protocol,
+                    format!(
+                        "cfiltersv2 block hash mismatch (got {}, want {expected})",
+                        cf.block_hash
+                    ),
+                );
+                self.disconnect(Some(AnyError::new(err.to_string())));
+                return Err(err);
+            }
             out.push(decode_filter_proof(cf, &op)?);
         }
         Ok(out)
@@ -2898,17 +3038,53 @@ fn read_wire_message_interruptible<R: Read>(
     buf: &mut Vec<u8>,
 ) -> io::Result<Option<Message>> {
     const MAX_RETAINED_FRAME_BUF: usize = 256 * 1024;
+    const PAYLOAD_CHUNK_SIZE: usize = 64 * 1024;
+    const FRAME_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+    const FRAME_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
+
     let mut hdr = [0u8; MESSAGE_HEADER_SIZE];
-    if !read_exact_interruptible(r, &mut hdr, disconnected)? {
+    // Wait indefinitely (subject to `disconnected`) for the first byte of a new
+    // frame so idle peers between keep-alive pings are not dropped; once frame
+    // bytes start arriving, enforce both per-read idle and total frame deadlines.
+    if !read_exact_interruptible(r, &mut hdr[..1], disconnected, None, None)? {
+        return Ok(None);
+    }
+    let frame_deadline = Instant::now().checked_add(FRAME_TOTAL_TIMEOUT);
+    if !read_exact_interruptible(
+        r,
+        &mut hdr[1..],
+        disconnected,
+        Some(FRAME_IDLE_TIMEOUT),
+        frame_deadline,
+    )? {
         return Ok(None);
     }
     let parsed_hdr = read_message_header(&hdr, pver, net)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    let total = MESSAGE_HEADER_SIZE.saturating_add(parsed_hdr.payload_len as usize);
-    buf.resize(total, 0);
-    buf[..MESSAGE_HEADER_SIZE].copy_from_slice(&hdr);
-    if !read_exact_interruptible(r, &mut buf[MESSAGE_HEADER_SIZE..], disconnected)? {
-        return Ok(None);
+    let payload_len = parsed_hdr.payload_len as usize;
+
+    // Grow `buf` incrementally in <= 64 KiB chunks as payload bytes actually
+    // arrive rather than eagerly committing up to ~25 MiB from an untrusted
+    // 24-byte header.
+    buf.clear();
+    buf.extend_from_slice(&hdr);
+    let mut read_so_far = 0usize;
+    while read_so_far < payload_len {
+        let step = payload_len
+            .saturating_sub(read_so_far)
+            .min(PAYLOAD_CHUNK_SIZE);
+        let start = MESSAGE_HEADER_SIZE.saturating_add(read_so_far);
+        buf.resize(start.saturating_add(step), 0);
+        if !read_exact_interruptible(
+            r,
+            &mut buf[start..start.saturating_add(step)],
+            disconnected,
+            Some(FRAME_IDLE_TIMEOUT),
+            frame_deadline,
+        )? {
+            return Ok(None);
+        }
+        read_so_far = read_so_far.saturating_add(step);
     }
     let res = read_message(buf, pver, net)
         .map(|(msg, _)| Some(msg))
@@ -2923,7 +3099,10 @@ fn read_exact_interruptible<R: Read>(
     r: &mut R,
     mut buf: &mut [u8],
     disconnected: &AtomicBool,
+    idle_timeout: Option<Duration>,
+    total_deadline: Option<Instant>,
 ) -> io::Result<bool> {
+    let mut last_progress = Instant::now();
     while !buf.is_empty() {
         if disconnected.load(Ordering::Acquire) {
             return Ok(false);
@@ -2937,6 +3116,7 @@ fn read_exact_interruptible<R: Read>(
             }
             Ok(n) => {
                 buf = &mut buf[n..];
+                last_progress = Instant::now();
             }
             Err(e)
                 if matches!(
@@ -2944,6 +3124,16 @@ fn read_exact_interruptible<R: Read>(
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
+                let now = Instant::now();
+                if total_deadline.is_some_and(|dl| now >= dl)
+                    || idle_timeout
+                        .is_some_and(|t| now.saturating_duration_since(last_progress) >= t)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "wire frame read timed out",
+                    ));
+                }
                 continue;
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

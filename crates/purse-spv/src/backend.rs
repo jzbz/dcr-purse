@@ -18,10 +18,13 @@ use dcroxide_gcs::FilterV2;
 use dcroxide_gcs::blockcf2;
 use dcroxide_txscript::stdaddr::Address;
 use dcroxide_wire::{
-    BlockHeader, InvType, InvVect, MAX_CFILTERS_V2_PER_BATCH, MAX_INV_PER_MSG, Message, MsgBlock,
-    MsgInv, MsgTx, OutPoint,
+    BlockHeader, CurrencyNet, InvType, InvVect, MAX_CFILTERS_V2_PER_BATCH, MAX_INV_PER_MSG,
+    Message, MsgBlock, MsgInv, MsgTx, OutPoint,
 };
-use purse_chain::{cfilter_v2_header_commitments_batch, dcp0005_merkle_root, merkle_roots};
+use purse_chain::{
+    DCP0005_ACTIVE_HEIGHT_MAINNET, DCP0005_ACTIVE_HEIGHT_TESTNET3,
+    cfilter_v2_header_commitments_batch, dcp0005_merkle_root, merkle_roots,
+};
 use purse_ctx::{Cancel, Ctx};
 use purse_dcrutil::Amount;
 use purse_errors::{AnyError, Error, Kind, Op};
@@ -64,12 +67,35 @@ pub(crate) fn mix_message_to_wire(msg: &MixMessage) -> Message {
 }
 
 /// Validates a block's regular/stake or DCP0005 combined merkle root
-/// (`spv/backend.go:75-89`, Spec 14 §4.21).
-pub(crate) fn validate_block_merkle_roots(block: &MsgBlock) -> Result<(), AnyError> {
-    if merkle_roots(block).is_ok() {
-        return Ok(());
+/// (`spv/backend.go:75-89`, Spec 14 §4.21), enforcing the pre- vs post-DCP0005
+/// rule on mainnet and testnet3 so peers cannot forge a combined root on
+/// pre-DCP0005 blocks by dropping stake transactions.
+pub(crate) fn validate_block_merkle_roots(
+    net: CurrencyNet,
+    block: &MsgBlock,
+) -> Result<(), AnyError> {
+    match net {
+        CurrencyNet::MAIN_NET => {
+            if block.header.height < DCP0005_ACTIVE_HEIGHT_MAINNET as u32 {
+                merkle_roots(block)
+            } else {
+                dcp0005_merkle_root(block)
+            }
+        }
+        CurrencyNet::TEST_NET3 => {
+            if block.header.height < DCP0005_ACTIVE_HEIGHT_TESTNET3 as u32 {
+                merkle_roots(block)
+            } else {
+                dcp0005_merkle_root(block)
+            }
+        }
+        _ => {
+            if merkle_roots(block).is_ok() {
+                return Ok(());
+            }
+            dcp0005_merkle_root(block)
+        }
     }
-    dcp0005_merkle_root(block)
 }
 
 impl Syncer {
@@ -82,9 +108,10 @@ impl Syncer {
         hashes: &[Hash],
     ) -> Result<Vec<MsgBlock>, AnyError> {
         let start = Instant::now();
+        let net = self.wallet.chain_params().net;
         let blocks = rp.blocks(ctx, hashes)?;
         for block in &blocks {
-            if let Err(err) = validate_block_merkle_roots(block) {
+            if let Err(err) = validate_block_merkle_roots(net, block) {
                 rp.disconnect(Some(AnyError::new(err.to_string())));
                 return Err(err);
             }

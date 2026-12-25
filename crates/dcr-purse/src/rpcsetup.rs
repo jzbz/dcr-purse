@@ -401,6 +401,7 @@ pub(crate) fn start_rpc_servers(
                     })));
                     svc_ctx.proxy_enabled = true;
                 }
+                svc_ctx.no_dcrd_proxy = cfg.no_dcrd_proxy;
                 svc_ctx.spv_disable_relay_tx = cfg.spv_disable_relay_tx;
                 svc_ctx.active_sync_hook =
                     Some(Arc::clone(&wallet_source) as Arc<dyn ActiveSyncHook>);

@@ -291,11 +291,17 @@ pub fn validate_merged_coinjoin(tx: &MsgTx, prs: &[MsgMixPairReq]) -> Result<(),
         script_buf[4..24].copy_from_slice(&h160);
         script_buf[24] = OP_EQUALVERIFY;
         script_buf[25] = OP_CHECKSIG;
-        let pk_script: &[u8] = if opcode == OP_SSGEN || opcode == OP_SSRTX || opcode == OP_TGEN {
+        let pk_script: &[u8] = if opcode == 0 {
+            &script_buf[1..]
+        } else if opcode == OP_SSGEN || opcode == OP_SSRTX || opcode == OP_TGEN {
             script_buf[0] = opcode;
             &script_buf[..]
         } else {
-            &script_buf[1..]
+            return Err(CoinJoinError::ScriptValidation {
+                input_index: idx,
+                contributor,
+                detail: format!("unsupported coinjoin input opcode 0x{opcode:02x}"),
+            });
         };
 
         let mut engine = Engine::new(pk_script, tx, idx, flags, 0).map_err(|e| {
@@ -395,6 +401,11 @@ pub fn validate_merged_coinjoin_all_blamed(tx: &MsgTx, prs: &[MsgMixPairReq]) ->
         }) {
             blamed.push(pr.identity);
         }
+    }
+    if blamed.is_empty() {
+        // An unknown input outpoint not belonging to any PR failed validation;
+        // never return an empty Vec ("all valid").
+        blamed.push([0u8; 33]);
     }
     blamed
 }

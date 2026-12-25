@@ -52,14 +52,20 @@ const PUBKEY_BYTES_LEN_COMPRESSED: usize = 33;
 const TSPEND_PIKEY_OFFSET: usize = 66;
 
 /// Adapter bridging [`crate::DeploymentsQuerier`] (with [`Ctx`] and string
-/// statuses) to [`purse_chain::DeploymentsQuerier`].
+/// statuses) to [`purse_chain::DeploymentsQuerier`], caching the first
+/// `deployments()` response so `dcp0010_active` and `dcp0012_active` share one
+/// RPC call.
 struct CtxDeploymentsAdapter<'a> {
     ctx: &'a Ctx,
     inner: &'a dyn DeploymentsQuerier,
+    cache: std::cell::OnceCell<BTreeMap<String, ChainAgendaInfo>>,
 }
 
 impl purse_chain::DeploymentsQuerier for CtxDeploymentsAdapter<'_> {
     fn deployments(&self) -> Result<BTreeMap<String, ChainAgendaInfo>, AnyError> {
+        if let Some(cached) = self.cache.get() {
+            return Ok(cached.clone());
+        }
         let raw = self.inner.deployments(self.ctx)?;
         let mut out = BTreeMap::new();
         for (id, info) in raw {
@@ -79,6 +85,7 @@ impl purse_chain::DeploymentsQuerier for CtxDeploymentsAdapter<'_> {
                 },
             );
         }
+        let _ = self.cache.set(out.clone());
         Ok(out)
     }
 }
@@ -102,7 +109,11 @@ pub(crate) fn query_subsidy_split_flags(
             dcp0012_active(height, params, None)?,
         ));
     };
-    let adapter = CtxDeploymentsAdapter { ctx, inner: dq };
+    let adapter = CtxDeploymentsAdapter {
+        ctx,
+        inner: dq,
+        cache: std::cell::OnceCell::new(),
+    };
     let d10 = dcp0010_active(height, params, Some(&adapter))?;
     let d12 = dcp0012_active(height, params, Some(&adapter))?;
     Ok((d10, d12))
@@ -200,6 +211,12 @@ pub fn create_unsigned_vote(
     dcp0010_active: bool,
     dcp0012_active: bool,
 ) -> Result<MsgTx, AnyError> {
+    let block_height_u32 = u32::try_from(block_height).map_err(|_| {
+        AnyError::from(e!(
+            Kind::Invalid,
+            format!("negative block height {block_height}")
+        ))
+    })?;
     check_sstx(ticket_purchase)
         .map_err(|err| AnyError::from(e!(Kind::Invalid, err.to_string())))?;
     let Some(ticket_out0) = ticket_purchase.tx_out.first() else {
@@ -262,7 +279,7 @@ pub fn create_unsigned_vote(
     });
 
     // Output 0: block reference.
-    let block_ref_script = generate_ssgen_block_ref(*block_hash, block_height as u32)
+    let block_ref_script = generate_ssgen_block_ref(*block_hash, block_height_u32)
         .map_err(|err| AnyError::new(err.to_string()))?;
     vote.tx_out.push(TxOut {
         value: 0,
@@ -377,9 +394,16 @@ impl Wallet {
         tickets: &[Hash],
     ) -> Vec<Hash> {
         let mut owned = Vec::new();
+        let log = self.wallet_logger();
         for &h in tickets {
-            if self.tx_store().own_ticket(r, &Hash32(h.0)).unwrap_or(false) {
-                owned.push(h);
+            match self.tx_store().own_ticket(r, &Hash32(h.0)) {
+                Ok(true) => owned.push(h),
+                Ok(false) => {}
+                Err(err) => {
+                    if let Some(l) = &log {
+                        l.error(&format!("Failed to query ticket ownership for {h}: {err}"));
+                    }
+                }
             }
         }
         owned

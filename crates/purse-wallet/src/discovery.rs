@@ -59,6 +59,13 @@ use crate::network::{NetworkBackend, UsedAddressesQuerier};
 use crate::rescan::MainChainFilter;
 use crate::wallet::Wallet;
 
+/// Maximum `gap_limit` accepted by address discovery to prevent unbounded
+/// allocations (`panic = "abort"` OOM DoS).
+const MAX_DISCOVERY_GAP_LIMIT: u32 = 100_000;
+
+/// Maximum `account_gap_limit` accepted by account discovery.
+const MAX_ACCOUNT_GAP_LIMIT: u32 = 10_000;
+
 /// Go's `wire.MaxBlocksPerMsg` (`wallet/discovery.go:70`, `:318`).
 const MAX_BLOCKS_PER_MSG: usize = 500;
 
@@ -192,6 +199,13 @@ impl Wallet {
         if gap_limit == 0 {
             return Err(e!(Kind::Invalid, "gap limit must be positive").into());
         }
+        if gap_limit > MAX_DISCOVERY_GAP_LIMIT {
+            return Err(e!(
+                Kind::Invalid,
+                format!("gap limit {gap_limit} exceeds maximum {MAX_DISCOVERY_GAP_LIMIT}")
+            )
+            .into());
+        }
         let segments = HARDENED_KEY_START
             .checked_div(gap_limit)
             .ok_or_else(|| AnyError::from(e!(Kind::Invalid, "gap limit must be positive")))?;
@@ -322,6 +336,22 @@ impl Wallet {
             .ok_or_else(|| {
                 AnyError::from(e!(Kind::Invalid, "account gap limit must be positive"))
             })?;
+        if acct_gap_limit > MAX_ACCOUNT_GAP_LIMIT {
+            return Err(e!(
+                Kind::Invalid,
+                format!(
+                    "account gap limit {acct_gap_limit} exceeds maximum {MAX_ACCOUNT_GAP_LIMIT}"
+                )
+            )
+            .into());
+        }
+        if gap_limit == 0 || gap_limit > MAX_DISCOVERY_GAP_LIMIT {
+            return Err(e!(
+                Kind::Invalid,
+                format!("gap limit {gap_limit} out of range (1..={MAX_DISCOVERY_GAP_LIMIT})")
+            )
+            .into());
+        }
 
         let fs = self.ensure_main_chain_cfilters(ctx, n, start_block, cached_filters)?;
 
@@ -481,9 +511,23 @@ impl Wallet {
             .ok_or_else(|| {
                 AnyError::from(e!(Kind::Invalid, "account gap limit must be positive"))
             })?;
+        if scan_len > MAX_ACCOUNT_GAP_LIMIT {
+            return Err(e!(
+                Kind::Invalid,
+                format!("account gap limit {scan_len} exceeds maximum {MAX_ACCOUNT_GAP_LIMIT}")
+            )
+            .into());
+        }
         let gap_limit = self.gap_limit();
         if gap_limit == 0 {
             return Ok(0);
+        }
+        if gap_limit > MAX_DISCOVERY_GAP_LIMIT {
+            return Err(e!(
+                Kind::Invalid,
+                format!("gap limit {gap_limit} exceeds maximum {MAX_DISCOVERY_GAP_LIMIT}")
+            )
+            .into());
         }
         let params = self.chain_params();
 
@@ -1144,6 +1188,14 @@ impl Wallet {
         block_addresses: &mut BlockCommitmentCache,
     ) -> Result<(), AnyError> {
         const OP: Op = Op::new("wallet.DiscoverActiveAddresses");
+        if gap_limit == 0 || gap_limit > MAX_DISCOVERY_GAP_LIMIT {
+            return Err(e!(
+                OP,
+                Kind::Invalid,
+                format!("gap limit {gap_limit} out of range (1..={MAX_DISCOVERY_GAP_LIMIT})")
+            )
+            .into());
+        }
         let (_, slip0044_coin_type) = udb_coin_types(&ChainParams::from(self.chain_params()));
 
         let (coin_type_known, is_slip0044_coin_type) = self

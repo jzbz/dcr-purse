@@ -924,7 +924,7 @@ impl Wallet {
             let split_res = if req.mixing {
                 self.mixed_split(ctx, req, needed, rng)
             } else {
-                self.individual_split_with(ctx, req, needed, rng, received)
+                self.individual_split_with_backend(ctx, req, needed, rng, received, Some(n))
             };
             match split_res {
                 Ok(pair) => break pair,
@@ -940,9 +940,11 @@ impl Wallet {
         };
 
         // Step 9: Record and publish split tx (if signing).
+        // Non-mixed splits were already recorded, marked recently-published,
+        // published, and watched on `n` by `individual_split_with_backend`.
         response.split_tx = Some(split_tx.clone());
         let split_hash = split_tx.tx_hash();
-        if !req.dont_sign_tx {
+        if req.mixing && !req.dont_sign_tx {
             let rec = match TxRecord::from_msg_tx(split_tx.clone(), received) {
                 Ok(r) => r,
                 Err(err) => return (PurchaseTicketsResponse::default(), Err(err)),
@@ -960,7 +962,8 @@ impl Wallet {
             if let Err(err) = n.publish_transactions(ctx, std::slice::from_ref(&split_tx)) {
                 // OQ4 (a): for mixed splits, `dicemix` already published the
                 // coinjoin; tolerate idempotent duplicate / already-mined errors.
-                if !(req.mixing && is_duplicate_tx_publish_err(&err)) {
+                if !is_duplicate_tx_publish_err(&err) {
+                    self.unmark_recently_published(&split_hash);
                     return (PurchaseTicketsResponse::default(), Err(err));
                 }
             }
@@ -1044,52 +1047,56 @@ impl Wallet {
 
             let mut locked = self.outpoints();
             let mut ticket_slot_idx = None;
-            let update_res = self
-                .store()
-                .update(|dbtx| -> Result<Vec<OutPoint>, AnyError> {
-                    let mut ticket = make_ticket(
-                        params,
-                        &split_input,
-                        addr_vote.address(),
-                        addr_subsidy.address(),
-                        ticket_price,
-                    )?;
-                    ticket.expiry = req.expiry as u32;
-                    let ticket_hash = ticket.tx_hash();
-                    // Append before signing (matching Go Q7); overwritten with the
-                    // signed transaction below once signed.
-                    ticket_slot_idx = Some(response.tickets.len());
-                    response.ticket_hashes.push(ticket_hash);
-                    response.tickets.push(ticket.clone());
+            let update_res =
+                self.store()
+                    .update(|dbtx| -> Result<(Option<Hash>, Vec<OutPoint>), AnyError> {
+                        let mut ticket = make_ticket(
+                            params,
+                            &split_input,
+                            addr_vote.address(),
+                            addr_subsidy.address(),
+                            ticket_price,
+                        )?;
+                        ticket.expiry = req.expiry as u32;
+                        let ticket_hash = ticket.tx_hash();
+                        // Append before signing (matching Go Q7); overwritten with the
+                        // signed transaction below once signed.
+                        ticket_slot_idx = Some(response.tickets.len());
+                        response.ticket_hashes.push(ticket_hash);
+                        response.tickets.push(ticket.clone());
 
-                    if req.dont_sign_tx {
-                        return Ok(Vec::new());
-                    }
+                        if req.dont_sign_tx {
+                            return Ok((None, Vec::new()));
+                        }
 
-                    self.sign_p2pkh_msg_tx(
-                        &mut ticket,
-                        std::slice::from_ref(&split_input.prev_out),
-                        dbtx,
-                    )?;
-                    validate_msg_tx(
-                        op,
-                        &ticket,
-                        std::slice::from_ref(&split_input.prev_out.pk_script),
-                    )?;
-                    self.check_high_fees(Amount(split_input.prev_out.value), &ticket)?;
-                    if let Some(idx) = ticket_slot_idx {
-                        response.tickets[idx] = ticket.clone();
-                    }
+                        self.sign_p2pkh_msg_tx(
+                            &mut ticket,
+                            std::slice::from_ref(&split_input.prev_out),
+                            dbtx,
+                        )?;
+                        validate_msg_tx(
+                            op,
+                            &ticket,
+                            std::slice::from_ref(&split_input.prev_out.pk_script),
+                        )?;
+                        self.check_high_fees(Amount(split_input.prev_out.value), &ticket)?;
+                        if let Some(idx) = ticket_slot_idx {
+                            response.tickets[idx] = ticket.clone();
+                        }
 
-                    let rec = TxRecord::from_msg_tx(ticket, received)?;
-                    let ops = self.process_transaction_record(ctx, dbtx, &mut locked, &rec)?;
-                    self.mark_recently_published(ticket_hash);
-                    Ok(ops)
-                });
+                        let rec = TxRecord::from_msg_tx(ticket, received)?;
+                        let ops = self.process_transaction_record(ctx, dbtx, &mut locked, &rec)?;
+                        Ok((Some(ticket_hash), ops))
+                    });
             drop(locked);
 
             match update_res {
-                Ok(ops) => watch_guard.watch_outpoints.extend(ops),
+                Ok((signed_hash, ops)) => {
+                    if let Some(th) = signed_hash {
+                        self.mark_recently_published(th);
+                    }
+                    watch_guard.watch_outpoints.extend(ops);
+                }
                 Err(err) => return (response, Err(e!(op, err).into())),
             }
         }

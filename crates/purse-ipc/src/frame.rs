@@ -38,6 +38,9 @@ pub enum PipeMessage {
     IssuedClientCertificate(Vec<u8>),
 }
 
+/// Maximum payload size accepted by [`PipeMessage::decode`] (16 MiB).
+const MAX_PIPE_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
+
 impl PipeMessage {
     /// Returns the ASCII type string for this message.
     #[must_use]
@@ -100,6 +103,14 @@ impl PipeMessage {
         let mut len_bytes = [0u8; 4];
         reader.read_exact(&mut len_bytes)?;
         let payload_len = u32::from_le_bytes(len_bytes) as usize;
+        if payload_len > MAX_PIPE_PAYLOAD_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "pipe message payload length {payload_len} exceeds max {MAX_PIPE_PAYLOAD_LEN}"
+                ),
+            ));
+        }
         let mut payload = vec![0u8; payload_len];
         reader.read_exact(&mut payload)?;
 

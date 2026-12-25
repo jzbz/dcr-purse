@@ -563,3 +563,104 @@ pub fn info_wallet_result() -> GoType {
 pub fn validate_address_wallet_result() -> GoType {
     validate_address_result()
 }
+
+/// Process-wide [`OnceLock`](std::sync::OnceLock)-cached immutable `&'static GoType`
+/// descriptors for every JSON-RPC result type and slice wrapper, avoiding
+/// per-response heap allocation of descriptor trees.
+pub mod cached {
+    use std::sync::OnceLock;
+
+    use dcroxide_dcrjson::GoType;
+
+    macro_rules! cached_result {
+        ($(#[$meta:meta])* $name:ident => $ctor:expr) => {
+            $(#[$meta])*
+            #[must_use]
+            pub fn $name() -> &'static GoType {
+                static CACHE: OnceLock<GoType> = OnceLock::new();
+                CACHE.get_or_init(|| $ctor)
+            }
+        };
+    }
+
+    cached_result!(/// Cached [`super::fund_raw_transaction_result`].
+        fund_raw_transaction_result => super::fund_raw_transaction_result());
+    cached_result!(/// Cached [`super::get_account_balance_result`].
+        get_account_balance_result => super::get_account_balance_result());
+    cached_result!(/// Cached [`super::get_balance_result`].
+        get_balance_result => super::get_balance_result());
+    cached_result!(/// Cached [`super::get_multisig_out_info_result`].
+        get_multisig_out_info_result => super::get_multisig_out_info_result());
+    cached_result!(/// Cached [`super::create_multisig_result`].
+        create_multisig_result => super::create_multisig_result());
+    cached_result!(/// Cached [`super::create_signature_result`].
+        create_signature_result => super::create_signature_result());
+    cached_result!(/// Cached [`super::get_peer_info_result`].
+        get_peer_info_result => super::get_peer_info_result());
+    cached_result!(/// Cached slice of [`super::get_peer_info_result`].
+        get_peer_info_result_slice => super::get_peer_info_result().slice());
+    cached_result!(/// Cached [`super::get_stake_info_result`].
+        get_stake_info_result => super::get_stake_info_result());
+    cached_result!(/// Cached [`super::get_tickets_result`].
+        get_tickets_result => super::get_tickets_result());
+    cached_result!(/// Cached [`super::get_transaction_result`].
+        get_transaction_result => super::get_transaction_result());
+    cached_result!(/// Cached [`super::get_cfilter_v2_result`].
+        get_cfilter_v2_result => super::get_cfilter_v2_result());
+    cached_result!(/// Cached [`super::get_vote_choices_result`].
+        get_vote_choices_result => super::get_vote_choices_result());
+    cached_result!(/// Cached [`super::sync_status_result`].
+        sync_status_result => super::sync_status_result());
+    cached_result!(/// Cached [`super::info_result`].
+        info_result => super::info_result());
+    cached_result!(/// Cached [`super::list_transactions_result`].
+        list_transactions_result => super::list_transactions_result());
+    cached_result!(/// Cached slice of [`super::list_transactions_result`].
+        list_transactions_result_slice => super::list_transactions_result().slice());
+    cached_result!(/// Cached [`super::list_received_by_account_result`].
+        list_received_by_account_result => super::list_received_by_account_result());
+    cached_result!(/// Cached slice of [`super::list_received_by_account_result`].
+        list_received_by_account_result_slice => super::list_received_by_account_result().slice());
+    cached_result!(/// Cached [`super::list_received_by_address_result`].
+        list_received_by_address_result => super::list_received_by_address_result());
+    cached_result!(/// Cached slice of [`super::list_received_by_address_result`].
+        list_received_by_address_result_slice => super::list_received_by_address_result().slice());
+    cached_result!(/// Cached [`super::list_since_block_result`].
+        list_since_block_result => super::list_since_block_result());
+    cached_result!(/// Cached [`super::list_unspent_result`].
+        list_unspent_result => super::list_unspent_result());
+    cached_result!(/// Cached slice of [`super::list_unspent_result`].
+        list_unspent_result_slice => super::list_unspent_result().slice());
+    cached_result!(/// Cached [`super::redeem_multisig_out_result`].
+        redeem_multisig_out_result => super::redeem_multisig_out_result());
+    cached_result!(/// Cached [`super::redeem_multisig_outs_result`].
+        redeem_multisig_outs_result => super::redeem_multisig_outs_result());
+    cached_result!(/// Cached [`super::send_to_multisig_result`].
+        send_to_multisig_result => super::send_to_multisig_result());
+    cached_result!(/// Cached [`super::sign_raw_transaction_result`].
+        sign_raw_transaction_result => super::sign_raw_transaction_result());
+    cached_result!(/// Cached [`super::sign_raw_transactions_result`].
+        sign_raw_transactions_result => super::sign_raw_transactions_result());
+    cached_result!(/// Cached [`super::sweep_account_result`].
+        sweep_account_result => super::sweep_account_result());
+    cached_result!(/// Cached [`super::ticket_info_result`].
+        ticket_info_result => super::ticket_info_result());
+    cached_result!(/// Cached slice of [`super::ticket_info_result`].
+        ticket_info_result_slice => super::ticket_info_result().slice());
+    cached_result!(/// Cached [`super::treasury_policy_result`].
+        treasury_policy_result => super::treasury_policy_result());
+    cached_result!(/// Cached slice of [`super::treasury_policy_result`].
+        treasury_policy_result_slice => super::treasury_policy_result().slice());
+    cached_result!(/// Cached [`super::tspend_policy_result`].
+        tspend_policy_result => super::tspend_policy_result());
+    cached_result!(/// Cached slice of [`super::tspend_policy_result`].
+        tspend_policy_result_slice => super::tspend_policy_result().slice());
+    cached_result!(/// Cached [`super::validate_address_result`].
+        validate_address_result => super::validate_address_result());
+    cached_result!(/// Cached [`super::wallet_info_result`].
+        wallet_info_result => super::wallet_info_result());
+    cached_result!(/// Cached [`super::account_unlocked_result`].
+        account_unlocked_result => super::account_unlocked_result());
+    cached_result!(/// Cached [`crate::methods::create_unsigned_ticket_result`].
+        create_unsigned_ticket_result => crate::methods::create_unsigned_ticket_result());
+}

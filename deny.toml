@@ -55,7 +55,7 @@ reason = "only `pure` keeps blake3's C and assembly out of a build"
 # The only duplicate permitted.
 [[bans.skip]]
 crate = "syn:2"
-reason = "the ecosystem is mid-migration to syn 3: serde_derive is on 3, while curve25519-dalek-derive, which dcroxide-dcrec's curve25519-dalek brings in, still pins 2 -- both majors are present until it moves, and neither side is this workspace's to choose"
+reason = "the ecosystem is mid-migration to syn 3: async-trait, pin-project-internal, serde_derive, and tokio-macros are on syn 3, while curve25519-dalek-derive, prost-derive, and tracing-attributes still pin syn 2 -- both majors are present until those upstream crates migrate"
 
 [sources]
 unknown-registry = "deny"

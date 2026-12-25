@@ -23,7 +23,7 @@ use dcroxide_wire::{
 use purse_logging::SubsystemLogger;
 
 use crate::coinjoin::secrets_commitment;
-use crate::keyagreement::{KeyAgreementError, Kx, PqCiphertext, PqPublicKey, RevealedKeys};
+use crate::keyagreement::{KeyAgreementError, Kx, PqCiphertext, PqPublicKey};
 
 /// Set of peer identities blamed for misbehavior or timeout during a mix run
 /// (`mixclient/blame.go:34-51`).
@@ -530,26 +530,34 @@ pub(crate) fn verify_revealed_secrets(
             return Stage4Outcome::BadSrDims;
         }
 
-        let cts_for_peer: Vec<PqCiphertext> = recovered_cts
+        // Stage 2 already verified every peer's published ciphertexts against
+        // `recovered_cts`, so `recovered_kxs[j].pq_cleartexts[my_vk]` holds the
+        // exact decapsulated PQ shared key without re-running `n^2`
+        // `sntrup4591761::decapsulate` calls.
+        let my_vk_usize = p.my_vk as usize;
+        let peer_cleartexts: Vec<&_> = recovered_kxs
             .iter()
-            .map(|row| row[p.my_vk as usize])
+            .map(|kx| &kx.pq_cleartexts[my_vk_usize])
             .collect();
-        let revealed = RevealedKeys {
-            ecdh_public_keys: ecdh_pubs.clone(),
-            ciphertexts: cts_for_peer,
-            my_index: p.my_vk,
+        let shared = match recovered_kxs[i].shared_pads_from_cleartexts(
+            &ecdh_pubs,
+            p.my_vk,
+            &peer_cleartexts,
+            &sid,
+            mcounts,
+            !roots.is_empty(),
+        ) {
+            Ok(sp) => sp,
+            // Quirk Q12 (blame.go:371-377): blame `p.id` (decapsulating peer).
+            Err(KeyAgreementError::Decapsulate(_)) => {
+                return Stage4Outcome::UnrecoverableSecrets;
+            }
+            Err(e) => {
+                return Stage4Outcome::Failed(format!("blame shared secrets error: {e}"));
+            }
         };
-        let (sr_secrets, dc_pads) =
-            match recovered_kxs[i].shared_pads(&revealed, &sid, mcounts, !roots.is_empty()) {
-                Ok(sp) => sp,
-                // Quirk Q12 (blame.go:371-377): blame `p.id` (decapsulating peer).
-                Err(KeyAgreementError::Decapsulate(_)) => {
-                    return Stage4Outcome::UnrecoverableSecrets;
-                }
-                Err(e) => {
-                    return Stage4Outcome::Failed(format!("blame shared secrets error: {e}"));
-                }
-            };
+        let sr_secrets = &shared.sr_secrets;
+        let dc_pads = &shared.dc_pads;
 
         for (j, &m) in peer_sr_msgs[i].iter().enumerate() {
             let my_pos = starts[i].saturating_add(j as u32);

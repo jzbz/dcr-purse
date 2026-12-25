@@ -36,11 +36,11 @@ use dcroxide_wire::{
 use purse_ctx::Ctx;
 use purse_dcrutil::{Amount, MAX_AMOUNT, SignatureType, Wif, new_amount};
 use purse_errors::{AnyError, Kind};
-use purse_rpctypes::methods::create_unsigned_ticket_result;
-use purse_rpctypes::results::{
-    create_multisig_result, create_signature_result, fund_raw_transaction_result,
-    redeem_multisig_out_result, redeem_multisig_outs_result, send_to_multisig_result,
-    sign_raw_transaction_result, sign_raw_transactions_result, sweep_account_result,
+use purse_rpctypes::results::cached::{
+    create_multisig_result, create_signature_result, create_unsigned_ticket_result,
+    fund_raw_transaction_result, redeem_multisig_out_result, redeem_multisig_outs_result,
+    send_to_multisig_result, sign_raw_transaction_result, sign_raw_transactions_result,
+    sweep_account_result,
 };
 use purse_txauthor::{ChangeSource, InputDetail, new_unsigned_transaction};
 use purse_txrules::txsizes::{P2PKH_OUTPUT_SIZE, REDEEM_P2PKH_INPUT_SIZE, TSPEND_INPUT_SIZE};
@@ -159,7 +159,7 @@ pub(crate) fn handle_create_multisig(
         GoValue::String(address.encode()),
         GoValue::String(hex_encode(&script)),
     ]);
-    Ok(encode_go(&create_multisig_result(), &val))
+    Ok(encode_go(create_multisig_result(), &val))
 }
 
 /// `createrawtransaction` (`methods.go:635-742`; Phase 7 OQ8 (a)).
@@ -331,7 +331,7 @@ pub(crate) fn handle_create_signature(
         GoValue::String(hex_encode(&sig)),
         GoValue::String(hex_encode(&pubkey)),
     ]);
-    Ok(encode_go(&create_signature_result(), &val))
+    Ok(encode_go(create_signature_result(), &val))
 }
 
 /// `fundrawtransaction` (`methods.go:880-971`).
@@ -417,7 +417,7 @@ pub(crate) fn handle_fund_raw_transaction(
         GoValue::String(serialize_tx_hex(&tx)),
         GoValue::Float64(Amount(fee).to_coin()),
     ]);
-    Ok(encode_go(&fund_raw_transaction_result(), &val))
+    Ok(encode_go(fund_raw_transaction_result(), &val))
 }
 
 /// `redeemmultisigout` (`methods.go:4071-4162`).
@@ -433,7 +433,7 @@ pub(crate) fn handle_redeem_multisig_out(
     let address = opt_str(fields, 3);
 
     let res = redeem_multisig_out_inner(srv, ctx, &w, hash_str, index, tree, address)?;
-    Ok(encode_go(&redeem_multisig_out_result(), &res.to_go_value()))
+    Ok(encode_go(redeem_multisig_out_result(), &res.to_go_value()))
 }
 
 /// `redeemmultisigouts` (`methods.go:4169-4219`; Phase 7 OQ7 (a) / Q-B5 / QK-0054).
@@ -493,7 +493,7 @@ pub(crate) fn handle_redeem_multisig_outs(
         .map(SignRawTxResultData::to_go_value)
         .collect();
     let val = GoValue::Struct(vec![GoValue::Array(arr)]);
-    Ok(encode_go(&redeem_multisig_outs_result(), &val))
+    Ok(encode_go(redeem_multisig_outs_result(), &val))
 }
 
 /// `sendfrom` (`methods.go:4493-4532`).
@@ -677,7 +677,7 @@ pub(crate) fn handle_send_to_multisig(
         GoValue::String(ms_addr.encode()),
         GoValue::String(hex_encode(&redeem_script)),
     ]);
-    Ok(encode_go(&send_to_multisig_result(), &val))
+    Ok(encode_go(send_to_multisig_result(), &val))
 }
 
 /// `sendrawtransaction` (`methods.go:4674-4712`).
@@ -934,10 +934,7 @@ pub(crate) fn handle_sign_raw_transaction(
         priv_keys_opt.as_deref(),
         flags,
     )?;
-    Ok(encode_go(
-        &sign_raw_transaction_result(),
-        &res.to_go_value(),
-    ))
+    Ok(encode_go(sign_raw_transaction_result(), &res.to_go_value()))
 }
 
 /// `signrawtransactions` (`methods.go:5123-5203`; Phase 7 OQ7 (a)).
@@ -996,7 +993,7 @@ pub(crate) fn handle_sign_raw_transactions(
     }
 
     let val = GoValue::Struct(vec![GoValue::Array(signed_txs)]);
-    Ok(encode_go(&sign_raw_transactions_result(), &val))
+    Ok(encode_go(sign_raw_transactions_result(), &val))
 }
 
 /// `spendoutputs` (`methods.go:4322-4400`; ADR-0008 / Q-B6 / Q-B7 safe guards).
@@ -1224,7 +1221,7 @@ pub(crate) fn handle_sweep_account(
         GoValue::Float64(total_out.to_coin()),
         GoValue::Uint(atx.estimated_signed_serialize_size as u64),
     ]);
-    Ok(encode_go(&sweep_account_result(), &val))
+    Ok(encode_go(sweep_account_result(), &val))
 }
 
 // -----------------------------------------------------------------------------
@@ -1349,7 +1346,7 @@ pub(crate) fn handle_purchase_ticket(
             GoValue::Array(unsigned_tickets),
             GoValue::String(split_hex),
         ]);
-        return Ok(encode_go(&create_unsigned_ticket_result(), &val));
+        return Ok(encode_go(create_unsigned_ticket_result(), &val));
     }
 
     let hashes = GoValue::Array(

@@ -240,6 +240,21 @@ impl Wallet {
         rng: &mut (impl RandomSource + ?Sized),
         received: i64,
     ) -> Result<(MsgTx, Vec<usize>), AnyError> {
+        self.individual_split_with_backend(ctx, req, needed_per_ticket, rng, received, None)
+    }
+
+    /// Like [`Self::individual_split_with`], publishing and watching on
+    /// `backend` when supplied instead of falling back to
+    /// `self.network_backend()`.
+    pub(crate) fn individual_split_with_backend(
+        &self,
+        ctx: &Ctx,
+        req: &PurchaseTicketsRequest,
+        needed_per_ticket: Amount,
+        rng: &mut (impl RandomSource + ?Sized),
+        received: i64,
+        backend: Option<&dyn crate::network::NetworkBackend>,
+    ) -> Result<(MsgTx, Vec<usize>), AnyError> {
         // Go's `NewInternalAddress(ctx, req.SourceAccount,
         // WithGapPolicyWrap())`, its error returned as it comes.
         let split_addr = self.new_internal_address(ctx, req.source_account, GapPolicy::Wrap)?;
@@ -300,7 +315,12 @@ impl Wallet {
             let watch = self.record_authored_tx(ctx, &OP, &authored, &mut locked, received)?;
             (authored.atx.tx, watch)
         };
-        self.publish_and_watch(ctx, &OP, None, &tx, &watch)?;
+        let split_hash = tx.tx_hash();
+        self.mark_recently_published(split_hash);
+        if let Err(err) = self.publish_and_watch(ctx, &OP, backend, &tx, &watch) {
+            self.unmark_recently_published(&split_hash);
+            return Err(err);
+        }
         Ok((tx, out_indexes))
     }
 }

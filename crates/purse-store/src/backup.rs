@@ -651,7 +651,21 @@ impl Store {
         check_backup_name(name)?;
         check_info(info)?;
         let _guard = self.backup_guard()?;
+        if fs::symlink_metadata(dir).is_ok() {
+            validate_staging_dir(
+                dir,
+                "the backups path is not a directory",
+                "the backups directory is world-writable",
+                "the backups directory is not owned by the current user",
+            )?;
+        }
         let created = create_private_dirs(dir).map_err(Error::io)?;
+        validate_staging_dir(
+            dir,
+            "the backups path is not a directory",
+            "the backups directory is world-writable",
+            "the backups directory is not owned by the current user",
+        )?;
         sync_parents(&created).map_err(Error::io)?;
         let target = dir.join(name);
         refuse_existing(&target)?;
@@ -823,8 +837,12 @@ fn prepare_partial_dir(dir: &Path) -> Result<()> {
             return create_private_dirs(dir).map(drop).map_err(Error::io);
         }
         Err(e) => return Err(Error::io(e)),
-        Ok(m) if !m.is_dir() => return Err(Error::invalid(PARTIAL_NOT_DIR_TEXT)),
-        Ok(_) => {}
+        Ok(_) => validate_staging_dir(
+            dir,
+            PARTIAL_NOT_DIR_TEXT,
+            "the backups .partial directory is world-writable",
+            "the backups .partial directory is not owned by the current user",
+        )?,
     }
     for entry in fs::read_dir(dir).map_err(Error::io)? {
         let entry = entry.map_err(Error::io)?;
@@ -894,6 +912,42 @@ impl Input {
     fn is(&self, path: &Path) -> bool {
         fs::canonicalize(path).is_ok_and(|p| p == self.0)
     }
+}
+
+/// Validates an existing directory used for backup/restore staging: refuses
+/// symlinks and non-directories and, on Unix, refuses directories that are
+/// world-writable without the sticky bit or not owned by the current user
+/// (leaving standard modes such as `0755` intact per ADR-0018 BK6).
+fn validate_staging_dir(
+    dir: &Path,
+    not_dir_msg: &'static str,
+    world_writable_msg: &'static str,
+    owner_msg: &'static str,
+) -> Result<()> {
+    let check_dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let meta = fs::symlink_metadata(check_dir).map_err(Error::io)?;
+    if !meta.is_dir() {
+        return Err(Error::invalid(not_dir_msg));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (meta.mode() & 0o002) != 0 && (meta.mode() & 0o1000) == 0 {
+            return Err(Error::invalid(world_writable_msg));
+        }
+        if let Ok(self_meta) = fs::metadata("/proc/self")
+            && meta.uid() != self_meta.uid()
+        {
+            return Err(Error::invalid(owner_msg));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (world_writable_msg, owner_msg);
+    Ok(())
 }
 
 /// Ensures the verification scratch directory exists as a real directory
@@ -1264,7 +1318,21 @@ pub fn restore_backup_with(
     };
     let meta = regular_file(src.metadata())?;
 
+    if fs::symlink_metadata(target_dir).is_ok() {
+        validate_staging_dir(
+            target_dir,
+            "the restore target path is not a directory",
+            "the restore target directory is world-writable",
+            "the restore target directory is not owned by the current user",
+        )?;
+    }
     let created = create_private_dirs(target_dir).map_err(Error::io)?;
+    validate_staging_dir(
+        target_dir,
+        "the restore target path is not a directory",
+        "the restore target directory is world-writable",
+        "the restore target directory is not owned by the current user",
+    )?;
     let (staging_path, mut dst) = scratch_file(target_dir)?;
 
     let res: Result<Verified> = (|| {

@@ -268,6 +268,20 @@ fn run_restore(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
         );
         return 1;
     }
+    if (testnet || simnet) && network.is_some() {
+        let _ = writeln!(
+            stderr,
+            "purse-backup restore: --network cannot be combined with --testnet or --simnet"
+        );
+        return 1;
+    }
+    if target_dir.is_some() && appdata.is_some() {
+        let _ = writeln!(
+            stderr,
+            "purse-backup restore: --dir and --appdata cannot be used together"
+        );
+        return 1;
+    }
 
     let Some(file) = file else {
         let _ = writeln!(stderr, "purse-backup restore: missing backup file path");
@@ -336,12 +350,27 @@ fn report_store_error(stderr: &mut dyn Write, subcmd: &str, err: &purse_store::E
         let _ = writeln!(
             stderr,
             "purse-backup {subcmd}: backup uses an older redb file format ({err}); \
-             convert it first with the standalone ADR-0003 migrator (`dcr-purse-migrate`) \
-             before running `purse-backup {subcmd}`"
+             restore or convert it with the dcr-purse release that created it, or \
+             with the standalone ADR-0003 migrator once published (see \
+             docs/BACKUP-AND-RECOVERY.md)"
         );
         return;
     }
     let _ = writeln!(stderr, "purse-backup {subcmd}: {err}");
+    if subcmd == "verify" {
+        let msg = err.to_string();
+        let is_no_space = std::error::Error::source(err)
+            .and_then(|s| s.downcast_ref::<std::io::Error>())
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::StorageFull)
+            || msg.contains("No space left on device")
+            || msg.contains("storage full");
+        if is_no_space {
+            let _ = writeln!(
+                stderr,
+                "hint: pass --scratch <dir> on a filesystem with enough free space for a copy of the backup"
+            );
+        }
+    }
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

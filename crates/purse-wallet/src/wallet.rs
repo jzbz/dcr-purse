@@ -838,6 +838,15 @@ impl Wallet {
             .insert(hash);
     }
 
+    /// Removes a single `hash` from `recentlyPublished` (for example if publish
+    /// fails after pre-marking).
+    pub(crate) fn unmark_recently_published(&self, hash: &Hash) {
+        self.recently_published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(hash);
+    }
+
     /// Whether `hash` is in Go's `recentlyPublished` set.
     pub(crate) fn recently_published(&self, hash: &Hash) -> bool {
         self.recently_published

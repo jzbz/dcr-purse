@@ -5,7 +5,7 @@
 //! JSON-RPC 2.0 request framing and response/notification classification
 //! matching `jrick/wsrpc/v2@v2.3.8` (Spec 15 §4.1.4, §4.1.5, Q36).
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use purse_errors::AnyError;
 use serde::Deserialize;
@@ -76,7 +76,12 @@ pub fn encode_request(
     params: &[Box<RawValue>],
     id: u32,
 ) -> Result<Vec<u8>, AnyError> {
-    let mut out = String::with_capacity(64);
+    let params_len: usize = params.iter().map(|p| p.get().len().saturating_add(1)).sum();
+    let mut out = String::with_capacity(
+        64usize
+            .saturating_add(method.len())
+            .saturating_add(params_len),
+    );
     out.push_str("{\"jsonrpc\":\"2.0\",\"method\":");
     append_go_json_string(&mut out, method);
     if !params.is_empty() {
@@ -85,13 +90,12 @@ pub fn encode_request(
             if i > 0 {
                 out.push(',');
             }
-            let compacted = compact_and_escape_raw_json(p.get())?;
-            out.push_str(&compacted);
+            append_compacted_and_escaped_raw_json(&mut out, p.get())?;
         }
         out.push(']');
     }
     out.push_str(",\"id\":");
-    out.push_str(&id.to_string());
+    let _ = write!(&mut out, "{id}");
     out.push_str("}\n");
     Ok(out.into_bytes())
 }
@@ -99,6 +103,14 @@ pub fn encode_request(
 /// Encodes a JSON string using Go `encoding/json`'s default HTML-escaping rules
 /// (escaping `<`, `>`, `&`, U+2028, and U+2029 as `\uXXXX`).
 fn append_go_json_string(out: &mut String, s: &str) {
+    if s.bytes()
+        .all(|b| (0x20..0x7f).contains(&b) && !matches!(b, b'"' | b'\\' | b'<' | b'>' | b'&'))
+    {
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+        return;
+    }
     let encoded = serde_json::to_string(s).expect("string JSON encoding cannot fail");
     append_html_escaped(out, &encoded);
 }
@@ -106,11 +118,19 @@ fn append_go_json_string(out: &mut String, s: &str) {
 /// Compacts a raw JSON value (validating syntax and removing insignificant
 /// whitespace while preserving exact object key order and number text) and
 /// applies Go's HTML-escaping rules inside strings, matching Go's
-/// `json.Marshal(json.RawMessage)`.
-fn compact_and_escape_raw_json(raw: &str) -> Result<String, AnyError> {
+/// `json.Marshal(json.RawMessage)`, appending directly into `out`.
+fn append_compacted_and_escaped_raw_json(out: &mut String, raw: &str) -> Result<(), AnyError> {
     let _: serde::de::IgnoredAny = serde_json::from_str(raw)
         .map_err(|err| AnyError::new(format!("invalid JSON param: {err}")))?;
-    let mut out = String::with_capacity(raw.len());
+    // Fast path: already compact pure-ASCII JSON without HTML-escaped chars
+    // can be copied directly in one memcpy.
+    if raw
+        .bytes()
+        .all(|b| b < 0x80 && !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'<' | b'>' | b'&'))
+    {
+        out.push_str(raw);
+        return Ok(());
+    }
     let mut in_string = false;
     let mut escaped = false;
     for ch in raw.chars() {
@@ -146,7 +166,7 @@ fn compact_and_escape_raw_json(raw: &str) -> Result<String, AnyError> {
             _ => out.push(ch),
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn append_html_escaped(out: &mut String, json: &str) {

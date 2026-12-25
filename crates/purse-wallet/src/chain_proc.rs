@@ -475,7 +475,7 @@ impl Wallet {
                     .have_cfilters_row()
                     .map_err(|err| AnyError::new(err.to_string()))?;
                 let bs = birth_state(&mut r)?;
-                let unmined = !self.tx_store().unmined_txs(&mut r)?.is_empty();
+                let unmined = self.tx_store().has_unmined_txs(&mut r)?;
                 Ok((Hash(th.0), h, have_cf, bs, unmined))
             })
             .map_err(wrap(OP))?;
@@ -589,20 +589,52 @@ impl Wallet {
         }
 
         let start_height = chain[0].header.height;
-        sync.batch(|batch| -> Result<(), purse_store::Error> {
-            let blocks: Vec<ChainBlock<'_>> = rows
-                .iter()
-                .zip(headers.iter())
-                .zip(filters.iter())
-                .map(|((row, header), filter)| ChainBlock {
-                    row,
-                    header,
-                    filter: filter.as_ref(),
-                })
-                .collect();
-            batch.connect_blocks(start_height, &blocks)
-        })
-        .map_err(|err| e!(OP, AnyError::new(err.to_string())))?;
+        let expected_tip = purse_store::Tip {
+            height: u32::try_from(tip_height).unwrap_or(0),
+            hash: Hash32(tip_hash.0),
+        };
+        let (connected, durable) = sync
+            .batch(|batch| -> Result<bool, purse_store::Error> {
+                // Re-verify initial-sync relaxed-path preconditions inside the
+                // write transaction to close the pre-check TOCTOU window.
+                if !batch.have_cfilters()?
+                    || batch.has_unmined_txs()?
+                    || batch.birth_state()? != birth
+                    || batch.tip()? != Some(expected_tip)
+                {
+                    return Ok(false);
+                }
+                let blocks: Vec<ChainBlock<'_>> = rows
+                    .iter()
+                    .zip(headers.iter())
+                    .zip(filters.iter())
+                    .map(|((row, header), filter)| ChainBlock {
+                        row,
+                        header,
+                        filter: filter.as_ref(),
+                    })
+                    .collect();
+                batch.connect_blocks(start_height, &blocks)?;
+                Ok(true)
+            })
+            .map_err(|err| e!(OP, AnyError::new(err.to_string())))?;
+
+        if !connected {
+            return match forest {
+                ForestAccess::Direct(f) => self.chain_switch(ctx, f, chain),
+                ForestAccess::Locked(m) => {
+                    let mut guard = m.lock().unwrap_or_else(PoisonError::into_inner);
+                    self.chain_switch(ctx, &mut guard, chain)
+                }
+            };
+        }
+
+        // Flush durably before emitting externally visible notifications when
+        // any subscriber is registered (preserving zero-subscriber relaxed speed).
+        if !durable && self.ntfn_server().has_any_chain_subscribers() {
+            sync.flush_durable()
+                .map_err(|err| e!(OP, AnyError::new(err.to_string())))?;
+        }
 
         match forest {
             ForestAccess::Direct(f) => {
@@ -868,7 +900,7 @@ impl Wallet {
                     Some(rp) => {
                         let raw = self.tx_store().get_block_header(dbtx, &Hash32(rp.0))?;
                         let r_hdr = decode_header(&raw)?;
-                        r_hdr.height.saturating_add(1) >= chain[0].header.height
+                        r_hdr.height >= chain[0].header.height
                     }
                 };
                 if can_advance {
@@ -879,12 +911,24 @@ impl Wallet {
 
             // Prune unmined transactions invalid on the extended chain
             // (`wallet/chainntfns.go:243-274`).
-            let sdiff = if DCP0001.active(tip_height, self.chain_params().net) {
+            let log = self.wallet_logger();
+            let sdiff = if DCP0001.active(new_tip_height, self.chain_params().net) {
                 let src = StoreHeaderSource::new(self.tx_store(), dbtx);
-                self.difficulty_validator()
-                    .next_required_dcp0001_pos_difficulty(&src, Some(&last_node.header), &[])
-                    .map(|a| a.0)
-                    .unwrap_or(0)
+                match self.difficulty_validator().next_required_dcp0001_pos_difficulty(
+                    &src,
+                    Some(&last_node.header),
+                    &[],
+                ) {
+                    Ok(a) => a.0,
+                    Err(err) => {
+                        if let Some(l) = &log {
+                            l.warn(&format!(
+                                "Failed to compute DCP0001 stake difficulty for unmined pruning: {err}"
+                            ));
+                        }
+                        0
+                    }
+                }
             } else {
                 0
             };
@@ -894,7 +938,13 @@ impl Wallet {
                     let hash = Hash(h.0);
                     self.notify_removed_transaction(&hash);
                     pruned_hashes.push(hash);
-                    let _ = purse_udb::vsp::delete_vsp_ticket(dbtx, &h);
+                    if let Err(err) = purse_udb::vsp::delete_vsp_ticket(dbtx, &h)
+                        && let Some(l) = &log
+                    {
+                        l.warn(&format!(
+                            "Failed to delete VSP ticket record for pruned tx {hash}: {err}"
+                        ));
+                    }
                 }
             }
 

@@ -284,7 +284,11 @@ impl pb::wallet_loader_service_server::WalletLoaderService for WalletLoaderServi
                     default_port: ctx.json_rpc_client_port.clone(),
                     user: username,
                     pass: String::from_utf8_lossy(password.as_slice()).into_owned(),
-                    dial: ctx.dial_fn.clone(),
+                    dial: if ctx.no_dcrd_proxy {
+                        None
+                    } else {
+                        ctx.dial_fn.clone()
+                    },
                     ca: certificate,
                     insecure,
                     ..RpcOptions::default()
@@ -371,7 +375,7 @@ impl pb::wallet_loader_service_server::WalletLoaderService for WalletLoaderServi
             match normalize_spv_address(entry, &default_port) {
                 Ok(norm) => persistent_peers.push(norm),
                 Err(err) => {
-                    drop(unlock_guard);
+                    unlock_guard.release_async().await;
                     return Err(Status::failed_precondition(format!(
                         "SPV Connect address invalid: {err}"
                     )));
@@ -468,8 +472,15 @@ fn build_rpc_sync_callbacks(
     let s11 = Arc::clone(&sender);
     let s12 = sender;
 
+    let unlock_synced = Arc::clone(&unlock_guard);
+
     RpcCallbacks {
         synced: Some(Arc::new(move |synced| {
+            // ADR-0017 S14 / QK-0565: relock on synced even when rescan_point
+            // was None and discover_addresses_finished did not fire.
+            if synced {
+                unlock_synced.fire_now();
+            }
             let ty = if synced {
                 pb::SyncNotificationType::Synced as i32
             } else {
@@ -581,8 +592,15 @@ fn build_spv_sync_notifications(
     let s13 = Arc::clone(&sender);
     let s14 = sender;
 
+    let unlock_synced = Arc::clone(&unlock_guard);
+
     SpvNotifications {
         synced: Some(Arc::new(move |synced| {
+            // ADR-0017 S14 / QK-0565: relock on synced even when rescan_point
+            // was None and discover_addresses_finished did not fire.
+            if synced {
+                unlock_synced.fire_now();
+            }
             let ty = if synced {
                 pb::SyncNotificationType::Synced as i32
             } else {

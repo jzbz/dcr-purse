@@ -17,10 +17,11 @@ use purse_ctx::Ctx;
 use purse_dcrutil::Amount;
 use purse_errors::{AnyError, Kind};
 use purse_hdkeychain::Error as HdError;
-use purse_rpctypes::results::{
+use purse_rpctypes::results::cached::{
     account_unlocked_result, get_balance_result, get_multisig_out_info_result,
-    get_transaction_result, list_received_by_account_result, list_received_by_address_result,
-    list_since_block_result, list_unspent_result, validate_address_result,
+    get_transaction_result, list_received_by_account_result_slice,
+    list_received_by_address_result_slice, list_since_block_result, list_unspent_result_slice,
+    validate_address_result,
 };
 use purse_store::Hash32;
 use purse_udb::addrmgr::{
@@ -107,14 +108,14 @@ pub fn handle_account_unlocked(
         .map_err(|err| convert_any_error(&err))?;
     if !encrypted {
         let val = GoValue::Struct(vec![GoValue::Bool(false), GoValue::Null]);
-        return Ok(encode_go(&account_unlocked_result(), &val));
+        return Ok(encode_go(account_unlocked_result(), &val));
     }
 
     let unlocked = w
         .account_unlocked(account)
         .map_err(|err| convert_any_error(&err))?;
     let val = GoValue::Struct(vec![GoValue::Bool(true), GoValue::Bool(unlocked)]);
-    Ok(encode_go(&account_unlocked_result(), &val))
+    Ok(encode_go(account_unlocked_result(), &val))
 }
 
 /// `getaccount` (`methods.go:1867-1888`).
@@ -326,7 +327,7 @@ pub fn handle_validate_address(
                 branch,
                 index,
             );
-            return Ok(encode_go(&validate_address_result(), &val));
+            return Ok(encode_go(validate_address_result(), &val));
         }
     };
 
@@ -401,7 +402,7 @@ pub fn handle_validate_address(
         branch,
         index,
     );
-    Ok(encode_go(&validate_address_result(), &val))
+    Ok(encode_go(validate_address_result(), &val))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -651,7 +652,7 @@ pub fn handle_get_balance(
         GoValue::Float64(tot_unconfirmed.to_coin()),
         GoValue::Float64(tot_voting.to_coin()),
     ]);
-    Ok(encode_go(&get_balance_result(), &val))
+    Ok(encode_go(get_balance_result(), &val))
 }
 
 fn make_acct_balance_val(name: String, bal: &purse_wallet::Balances) -> GoValue {
@@ -781,7 +782,7 @@ pub fn handle_list_received_by_account(
         })
         .collect();
     Ok(encode_go(
-        &list_received_by_account_result().slice(),
+        list_received_by_account_result_slice(),
         &GoValue::Array(items),
     ))
 }
@@ -872,7 +873,7 @@ pub fn handle_list_received_by_address(
         })
         .collect();
     Ok(encode_go(
-        &list_received_by_address_result().slice(),
+        list_received_by_address_result_slice(),
         &GoValue::Array(items),
     ))
 }
@@ -934,7 +935,7 @@ pub fn handle_list_unspent(
         })
         .collect();
     Ok(encode_go(
-        &list_unspent_result().slice(),
+        list_unspent_result_slice(),
         &GoValue::Array(items),
     ))
 }
@@ -1032,7 +1033,7 @@ pub fn handle_get_multisig_out_info(
         GoValue::Uint(u64::from(spent_by_index)),
         GoValue::Float64(p2sh.output_amount.to_coin()),
     ]);
-    Ok(encode_go(&get_multisig_out_info_result(), &val))
+    Ok(encode_go(get_multisig_out_info_result(), &val))
 }
 
 // -----------------------------------------------------------------------------
@@ -1136,7 +1137,7 @@ pub fn handle_get_transaction(
         GoValue::String(String::new()),
         GoValue::String(String::new()),
     ]);
-    Ok(encode_go(&get_transaction_result(), &val))
+    Ok(encode_go(get_transaction_result(), &val))
 }
 
 /// `listtransactions` (`methods.go:3193-3223`).
@@ -1265,7 +1266,7 @@ pub fn handle_list_since_block(
         GoValue::Array(tx_vals),
         GoValue::String(last_block.to_string()),
     ]);
-    Ok(encode_go(&list_since_block_result(), &val))
+    Ok(encode_go(list_since_block_result(), &val))
 }
 
 /// `getcoinjoinsbyacct` (`methods.go:5834-5863`).

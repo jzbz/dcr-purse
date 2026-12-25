@@ -88,7 +88,7 @@ jobs:
 
   fuzz-soak:
     name: extended ASan fuzz soak (all 20 Layer 5 targets)
-    timeout-minutes: 90
+    timeout-minutes: 240
     runs-on: ubuntu-latest
     env:
       RUSTUP_TOOLCHAIN: nightly

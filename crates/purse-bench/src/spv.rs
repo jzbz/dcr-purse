@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, unbounded};
+use crossbeam_channel::{after, bounded, select, unbounded};
 use dcroxide_chaincfg::{Params, simnet_params, testnet3_params};
 use dcroxide_chainhash::Hash;
 use dcroxide_gcs::{FilterV2, blockcf2};
@@ -1325,12 +1325,28 @@ pub fn run_spv<W: Write>(h: &mut Harness<W>) {
             let (ctx, cancel) = Ctx::background().with_cancel();
             let s_bg = Arc::clone(&syncer);
             let c_bg = ctx.clone();
+            let (done_tx, done_rx) = bounded::<Result<(), String>>(1);
             let run_h = thread::spawn(move || {
-                let _ = s_bg.run(&c_bg);
+                let res = s_bg.run(&c_bg).map_err(|e| e.to_string());
+                let _ = done_tx.try_send(res);
             });
-            synced_rx
-                .recv_timeout(Duration::from_secs(120))
-                .expect("spv rescan pre-connect synced");
+            let pre_connect_res: Result<(), String> = select! {
+                recv(synced_rx) -> r => r.map_err(|_| "spv rescan pre-connect channel closed".to_string()),
+                recv(done_rx) -> r => match r {
+                    Ok(Ok(())) => Err("spv syncer exited before syncing".to_string()),
+                    Ok(Err(e)) => Err(format!("spv syncer exited with error: {e}")),
+                    Err(_) => Err("spv syncer thread panicked before syncing".to_string()),
+                },
+                recv(after(Duration::from_secs(120))) -> _ => {
+                    Err("spv rescan pre-connect synced timed out after 120s".to_string())
+                }
+            };
+            if let Err(err) = pre_connect_res {
+                armed.store(false, Ordering::Release);
+                cancel.cancel();
+                let _ = run_h.join();
+                panic!("{err}");
+            }
 
             let t0 = Instant::now();
             wallet

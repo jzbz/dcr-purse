@@ -21,6 +21,9 @@ use tonic::{Code, Status};
 /// Maximum inbound gRPC message size (4 MiB, matching `grpc@v1.83.2/server.go:61`).
 pub const MAX_RECV_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
 
+/// Maximum outbound gRPC message size (`i32::MAX`, matching `grpc@v1.83.2/server.go:62`).
+pub const MAX_SEND_MESSAGE_SIZE: usize = i32::MAX as usize;
+
 /// Formats a [`tonic::Status`] identically to grpc-go's `status.Error.Error()`:
 /// `rpc error: code = <Code> desc = <message>` (`grpc@v1.83.2/internal/status/status.go:201-203`).
 #[must_use]

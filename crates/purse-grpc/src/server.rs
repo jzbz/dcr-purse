@@ -27,7 +27,7 @@ use tonic::body::Body as TonicBody;
 use tonic::{Request as TonicRequest, Response as TonicResponse, Status};
 use tower_service::Service;
 
-use crate::errors::MAX_RECV_MESSAGE_SIZE;
+use crate::errors::{MAX_RECV_MESSAGE_SIZE, MAX_SEND_MESSAGE_SIZE};
 use crate::parity::{GrpcParityService, ServiceReadiness};
 use crate::services_aux::{
     AgendaServiceImpl, DecodeMessageServiceImpl, MessageVerificationServiceImpl,
@@ -185,7 +185,8 @@ impl GrpcRouter {
     #[must_use]
     pub fn new_minimal() -> Self {
         let version = pb::version_service_server::VersionServiceServer::new(VersionServiceImpl)
-            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE);
+            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_SEND_MESSAGE_SIZE);
         Self {
             version,
             wired: None,
@@ -197,47 +198,58 @@ impl GrpcRouter {
     #[must_use]
     pub fn new(ctx: Arc<GrpcServiceContext>) -> Self {
         let version = pb::version_service_server::VersionServiceServer::new(VersionServiceImpl)
-            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE);
+            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_SEND_MESSAGE_SIZE);
         let wired = WiredServices {
             wallet: pb::wallet_service_server::WalletServiceServer::new(WalletServiceImpl::new(
                 Arc::clone(&ctx),
             ))
-            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE),
+            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_SEND_MESSAGE_SIZE),
             wallet_loader: pb::wallet_loader_service_server::WalletLoaderServiceServer::new(
                 WalletLoaderServiceImpl::new(Arc::clone(&ctx)),
             )
-            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE),
+            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_SEND_MESSAGE_SIZE),
             seed: pb::seed_service_server::SeedServiceServer::new(SeedServiceImpl)
-                .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE),
+                .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE)
+                .max_encoding_message_size(MAX_SEND_MESSAGE_SIZE),
             account_mixer: pb::account_mixer_service_server::AccountMixerServiceServer::new(
                 AccountMixerServiceImpl::new(Arc::clone(&ctx)),
             )
-            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE),
+            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_SEND_MESSAGE_SIZE),
             ticket_buyer: pb::ticket_buyer_service_server::TicketBuyerServiceServer::new(
                 TicketBuyerServiceImpl::new(Arc::clone(&ctx)),
             )
-            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE),
+            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_SEND_MESSAGE_SIZE),
             agenda: pb::agenda_service_server::AgendaServiceServer::new(AgendaServiceImpl::new(
                 Arc::clone(&ctx),
             ))
-            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE),
+            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_SEND_MESSAGE_SIZE),
             voting: pb::voting_service_server::VotingServiceServer::new(VotingServiceImpl::new(
                 Arc::clone(&ctx),
             ))
-            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE),
+            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_SEND_MESSAGE_SIZE),
             message_verification:
                 pb::message_verification_service_server::MessageVerificationServiceServer::new(
                     MessageVerificationServiceImpl::new(Arc::clone(&ctx)),
                 )
-                .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE),
+                .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE)
+                .max_encoding_message_size(MAX_SEND_MESSAGE_SIZE),
             decode_message: pb::decode_message_service_server::DecodeMessageServiceServer::new(
                 DecodeMessageServiceImpl::new(Arc::clone(&ctx)),
             )
-            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE),
+            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_SEND_MESSAGE_SIZE),
             network: pb::network_service_server::NetworkServiceServer::new(
                 NetworkServiceImpl::new(ctx),
             )
-            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE),
+            .max_decoding_message_size(MAX_RECV_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_SEND_MESSAGE_SIZE),
         };
         Self {
             version,

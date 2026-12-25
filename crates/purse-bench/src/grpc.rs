@@ -405,32 +405,37 @@ fn bench_grpc_concurrent<W, F, Fut>(
         let mut per_reps = Vec::with_capacity(reps);
 
         for _ in 0..reps {
-            let barrier = Arc::new(AsyncBarrier::new(clients));
+            let ready = Arc::new(AsyncBarrier::new(clients + 1));
+            let done = Arc::new(AsyncBarrier::new(clients + 1));
             let mut handles = Vec::with_capacity(clients);
-            let start_wall = Instant::now();
             for cli in &clis {
-                let b = Arc::clone(&barrier);
+                let rb = Arc::clone(&ready);
+                let db = Arc::clone(&done);
                 let cli = cli.clone();
                 let op = Arc::clone(&op);
                 handles.push(tokio::spawn(async move {
                     let mut local = Vec::with_capacity(reqs_per_client);
                     let mut s_acc = 0u64;
-                    b.wait().await;
+                    rb.wait().await;
                     for _ in 0..reqs_per_client {
                         let t0 = Instant::now();
                         s_acc ^= op(cli.clone()).await;
                         local.push(t0.elapsed().as_nanos() as f64);
                     }
+                    db.wait().await;
                     (local, s_acc)
                 }));
             }
+            ready.wait().await;
+            let start_wall = Instant::now();
+            done.wait().await;
+            let wall_ns = start_wall.elapsed().as_nanos() as f64;
             let mut lats = Vec::with_capacity(actual_total);
             for handle in handles {
                 let (local, s_acc) = handle.await.expect("grpc worker");
                 lats.extend(local);
                 sink_acc ^= s_acc;
             }
-            let wall_ns = start_wall.elapsed().as_nanos() as f64;
             lats.sort_by(f64::total_cmp);
             p50_reps.push(percentile_ns(&lats, 50));
             p99_reps.push(percentile_ns(&lats, 99));

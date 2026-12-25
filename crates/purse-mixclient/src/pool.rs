@@ -353,14 +353,17 @@ impl<B: MixBlockChain> MixPool<B> {
         let mut pool = self.inner.0.lock().unwrap_or_else(PoisonError::into_inner);
 
         loop {
+            // Only populate the requested stage (plus `rss`, which counts as a
+            // stage message per Spec 12 §9 item 38 and signals SecretsRevealed)
+            // instead of deep-cloning all 7 stages on every wakeup.
             let mut snap = Received {
                 sid,
-                kes: Some(Vec::new()),
-                cts: Some(Vec::new()),
-                srs: Some(Vec::new()),
-                dcs: Some(Vec::new()),
-                cms: Some(Vec::new()),
-                fps: Some(Vec::new()),
+                kes: matches!(kind, ReceiveKind::Ke | ReceiveKind::All).then(Vec::new),
+                cts: matches!(kind, ReceiveKind::Ct | ReceiveKind::All).then(Vec::new),
+                srs: matches!(kind, ReceiveKind::Sr | ReceiveKind::All).then(Vec::new),
+                dcs: matches!(kind, ReceiveKind::Dc | ReceiveKind::All).then(Vec::new),
+                cms: matches!(kind, ReceiveKind::Cm | ReceiveKind::All).then(Vec::new),
+                fps: matches!(kind, ReceiveKind::Fp | ReceiveKind::All).then(Vec::new),
                 rss: Some(Vec::new()),
                 receive_all: true,
             };

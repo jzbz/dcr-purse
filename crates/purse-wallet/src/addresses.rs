@@ -1103,6 +1103,10 @@ impl Wallet {
         child: u32,
     ) -> Result<(), AnyError> {
         const OP: Op = Op::new("wallet.SyncLastReturnedAddress");
+        /// Maximum single-call index jump above the current branch cursor to
+        /// prevent a single RPC call from driving 2^31 EC derivations and
+        /// unbounded DB writes in one WriteTx.
+        const MAX_SYNC_STEP: u64 = 100_000;
         let (mut guard, branch_xpub, last_used) =
             self.store().update(|tx| -> Result<_, AnyError> {
                 let buffers = self.buffers();
@@ -1116,6 +1120,23 @@ impl Wallet {
                 };
                 let xpub = alb.branch_xpub.clone();
                 let last_used = alb.state.last_used;
+                if child <= purse_udb::addrmgr::MAX_ADDRESSES_PER_ACCOUNT {
+                    let current_base: u64 = if last_used == u32::MAX {
+                        u64::from(alb.state.cursor)
+                    } else {
+                        u64::from(last_used).saturating_add(u64::from(alb.state.cursor))
+                    };
+                    if u64::from(child).saturating_sub(current_base) > MAX_SYNC_STEP {
+                        return Err(e!(
+                            OP,
+                            Kind::Invalid,
+                            format!(
+                                "child index jump ({child} from {current_base}) exceeds maximum step {MAX_SYNC_STEP}"
+                            )
+                        )
+                        .into());
+                    }
+                }
                 self.manager()
                     .sync_account_to_addr_index(tx, account, child, branch)?;
                 self.manager()
